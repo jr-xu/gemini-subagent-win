@@ -61,6 +61,9 @@ partial class GeminiDockUiaHelper {
     static readonly string[] PROSE_MARKERS = new string[] {
         "markdown-main-panel", "markdown", "user-query", "query-content", "query-text"
     };
+    static readonly string[] USER_QUERY_MARKERS = new string[] {
+        "user-query", "query-content", "query-text"
+    };
     static readonly string[] SIDEBAR_TOGGLE_MARKERS = new string[] {
         "sidenav-menu-button", "side-nav-menu-button", "main-menu-button", "sidenav-toggle"
     };
@@ -471,14 +474,42 @@ partial class GeminiDockUiaHelper {
         catch (COMException) { return false; }
     }
 
-    static bool IsProseContent(AutomationElement el) {
+    static bool IsUserQueryClassOrId(string cls, string aid) {
+        string id = aid ?? "";
+        return id.StartsWith("user-query", StringComparison.OrdinalIgnoreCase)
+            || MatchesAnySub(cls, USER_QUERY_MARKERS);
+    }
+
+    static bool IsProseClassOrId(string cls, string aid) {
+        string id = aid ?? "";
+        return id.StartsWith("model-response-message-content", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("user-query", StringComparison.OrdinalIgnoreCase)
+            || id.StartsWith("message-content", StringComparison.OrdinalIgnoreCase)
+            || MatchesAnySub(cls, PROSE_MARKERS);
+    }
+
+    static bool CheckApprovalAncestorExcluded(string cls, string aid, ref bool inApprovalContainer) {
+        if (IsSidebarClassOrId(cls, aid) || IsUserQueryClassOrId(cls, aid)) return true;
+        if (MatchesAnySub(cls, APPROVAL_CONTAINER_MARKERS) || MatchesAnySub(aid, APPROVAL_CONTAINER_MARKERS)) {
+            inApprovalContainer = true;
+            return false;
+        }
+        return !inApprovalContainer && IsProseClassOrId(cls, aid);
+    }
+
+    static bool IsExcludedApprovalAncestorChain(string[] classes, string[] ids) {
+        bool inApprovalContainer = false;
+        int len = Math.Min(classes != null ? classes.Length : 0, ids != null ? ids.Length : 0);
+        for (int i = 0; i < len; i++) {
+            if (CheckApprovalAncestorExcluded(classes[i], ids[i], ref inApprovalContainer)) return true;
+        }
+        return false;
+    }
+
+    static bool TryCheckApprovalElementExcluded(AutomationElement el, ref bool inApprovalContainer) {
         if (el == null) return false;
         try {
-            string id = el.Cached.AutomationId ?? "";
-            return id.StartsWith("model-response-message-content", StringComparison.OrdinalIgnoreCase)
-                || id.StartsWith("user-query", StringComparison.OrdinalIgnoreCase)
-                || id.StartsWith("message-content", StringComparison.OrdinalIgnoreCase)
-                || MatchesAnySub(el.Cached.ClassName, PROSE_MARKERS);
+            return CheckApprovalAncestorExcluded(el.Cached.ClassName, el.Cached.AutomationId, ref inApprovalContainer);
         } catch (ElementNotAvailableException) { return false; }
         catch (InvalidOperationException) { return false; }
         catch (COMException) { return false; }
@@ -499,6 +530,20 @@ partial class GeminiDockUiaHelper {
             }
         }
         return false;
+    }
+
+    static bool IsQuillBlankClass(string cls) {
+        return HasAnyExactToken(cls, new string[] { "ql-editor" })
+            && HasAnyExactToken(cls, new string[] { "ql-blank" });
+    }
+
+    static bool IsQuillBlankEditor(AutomationElement el) {
+        if (el == null) return false;
+        try {
+            return IsQuillBlankClass(el.Current.ClassName);
+        } catch (ElementNotAvailableException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (COMException) { return false; }
     }
 
     static bool IsSidebarToken(string token) {
@@ -548,9 +593,11 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool IsInsideProseOrSidebar(AutomationElement el, AutomationElement doc) {
-        if (IsProseContent(el) || IsSidebarElement(el)) return true;
+        if (el == null) return false;
+        bool inApprovalContainer = false;
+        if (TryCheckApprovalElementExcluded(el, ref inApprovalContainer)) return true;
         foreach (var parent in Ancestors(el, doc)) {
-            if (IsProseContent(parent) || IsSidebarElement(parent)) return true;
+            if (TryCheckApprovalElementExcluded(parent, ref inApprovalContainer)) return true;
         }
         return false;
     }

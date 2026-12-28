@@ -1527,6 +1527,33 @@ $out.sidebar_true = @(
     [bool](Invoke-H IsSidebarClassOrId @('mat-drawer', '')),
     [bool](Invoke-H IsSidebarClassOrId @('', 'bard-sidenav'))
 )
+$out.quill_blank = @(
+    [bool](Invoke-H IsQuillBlankClass @('ql-editor ql-blank textarea new-input-ui')),
+    [bool](Invoke-H IsQuillBlankClass @('ql-editor textarea new-input-ui')),
+    [bool](Invoke-H IsQuillBlankClass @('ql-blank textarea'))
+)
+$out.approval_chain = @(
+    # Real Gemini action-card inside model-response-message-content must NOT be excluded
+    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
+        [string[]]@('mdc-button', 'primary-button', 'gem-banner-container', 'attachment-container action-card md-has-block-component', 'markdown markdown-main-panel', 'ng-star-inserted'),
+        [string[]]@('', '', '', '', 'model-response-message-contentr_abc', 'message-content-id-r_abc')
+    )),
+    # Stray button inside plain markdown prose without an approval container MUST be excluded
+    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
+        [string[]]@('mdc-button', 'markdown markdown-main-panel'),
+        [string[]]@('', 'model-response-message-contentr_abc')
+    )),
+    # Button inside user query MUST be excluded even if wrapped in action-card
+    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
+        [string[]]@('mdc-button', 'action-card', 'query-content'),
+        [string[]]@('', '', 'user-query-content-0')
+    )),
+    # Button inside sidebar MUST be excluded even if wrapped in action-card
+    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
+        [string[]]@('mdc-button', 'action-card', 'bard-sidenav'),
+        [string[]]@('', '', '')
+    ))
+)
 
 ConvertTo-Json -InputObject $out -Depth 5 -Compress
 """
@@ -1560,6 +1587,8 @@ ConvertTo-Json -InputObject $out -Depth 5 -Compress
         self.assertEqual(r['non_gemini'], [True, True, False])
         self.assertEqual(r['sidebar_false'], [False] * 8)
         self.assertEqual(r['sidebar_true'], [True] * 6)
+        self.assertEqual(r['quill_blank'], [True, False, False])
+        self.assertEqual(r['approval_chain'], [False, True, True, True])
         # A6-06: shared temp helpers register in _SHARED_CLEANUP_DIRS
         import tests._helpers as helpers_mod
         seed_bus_db(self.tmp / 'seed_check.db')

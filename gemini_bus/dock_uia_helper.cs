@@ -482,6 +482,7 @@ partial class GeminiDockUiaHelper {
         AutomationElement bestInput = null;
         int bestInputScore = -1;
         bool bestInputQuill = false;
+        bool bestInputQuillBlank = false;
         try {
             using (MakeCtrlCache().Activate()) {
                 var all = cand.Doc.FindAll(TreeScope.Subtree, cond);
@@ -503,6 +504,7 @@ partial class GeminiDockUiaHelper {
                                 bestInputScore = inputScore;
                                 bestInput = el;
                                 bestInputQuill = quill;
+                                bestInputQuillBlank = quill && IsQuillBlankClass(cls);
                             }
                         } else if (ct == ControlType.Button) {
                             btnCount++;
@@ -571,13 +573,17 @@ partial class GeminiDockUiaHelper {
                     if (IsCommandTimedOut()) return CommandTimedOutResult("读取输入框草稿超时。");
                     hasInput = true;
                     hasQuill = bestInputQuill;
-                    string rawDraft = CachedValue(bestInput);
-                    if (bestInputQuill && string.IsNullOrEmpty(rawDraft)) {
-                        string draftErr;
-                        if (!TryReadText(bestInput, 256, out rawDraft, out draftErr))
-                            return InspectionFailed(outObj, draftErr);
+                    if (bestInputQuillBlank) {
+                        inputDraftLen = 0;
+                    } else {
+                        string rawDraft = CachedValue(bestInput);
+                        if (bestInputQuill && string.IsNullOrEmpty(rawDraft)) {
+                            string draftErr;
+                            if (!TryReadText(bestInput, 256, out rawDraft, out draftErr))
+                                return InspectionFailed(outObj, draftErr);
+                        }
+                        inputDraftLen = CleanInputText(rawDraft).Length;
                     }
-                    inputDraftLen = CleanInputText(rawDraft).Length;
                 }
             }
         } catch (Exception ex) {
@@ -1053,6 +1059,7 @@ partial class GeminiDockUiaHelper {
             return true;
         }
         if (edit == null) return false;
+        if (IsQuillBlankEditor(edit)) return false;
         string draft = TryValue(edit);
         if (draft.Length == 0) {
             string textErr;
@@ -1306,10 +1313,15 @@ partial class GeminiDockUiaHelper {
                     }
                     if (input != null) {
                         try {
-                            object pat;
-                            if (input.TryGetCachedPattern(ValuePattern.Pattern, out pat)) {
-                                draft = ((ValuePattern)pat).Cached.Value;
-                                hasDraft = draft != null;
+                            if (IsQuillBlankClass(input.Cached.ClassName)) {
+                                draft = "";
+                                hasDraft = true;
+                            } else {
+                                object pat;
+                                if (input.TryGetCachedPattern(ValuePattern.Pattern, out pat)) {
+                                    draft = ((ValuePattern)pat).Cached.Value;
+                                    hasDraft = draft != null;
+                                }
                             }
                         } catch (ElementNotAvailableException) {}
                         catch (InvalidOperationException) {}
