@@ -396,8 +396,14 @@ partial class GeminiDockUiaHelper {
         return outObj;
     }
 
+    static Dictionary<string, object> InspectionTimedOut(Dictionary<string, object> outObj, string message) {
+        var result = CommandTimedOutResult(message);
+        result["has_folder_selection"] = outObj["has_folder_selection"];
+        return result;
+    }
+
     static Dictionary<string, object> InspectDoc(DocCandidate cand, bool includeResponses, IntPtr primaryHwnd = default(IntPtr)) {
-        var outObj = new Dictionary<string, object>();
+        var outObj = new Dictionary<string, object> { { "has_folder_selection", false } };
         if (cand == null || cand.Doc == null || cand.Score < 40) {
             outObj["ok"] = false;
             outObj["has_doc"] = false;
@@ -432,7 +438,7 @@ partial class GeminiDockUiaHelper {
             };
             return outObj;
         }
-        if (IsCommandTimedOut()) return CommandTimedOutResult("检查 Gemini 页面状态超时。");
+        if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "检查 Gemini 页面状态超时。");
 
         string url = TryValue(cand.Doc);
         if (string.IsNullOrEmpty(url)) url = cand.Url;
@@ -487,7 +493,7 @@ partial class GeminiDockUiaHelper {
             using (MakeCtrlCache().Activate()) {
                 var all = cand.Doc.FindAll(TreeScope.Subtree, cond);
                 foreach (AutomationElement el in all) {
-                    if (IsCommandTimedOut()) return CommandTimedOutResult("遍历 Gemini 页面控件超时。");
+                    if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "遍历 Gemini 页面控件超时。");
                     try {
                         var ct = el.Cached.ControlType;
                         string name = (el.Cached.Name ?? "").Trim();
@@ -508,6 +514,8 @@ partial class GeminiDockUiaHelper {
                             }
                         } else if (ct == ControlType.Button) {
                             btnCount++;
+                            if (enabled && HasFolderChipSelection(cls) && !IsInsideMessageOrSidebar(el, cand.Doc))
+                                outObj["has_folder_selection"] = true;
                             if (!busy && enabled && !offscreen && IsDocumentStopButton(el, cand.Doc, name, cls, aid)) busy = true;
                             if (!hasSend && ScoreSendButton(el, cand.Doc) >= 0) hasSend = true;
                             if (!hasAccount && !offscreen && IsAccountControl(name, cls, aid, "")
@@ -570,7 +578,7 @@ partial class GeminiDockUiaHelper {
                     catch (COMException) { continue; }
                 }
                 if (bestInput != null) {
-                    if (IsCommandTimedOut()) return CommandTimedOutResult("读取输入框草稿超时。");
+                    if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "读取输入框草稿超时。");
                     hasInput = true;
                     hasQuill = bestInputQuill;
                     if (bestInputQuillBlank) {
@@ -591,23 +599,23 @@ partial class GeminiDockUiaHelper {
         }
 
         if (includeResponses) {
-            if (IsCommandTimedOut()) return CommandTimedOutResult("读取 Gemini 回复超时。");
+            if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "读取 Gemini 回复超时。");
             int respCount;
             bool responseTruncated;
             string lastReply, respError;
             if (!ReadResponses(cand.Doc, out respCount, out lastReply, out responseTruncated, out respError)) {
                 if (respError == "uia_timeout" || IsCommandTimedOut())
-                    return CommandTimedOutResult("读取 Gemini 回复超时。");
+                    return InspectionTimedOut(outObj, "读取 Gemini 回复超时。");
                 return InspectionFailed(outObj, respError);
             }
             outObj["response_truncated"] = responseTruncated;
             outObj["resp_count"] = respCount;
             outObj["last_reply"] = lastReply;
         } else if (string.IsNullOrEmpty(convId) && IsBareAppUrl(url)) {
-            if (IsCommandTimedOut()) return CommandTimedOutResult("统计 Gemini 回复数量超时。");
+            if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "统计 Gemini 回复数量超时。");
             int count = CountResponseGroups(cand.Doc);
             if (count < 0) {
-                if (IsCommandTimedOut()) return CommandTimedOutResult("统计 Gemini 回复数量超时。");
+                if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "统计 Gemini 回复数量超时。");
                 return InspectionFailed(outObj, "无法读取 Gemini 回复数量。");
             }
             outObj["resp_count"] = count;
@@ -734,6 +742,7 @@ partial class GeminiDockUiaHelper {
             { "send_button", SummarizeLandmark(new List<LandmarkEntry>()) },
             { "stop_button", SummarizeLandmark(new List<LandmarkEntry>()) },
             { "mode_picker", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "folder_chip", SummarizeLandmark(new List<LandmarkEntry>()) },
             { "ui_mode_buttons", SummarizeLandmark(new List<LandmarkEntry>()) },
             { "approval_buttons", SummarizeLandmark(new List<LandmarkEntry>()) },
             { "sidebar_toggle", SummarizeLandmark(new List<LandmarkEntry>()) },
@@ -782,6 +791,7 @@ partial class GeminiDockUiaHelper {
         var sendEntries = new List<LandmarkEntry>();
         var stopEntries = new List<LandmarkEntry>();
         var modePickerEntries = new List<LandmarkEntry>();
+        var folderChipEntries = new List<LandmarkEntry>();
         var uiModeEntries = new List<LandmarkEntry>();
         var approvalEntries = new List<LandmarkEntry>();
         var sidebarEntries = new List<LandmarkEntry>();
@@ -805,6 +815,7 @@ partial class GeminiDockUiaHelper {
         );
         try {
             using (MakeCtrlCache().Activate()) {
+                if (IsCommandTimedOut()) return CommandTimedOutResult("UIA 地标诊断超时。");
                 var all = cand.Doc.FindAll(TreeScope.Subtree, cond);
                 foreach (AutomationElement el in all) {
                     if (IsCommandTimedOut()) return CommandTimedOutResult("UIA 地标诊断超时。");
@@ -825,6 +836,10 @@ partial class GeminiDockUiaHelper {
                                 inputEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, inputScore, "", true));
                             }
                         } else if (ct == ControlType.Button) {
+                            int chipScore = ScoreFolderChipButton(el, cand.Doc);
+                            if (chipScore >= 0) {
+                                folderChipEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, chipScore, "", true));
+                            }
                             int sendScore = ScoreSendButtonDiagnostic(el, cand.Doc);
                             if (sendScore >= 0) {
                                 sendEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, sendScore, name, false));
@@ -904,6 +919,7 @@ partial class GeminiDockUiaHelper {
             groupCache.Add(AutomationElement.IsOffscreenProperty);
             groupCache.TreeScope = TreeScope.Element;
             using (groupCache.Activate()) {
+                if (IsCommandTimedOut()) return CommandTimedOutResult("UIA 地标诊断超时。");
                 var groups = cand.Doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
                 foreach (AutomationElement g in groups) {
                     if (IsCommandTimedOut()) return CommandTimedOutResult("UIA 地标诊断超时。");
@@ -947,6 +963,7 @@ partial class GeminiDockUiaHelper {
             { "send_button", SummarizeLandmark(sendEntries) },
             { "stop_button", SummarizeLandmark(stopEntries) },
             { "mode_picker", SummarizeLandmark(modePickerEntries) },
+            { "folder_chip", SummarizeLandmark(folderChipEntries) },
             { "ui_mode_buttons", SummarizeLandmark(uiModeEntries) },
             { "approval_buttons", SummarizeLandmark(approvalEntries) },
             { "sidebar_toggle", SummarizeLandmark(sidebarEntries) },
@@ -1196,8 +1213,16 @@ partial class GeminiDockUiaHelper {
             }
             if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written)
                     || CleanInputText(written) == "" || CleanInputText(written) != cleanExpected) {
+                if (IsCommandTimedOut()) {
+                    ClearUnsentPrompt(cand.Doc, edit);
+                    return CommandTimedOutResult("重试写入输入框前超时，已清空未发送草稿。");
+                }
                 FreshInputValuePattern(cand.Doc, edit).SetValue(text);
                 SleepGuardingCloak(200);
+                if (IsCommandTimedOut()) {
+                    ClearUnsentPrompt(cand.Doc, edit);
+                    return CommandTimedOutResult("重试写入输入框后超时，已清空未发送草稿。");
+                }
                 if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written)
                         || CleanInputText(written) == "" || CleanInputText(written) != cleanExpected) {
                     ClearUnsentPrompt(cand.Doc, edit);
@@ -1856,6 +1881,7 @@ partial class GeminiDockUiaHelper {
             if (!expanded && !IsCommandTimedOut()) {
                 expanded = HasVisibleModelOverlay(cand.Doc) || HasVisibleModelOverlay(searchScope) || InvokeEl(picker);
             }
+            ReleaseCloakFocusNow();
             if (!expanded) {
                 if (IsCommandTimedOut()) return CommandTimedOutResult("展开模型选择菜单超时。");
                 res["ok"] = false;
@@ -2022,6 +2048,8 @@ partial class GeminiDockUiaHelper {
             try { winRoot = AutomationElement.FromHandle(cand.Hwnd); } catch {}
         }
 
+        AutomationElement searchScope = winRoot ?? cand.Doc;
+        if (IsCommandTimedOut()) return CommandTimedOutResult("展开文件夹列表前超时。");
         bool expanded = false;
         bool bound = false;
         try {
@@ -2036,7 +2064,7 @@ partial class GeminiDockUiaHelper {
                 }
             } catch {}
             if (!expanded && !IsCommandTimedOut()) {
-                expanded = InvokeEl(chip);
+                expanded = FolderListOpen(cand.Doc, searchScope) || (!IsCommandTimedOut() && InvokeEl(chip));
             }
             ReleaseCloakFocusNow();
             if (!expanded) {
@@ -2047,21 +2075,20 @@ partial class GeminiDockUiaHelper {
                 return res;
             }
 
+            AutomationElement optionScope = cand.Doc;
             bool listFound = false;
             string optName = "", optLabel = "", optNorm = "";
             bool optSelected = false, optOffscreen = false;
             AutomationElement option = null;
             var openSw = Stopwatch.StartNew();
             while (openSw.ElapsedMilliseconds < 1500 && option == null && !IsCommandTimedOut()) {
-                option = FindFolderOptionInScope(cand.Doc, targetNorm, out listFound,
+                optionScope = cand.Doc;
+                option = FindFolderOptionInScope(optionScope, targetNorm, out listFound,
                     out optName, out optLabel, out optNorm, out optSelected, out optOffscreen);
-                if (option == null && !listFound && winRoot != null) {
-                    bool sameScope = false;
-                    try { sameScope = Automation.Compare(cand.Doc, winRoot); } catch {}
-                    if (!sameScope) {
-                        option = FindFolderOptionInScope(winRoot, targetNorm, out listFound,
-                            out optName, out optLabel, out optNorm, out optSelected, out optOffscreen);
-                    }
+                if (option == null && !listFound && searchScope != cand.Doc) {
+                    optionScope = searchScope;
+                    option = FindFolderOptionInScope(optionScope, targetNorm, out listFound,
+                        out optName, out optLabel, out optNorm, out optSelected, out optOffscreen);
                 }
                 if (option != null || (listFound && openSw.ElapsedMilliseconds >= 350)) break;
                 SleepGuardingCloak(90);
@@ -2101,23 +2128,31 @@ partial class GeminiDockUiaHelper {
             string afterName = chipName, afterClass = chipClass;
             foreach (string patName in new[] { "InvokePattern.Invoke", "SelectionItemPattern.Select" }) {
                 if (IsCommandTimedOut()) break;
+                if (patName == "SelectionItemPattern.Select") {
+                    // Invoke may replace the list item, even when its provider reports a failure.
+                    if (!IsFolderChipExpanded(cand.Doc, chip, searchScope)) break;
+                    string refreshedNorm, refreshedName;
+                    option = FindFolderOptionInScope(optionScope, targetNorm, out listFound,
+                        out refreshedName, out optLabel, out refreshedNorm, out optSelected, out optOffscreen);
+                    if (option == null || refreshedNorm != optNorm || IsCommandTimedOut()) break;
+                    optName = refreshedName;
+                }
                 if (!TryActivateOptionPattern(option, patName)) continue;
                 usedMethod = patName;
-                ReleaseCloakFocusNow();
                 var patSw = Stopwatch.StartNew();
                 while (patSw.ElapsedMilliseconds < 1500 && !IsCommandTimedOut()) {
                     SleepGuardingCloak(100);
-                    FindFolderChipButton(cand.Doc, out afterName, out afterClass);
+                    chip = FindFolderChipButton(cand.Doc, out afterName, out afterClass) ?? chip;
                     bool selectedNow = HasFolderChipSelection(afterClass);
                     bool labelMatches = string.IsNullOrEmpty(expectedLabel)
                         || string.Equals(afterName, expectedLabel, StringComparison.OrdinalIgnoreCase);
-                    if (selectedNow && labelMatches && !IsFolderChipExpanded(cand.Doc, chip)) {
+                    if (selectedNow && labelMatches && !IsFolderChipExpanded(cand.Doc, chip, searchScope)) {
+                        expanded = false;
                         bound = true;
                         break;
                     }
                 }
                 if (bound || IsCommandTimedOut()) break;
-                if (!IsFolderChipExpanded(cand.Doc, chip)) break;
             }
 
             if (!bound && IsCommandTimedOut()) return CommandTimedOutResult("绑定已挂载文件夹超时。");
@@ -2131,22 +2166,7 @@ partial class GeminiDockUiaHelper {
             if (!bound) res["reason"] = "folder_select_unconfirmed";
             return res;
         } finally {
-            if (expanded) {
-                if (IsCommandTimedOut()) {
-                    try {
-                        object pat;
-                        if (chip != null && chip.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
-                            var ecp = (ExpandCollapsePattern)pat;
-                            var state = ecp.Current.ExpandCollapseState;
-                            if (state == ExpandCollapseState.Expanded || state == ExpandCollapseState.PartiallyExpanded) {
-                                ecp.Collapse();
-                            }
-                        }
-                    } catch {}
-                } else if (IsFolderChipExpanded(cand.Doc, chip)) {
-                    TryCollapseFolderChip(cand.Doc, chip);
-                }
-            }
+            if (expanded) TryCollapseFolderChip(cand.Doc, chip, searchScope);
             ReleaseCloakFocusNow();
         }
     }

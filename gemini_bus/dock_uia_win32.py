@@ -227,6 +227,63 @@ def _acquire_compile_locks(lock, lock_path: Path, lock_deadline: float):
             yield
 
 
+def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path]) -> str:
+    try:
+        res = subprocess.run(
+            [
+                str(csc),
+                '/noconfig',
+                '/nologo',
+                '/utf8output',
+                '/codepage:65001',
+                '/optimize+',
+                '/warnaserror+',
+                f'/out:{exe_tmp}',
+                f'/r:{wpf / "UIAutomationClient.dll"}',
+                f'/r:{wpf / "UIAutomationTypes.dll"}',
+                f'/r:{wpf / "WindowsBase.dll"}',
+                '/r:System.dll',
+                '/r:System.Core.dll',
+                '/r:System.Management.dll',
+                '/r:System.Web.Extensions.dll',
+                *(str(cs_tmp) for cs_tmp in cs_tmps),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=30,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except FileNotFoundError as exc:
+        raise _UiaDotnetMissingError(f'.NET Framework compiler not found: {csc}') from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _UiaCompileFailedError(f'Timed out compiling UIA helper: {exc}') from exc
+    exe_stat = _assert_not_reparse_regular(exe_tmp)
+    if res.returncode != 0 or exe_stat is None or not exe_stat.st_size:
+        detail = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()
+        if not detail:
+            detail = f'csc.exe exited with code {res.returncode} without a usable executable.'
+        raise _UiaCompileFailedError(f'Failed to compile UIA helper: {detail}')
+    return _sha256_regular_file(exe_tmp)
+
+
+def _prune_helper_cache(target_dir: Path, exe_path: Path, sha_path: Path) -> None:
+    # Prune stale helper versions cleanly: never delete .sha256 while its .exe is still in use.
+    for stale_exe in target_dir.glob('dock_uia_helper_*.exe'):
+        if stale_exe == exe_path:
+            continue
+        _remove_cache_file(stale_exe)
+        if not os.path.lexists(stale_exe):
+            _remove_cache_file(_helper_sha_path(stale_exe))
+    for stale_sha in target_dir.glob('dock_uia_helper_*.sha256'):
+        if stale_sha == sha_path:
+            continue
+        if not os.path.lexists(stale_sha.with_suffix('.exe')):
+            _remove_cache_file(stale_sha)
+
+
 def ensure_compiled_helper(
     cache_dir: Path,
     *,
@@ -253,7 +310,7 @@ def ensure_compiled_helper(
     exe_path = target_dir / f'dock_uia_helper_{digest}.exe'
     sha_path = _helper_sha_path(exe_path)
     lock_path = target_dir / 'helper_compile.lock'
-    if not tightened and os.path.lexists(exe_path) and os.path.lexists(sha_path):
+    if not tightened and all(map(os.path.lexists, (exe_path, sha_path))):
         ok, actual = verify_helper_integrity_locked(
             exe_path, sha_path, expected_sha=expected_sha,
             retry_timeout=max(0.0, lock_deadline - time.monotonic()), raise_on_busy=True,
@@ -264,7 +321,7 @@ def ensure_compiled_helper(
     with _acquire_compile_locks(_COMPILE_LOCK, lock_path, lock_deadline):
         if tightened:
             purge_helper_cache_files(target_dir)
-            if os.path.lexists(exe_path) or os.path.lexists(sha_path):
+            if any(map(os.path.lexists, (exe_path, sha_path))):
                 raise _UiaHelperUnsafeError(
                     f'Refusing to reuse pre-existing UIA helper cache after ACL tightening: {exe_path}'
                 )
@@ -294,45 +351,7 @@ def ensure_compiled_helper(
             for cs_tmp, (_, content) in zip(cs_tmps, sources):
                 with cs_tmp.open('x', encoding='utf-8', newline='\n') as source:
                     source.write(content)
-            try:
-                res = subprocess.run(
-                    [
-                        str(csc),
-                        '/noconfig',
-                        '/nologo',
-                        '/utf8output',
-                        '/codepage:65001',
-                        '/optimize+',
-                        '/warnaserror+',
-                        f'/out:{exe_tmp}',
-                        f'/r:{wpf / "UIAutomationClient.dll"}',
-                        f'/r:{wpf / "UIAutomationTypes.dll"}',
-                        f'/r:{wpf / "WindowsBase.dll"}',
-                        '/r:System.dll',
-                        '/r:System.Core.dll',
-                        '/r:System.Management.dll',
-                        '/r:System.Web.Extensions.dll',
-                        *(str(cs_tmp) for cs_tmp in cs_tmps),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding='utf-8',
-                    errors='replace',
-                    timeout=30,
-                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-                )
-            except FileNotFoundError as exc:
-                raise _UiaDotnetMissingError(f'.NET Framework compiler not found: {csc}') from exc
-            except subprocess.TimeoutExpired as exc:
-                raise _UiaCompileFailedError(f'Timed out compiling UIA helper: {exc}') from exc
-            exe_stat = _assert_not_reparse_regular(exe_tmp)
-            if res.returncode != 0 or exe_stat is None or not exe_stat.st_size:
-                detail = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()
-                if not detail:
-                    detail = f'csc.exe exited with code {res.returncode} without a usable executable.'
-                raise _UiaCompileFailedError(f'Failed to compile UIA helper: {detail}')
-            compiled_sha = _sha256_regular_file(exe_tmp)
+            compiled_sha = _compile_helper(csc, wpf, exe_tmp, cs_tmps)
             _assert_not_reparse_regular(exe_path)
             _assert_not_reparse_regular(sha_path)
             try:
@@ -355,18 +374,7 @@ def ensure_compiled_helper(
                 if not (_helper_file_acl_ok(exe_path) and _helper_file_acl_ok(sha_path)):
                     raise _UiaHelperUnsafeError(f'Compiled UIA helper failed file ACL verification: {exe_path}')
                 raise _UiaCompileFailedError(f'Compiled UIA helper failed SHA-256 verification: {exe_path}')
-            # Prune stale helper versions cleanly: never delete .sha256 while its .exe is still in use.
-            for stale_exe in target_dir.glob('dock_uia_helper_*.exe'):
-                if stale_exe == exe_path:
-                    continue
-                _remove_cache_file(stale_exe)
-                if not os.path.lexists(stale_exe):
-                    _remove_cache_file(_helper_sha_path(stale_exe))
-            for stale_sha in target_dir.glob('dock_uia_helper_*.sha256'):
-                if stale_sha == sha_path:
-                    continue
-                if not os.path.lexists(stale_sha.with_suffix('.exe')):
-                    _remove_cache_file(stale_sha)
+            _prune_helper_cache(target_dir, exe_path, sha_path)
             return exe_path, actual
         finally:
             for tmp in (*cs_tmps, exe_tmp):
@@ -436,6 +444,166 @@ def _window_pid_win32(hwnd: int) -> int:
     return int(pid.value)
 
 
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = 0x8, 0x20, 0x80
+WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x80000, 0x08000000
+CLOAK_MASK = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+LWA_ALPHA = 2
+HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
+WPF_RESTORETOMAXIMIZED = 0x0002
+SW_SHOWMINNOACTIVE, SW_HIDE = 7, 0
+
+
+def _uncloak_target_error(u32, hwnd: int, allowed_pids: set[int] | None) -> dict | None:
+    if not u32.IsWindow(hwnd):
+        return {'error': 'no_window'}
+    if allowed_pids is not None and not allowed_pids:
+        return {'error': 'pid_mismatch'}
+    if allowed_pids is not None:
+        pid = wintypes.DWORD()
+        if not u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+            err = ctypes.get_last_error()
+            return {'error': 'pid_mismatch' if u32.IsWindow(hwnd) else 'no_window', 'winerror': err}
+        if pid.value not in allowed_pids:
+            return {'error': 'pid_mismatch' if u32.IsWindow(hwnd) else 'no_window'}
+    cls_buf = ctypes.create_unicode_buffer(128)
+    if not u32.GetClassNameW(hwnd, cls_buf, len(cls_buf)) and not u32.IsWindow(hwnd):
+        return {'error': 'no_window'}
+    if cls_buf.value != 'Chrome_WidgetWin_1':
+        return {'error': 'window_mismatch'}
+    title_buf = ctypes.create_unicode_buffer(256)
+    if not u32.GetWindowTextW(hwnd, title_buf, len(title_buf)) and not u32.IsWindow(hwnd):
+        return {'error': 'no_window'}
+    if _MINI_TITLE_RE.search(title_buf.value.strip()):
+        return {'error': 'window_mismatch'}
+    return None
+
+
+def _read_style(u32, target: int) -> int:
+    get_ex = u32.GetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else u32.GetWindowLongW
+    ctypes.set_last_error(0)
+    style = get_ex(target, GWL_EXSTYLE)
+    if not style and ctypes.get_last_error():
+        raise ctypes.WinError(ctypes.get_last_error())
+    return style & 0xffffffff
+
+
+def _read_alpha(u32, style: int, target: int) -> int:
+    if not style & WS_EX_LAYERED:
+        return 255
+    key, alpha, attrs = wintypes.DWORD(), ctypes.c_ubyte(), wintypes.DWORD()
+    ctypes.set_last_error(0)
+    if u32.GetLayeredWindowAttributes(target, ctypes.byref(key), ctypes.byref(alpha), ctypes.byref(attrs)):
+        return alpha.value if attrs.value & LWA_ALPHA else 255
+    return -1
+
+
+def _restore_foreground(u32, hwnd: int, prev_fg: int, target_pids: set[int], was_topmost: bool,
+                        is_dwm_cloaked: Callable[[int], bool], set_position: Callable[[int], None]) -> None:
+    def find_fallback_foreground(cur_pid_val: int) -> tuple[int, int]:
+        found = [0, 0]
+
+        def _enum_cb(candidate: int, _lparam: int) -> bool:
+            if not candidate or candidate == hwnd:
+                return True
+            with suppress(OSError):
+                if not u32.IsWindowVisible(candidate) or u32.IsIconic(candidate):
+                    return True
+                cand_pid = wintypes.DWORD()
+                if not u32.GetWindowThreadProcessId(candidate, ctypes.byref(cand_pid)) or not cand_pid.value:
+                    return True
+                if cand_pid.value in target_pids or cand_pid.value == cur_pid_val:
+                    return True
+                style = _read_style(u32, candidate)
+                if style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
+                    return True
+                if style & WS_EX_LAYERED and _read_alpha(u32, style, candidate) <= 0:
+                    return True
+                rect = wintypes.RECT()
+                if not u32.GetWindowRect(candidate, ctypes.byref(rect)):
+                    return True
+                if (rect.right - rect.left) < 50 or (rect.bottom - rect.top) < 50:
+                    return True
+                if is_dwm_cloaked(candidate):
+                    return True
+                found[0] = int(candidate)
+                found[1] = int(cand_pid.value)
+                return False
+            return True
+
+        with suppress(OSError):
+            u32.EnumWindows(_ENUM_WINDOWS_PROC(_enum_cb), 0)
+        return found[0], found[1]
+
+    def previous_thread(cur_pid_val: int) -> tuple[int, int]:
+        if (prev_fg <= 0 or prev_fg == hwnd or not u32.IsWindow(prev_fg)
+                or not u32.IsWindowVisible(prev_fg) or u32.IsIconic(prev_fg) or is_dwm_cloaked(prev_fg)):
+            return 0, 0
+        pid = wintypes.DWORD()
+        tid = u32.GetWindowThreadProcessId(prev_fg, ctypes.byref(pid))
+        if not tid or not pid.value or pid.value in target_pids or pid.value == cur_pid_val:
+            return 0, 0
+        with suppress(OSError):
+            style = _read_style(u32, prev_fg)
+            if not style & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) and _read_alpha(u32, style, prev_fg) > 0:
+                return tid, pid.value
+        return 0, 0
+
+    current = u32.GetForegroundWindow()
+    if not current:
+        return
+    cur_pid = wintypes.DWORD()
+    cur_tid = u32.GetWindowThreadProcessId(current, ctypes.byref(cur_pid))
+    if current != hwnd and cur_pid.value not in target_pids:
+        return
+
+    prev_tid, prev_pid = previous_thread(cur_pid.value)
+    my_tid = _win_dll('kernel32').GetCurrentThreadId()
+    u32.LockSetForegroundWindow(2)  # LSFW_UNLOCK
+    attached = []
+    try:
+        for tid in (cur_tid, prev_tid):
+            if tid and tid != my_tid and tid not in attached and u32.AttachThreadInput(my_tid, tid, True):
+                attached.append(tid)
+        if prev_tid:
+            u32.AllowSetForegroundWindow(prev_pid)
+            if u32.SetForegroundWindow(prev_fg):
+                return
+        if not was_topmost:
+            set_position(HWND_BOTTOM)
+        if prev_tid:
+            u32.AllowSetForegroundWindow(prev_pid)
+            if u32.SetForegroundWindow(prev_fg):
+                return
+        fb_hwnd, fb_pid = find_fallback_foreground(cur_pid.value)
+        if fb_hwnd:
+            u32.AllowSetForegroundWindow(fb_pid)
+            u32.SetForegroundWindow(fb_hwnd)
+    finally:
+        for tid in reversed(attached):
+            with suppress(OSError):
+                u32.AttachThreadInput(my_tid, tid, False)
+
+
+def _restore_placement(u32, hwnd: int) -> None:
+    wp = _WINDOWPLACEMENT(length=ctypes.sizeof(_WINDOWPLACEMENT))
+    get_dpi = getattr(u32, 'GetWindowDpiAwarenessContext', None)
+    set_dpi = getattr(u32, 'SetThreadDpiAwarenessContext', None)
+    previous = None
+    if get_dpi and set_dpi:
+        context = get_dpi(hwnd)
+        if context:
+            previous = set_dpi(context)
+    try:
+        if u32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            wp.flags |= WPF_RESTORETOMAXIMIZED
+            wp.showCmd = SW_SHOWMINNOACTIVE
+            u32.SetWindowPlacement(hwnd, ctypes.byref(wp))
+    finally:
+        if previous:
+            set_dpi(previous)
+
+
 def _uncloak_hwnd_win32_fallback(
     hwnd: int, orig_ex_style: int, was_iconic: bool, was_visible: bool, allowed_pids: set[int] | None = None,
     *, was_topmost: bool = False, restore_maximized: bool = False, orig_prev_hwnd: int = 0,
@@ -446,68 +614,8 @@ def _uncloak_hwnd_win32_fallback(
         return result
     u32 = _win_dll('user32')
 
-    def restore_error(exc: OSError) -> dict:
-        if getattr(exc, 'winerror', None) == 1400 or not u32.IsWindow(hwnd):
-            return {**result, 'error': 'no_window', 'winerror': getattr(exc, 'winerror', 0) or 1400}
-        return {**result, 'error': 'restore_failed', 'winerror': getattr(exc, 'winerror', 0), 'message': str(exc)}
-
-    try:
-        if not u32.IsWindow(hwnd):
-            return {**result, 'error': 'no_window'}
-        if allowed_pids is not None and not allowed_pids:
-            return {**result, 'error': 'pid_mismatch'}
-        target_pids = allowed_pids or set()
-        if allowed_pids is not None:
-            pid = wintypes.DWORD()
-            if not u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
-                err = ctypes.get_last_error()
-                return {**result, 'error': 'pid_mismatch' if u32.IsWindow(hwnd) else 'no_window', 'winerror': err}
-            if pid.value not in allowed_pids:
-                return {**result, 'error': 'pid_mismatch' if u32.IsWindow(hwnd) else 'no_window'}
-        cls_buf = ctypes.create_unicode_buffer(128)
-        if not u32.GetClassNameW(hwnd, cls_buf, len(cls_buf)) and not u32.IsWindow(hwnd):
-            return {**result, 'error': 'no_window'}
-        if cls_buf.value != 'Chrome_WidgetWin_1':
-            return {**result, 'error': 'window_mismatch'}
-        title_buf = ctypes.create_unicode_buffer(256)
-        if not u32.GetWindowTextW(hwnd, title_buf, len(title_buf)) and not u32.IsWindow(hwnd):
-            return {**result, 'error': 'no_window'}
-        if _MINI_TITLE_RE.search(title_buf.value.strip()):
-            return {**result, 'error': 'window_mismatch'}
-    except OSError as exc:
-        return restore_error(exc)
-
-    is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
-    get_ex = u32.GetWindowLongPtrW if is_64 else u32.GetWindowLongW
-    set_ex = u32.SetWindowLongPtrW if is_64 else u32.SetWindowLongW
-    GWL_EXSTYLE = -20
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = 0x8, 0x20, 0x80
-    WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x80000, 0x08000000
-    cloak_mask = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
-    LWA_ALPHA = 2
-    HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
-    WPF_RESTORETOMAXIMIZED = 0x0002
-    SW_SHOWMINNOACTIVE, SW_HIDE = 7, 0
     flags = 0x0001 | 0x0002 | 0x0010 | 0x0020 | 0x0200  # Same SWP flags as CmdPrimaryCloak.
     last_err = 0
-
-    def read_style(target: int = hwnd) -> int:
-        ctypes.set_last_error(0)
-        style = get_ex(target, GWL_EXSTYLE)
-        if not style and ctypes.get_last_error():
-            raise ctypes.WinError(ctypes.get_last_error())
-        return style & 0xffffffff
-
-    def read_alpha(style: int, target: int = hwnd) -> int:
-        nonlocal last_err
-        if not style & WS_EX_LAYERED:
-            return 255
-        key, alpha, attrs = wintypes.DWORD(), ctypes.c_ubyte(), wintypes.DWORD()
-        if u32.GetLayeredWindowAttributes(target, ctypes.byref(key), ctypes.byref(alpha), ctypes.byref(attrs)):
-            return alpha.value if attrs.value & LWA_ALPHA else 255
-        if target == hwnd:
-            last_err = ctypes.get_last_error()
-        return -1
 
     def set_position(anchor: int) -> None:
         nonlocal last_err
@@ -530,10 +638,10 @@ def _uncloak_hwnd_win32_fallback(
     def can_anchor(candidate: int) -> bool:
         if not u32.IsWindow(candidate) or not u32.IsWindowVisible(candidate):
             return False
-        style = read_style(candidate)
+        style = _read_style(u32, candidate)
         if bool(style & WS_EX_TOPMOST) != was_topmost or style & WS_EX_TOOLWINDOW:
             return False
-        if style & WS_EX_LAYERED and (read_alpha(style, candidate) <= 0 or style & cloak_mask == cloak_mask):
+        if style & WS_EX_LAYERED and (_read_alpha(u32, style, candidate) <= 0 or style & CLOAK_MASK == CLOAK_MASK):
             return False
         rect = wintypes.RECT()
         if not u32.GetWindowRect(candidate, ctypes.byref(rect)) or rect.right <= rect.left or rect.bottom <= rect.top:
@@ -541,7 +649,7 @@ def _uncloak_hwnd_win32_fallback(
         return not is_dwm_cloaked(candidate)
 
     def restore_z_order() -> None:
-        if was_topmost and not (read_style() & WS_EX_TOPMOST):
+        if was_topmost and not (_read_style(u32, hwnd) & WS_EX_TOPMOST):
             set_position(HWND_TOPMOST)
         anchor = HWND_TOPMOST if was_topmost else HWND_BOTTOM
         if not was_iconic and was_visible and orig_prev_hwnd > 0 and orig_prev_hwnd != hwnd:
@@ -549,125 +657,45 @@ def _uncloak_hwnd_win32_fallback(
                 if can_anchor(orig_prev_hwnd):
                     anchor = orig_prev_hwnd
         set_position(anchor)
-        if was_topmost and not (read_style() & WS_EX_TOPMOST):
+        if was_topmost and not (_read_style(u32, hwnd) & WS_EX_TOPMOST):
             set_position(HWND_TOPMOST)
-        elif not was_topmost and read_style() & WS_EX_TOPMOST:
+        elif not was_topmost and _read_style(u32, hwnd) & WS_EX_TOPMOST:
             set_position(HWND_NOTOPMOST)
 
-    def find_fallback_foreground(cur_pid_val: int) -> tuple[int, int]:
-        found = [0, 0]
-
-        def _enum_cb(candidate: int, _lparam: int) -> bool:
-            if not candidate or candidate == hwnd:
-                return True
-            with suppress(OSError):
-                if not u32.IsWindowVisible(candidate) or u32.IsIconic(candidate):
-                    return True
-                cand_pid = wintypes.DWORD()
-                if not u32.GetWindowThreadProcessId(candidate, ctypes.byref(cand_pid)) or not cand_pid.value:
-                    return True
-                if cand_pid.value in target_pids or cand_pid.value == cur_pid_val:
-                    return True
-                style = read_style(candidate)
-                if style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT):
-                    return True
-                if style & WS_EX_LAYERED and read_alpha(style, candidate) <= 0:
-                    return True
-                rect = wintypes.RECT()
-                if not u32.GetWindowRect(candidate, ctypes.byref(rect)):
-                    return True
-                if (rect.right - rect.left) < 50 or (rect.bottom - rect.top) < 50:
-                    return True
-                if is_dwm_cloaked(candidate):
-                    return True
-                found[0] = int(candidate)
-                found[1] = int(cand_pid.value)
-                return False
-            return True
-
-        with suppress(OSError):
-            u32.EnumWindows(_ENUM_WINDOWS_PROC(_enum_cb), 0)
-        return found[0], found[1]
-
-    def restore_foreground() -> None:
-        current = u32.GetForegroundWindow()
-        if not current:
-            return
-        cur_pid = wintypes.DWORD()
-        cur_tid = u32.GetWindowThreadProcessId(current, ctypes.byref(cur_pid))
-        if current != hwnd and cur_pid.value not in target_pids:
-            return
-
-        prev_pid = wintypes.DWORD()
-        prev_tid = 0
-        has_prev = (
-            prev_fg > 0 and prev_fg != hwnd
-            and bool(u32.IsWindow(prev_fg)) and bool(u32.IsWindowVisible(prev_fg))
-            and not bool(u32.IsIconic(prev_fg))
-            and not is_dwm_cloaked(prev_fg)
-        )
-        if has_prev:
-            prev_tid = u32.GetWindowThreadProcessId(prev_fg, ctypes.byref(prev_pid))
-            if not prev_tid or not prev_pid.value or prev_pid.value in target_pids or prev_pid.value == cur_pid.value:
-                has_prev = False
-                prev_tid = 0
-            else:
-                try:
-                    prev_style = read_style(prev_fg)
-                    if (prev_style & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)
-                            or (prev_style & WS_EX_LAYERED and read_alpha(prev_style, prev_fg) <= 0)):
-                        has_prev = False
-                        prev_tid = 0
-                except OSError:
-                    has_prev = False
-                    prev_tid = 0
-
-        my_tid = _win_dll('kernel32').GetCurrentThreadId()
-        u32.LockSetForegroundWindow(2)  # LSFW_UNLOCK
-        attached = []
-        try:
-            for tid in (cur_tid, prev_tid):
-                if tid and tid != my_tid and tid not in attached and u32.AttachThreadInput(my_tid, tid, True):
-                    attached.append(tid)
-            restored_fg = False
-            if has_prev:
-                u32.AllowSetForegroundWindow(prev_pid.value)
-                restored_fg = bool(u32.SetForegroundWindow(prev_fg))
-            if not restored_fg:
-                fb_hwnd, fb_pid = find_fallback_foreground(cur_pid.value)
-                if fb_hwnd:
-                    u32.AllowSetForegroundWindow(fb_pid)
-                    restored_fg = bool(u32.SetForegroundWindow(fb_hwnd))
-            if not restored_fg and not was_topmost and u32.GetForegroundWindow() == hwnd:
-                set_position(HWND_BOTTOM)
-        finally:
-            for tid in reversed(attached):
-                with suppress(OSError):
-                    u32.AttachThreadInput(my_tid, tid, False)
-
-    def restore_placement() -> None:
-        wp = _WINDOWPLACEMENT(length=ctypes.sizeof(_WINDOWPLACEMENT))
-        get_dpi = getattr(u32, 'GetWindowDpiAwarenessContext', None)
-        set_dpi = getattr(u32, 'SetThreadDpiAwarenessContext', None)
-        previous = None
-        if get_dpi and set_dpi:
-            context = get_dpi(hwnd)
-            if context:
-                previous = set_dpi(context)
-        try:
-            if u32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
-                wp.flags |= WPF_RESTORETOMAXIMIZED
-                wp.showCmd = SW_SHOWMINNOACTIVE
-                u32.SetWindowPlacement(hwnd, ctypes.byref(wp))
-        finally:
-            if previous:
-                set_dpi(previous)
+    def restore_attributes(restore_ex: int) -> dict:
+        ctypes.set_last_error(0)
+        lwa_ok = bool(u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
+        lwa_err = 0 if lwa_ok else ctypes.get_last_error()
+        set_ex = u32.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else u32.SetWindowLongW
+        # A zero previous style is a valid return when the last error is clear.
+        ctypes.set_last_error(0)
+        previous = set_ex(hwnd, GWL_EXSTYLE, restore_ex)
+        set_ex_err = ctypes.get_last_error() if not previous else 0
+        set_ex_ok = set_ex_err == 0
+        restore_z_order()
+        after_ex = _read_style(u32, hwnd)
+        after_alpha = _read_alpha(u32, after_ex, hwnd)
+        verify_err = ctypes.get_last_error() if after_alpha < 0 else last_err
+        verify_mask = CLOAK_MASK | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+        still_window = u32.IsWindow(hwnd)
+        restored = (lwa_ok and set_ex_ok and still_window and after_alpha == 255
+                    and (after_ex & verify_mask) == (restore_ex & verify_mask))
+        if not restored:
+            err = lwa_err if not lwa_ok else set_ex_err or verify_err
+            if err == 1400 or not still_window:
+                return {**result, 'error': 'no_window', 'winerror': err or 1400}
+            return {**result, 'error': 'restore_failed', 'winerror': err}
+        return {**result, 'ok': True, 'restored': True}
 
     try:
-        cur_ex = read_style()
-        alpha = read_alpha(cur_ex)
-        if cur_ex & WS_EX_TOOLWINDOW or not (cur_ex & WS_EX_LAYERED and (alpha == 0 or cur_ex & cloak_mask == cloak_mask)):
+        error = _uncloak_target_error(u32, hwnd, allowed_pids)
+        if error:
+            return {**result, **error}
+        cur_ex = _read_style(u32, hwnd)
+        alpha = _read_alpha(u32, cur_ex, hwnd)
+        if cur_ex & WS_EX_TOOLWINDOW or not (cur_ex & WS_EX_LAYERED and (alpha == 0 or cur_ex & CLOAK_MASK == CLOAK_MASK)):
             if alpha < 0:
+                last_err = ctypes.get_last_error()
                 if last_err == 1400 or not u32.IsWindow(hwnd):
                     return {**result, 'error': 'no_window', 'winerror': last_err or 1400}
                 return {**result, 'error': 'unknown_alpha', 'winerror': last_err}
@@ -675,7 +703,7 @@ def _uncloak_hwnd_win32_fallback(
 
         restore_ex = cur_ex if orig_ex_style < 0 else orig_ex_style
         if orig_ex_style < 0 or orig_ex_style & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE):
-            restore_ex &= ~(cloak_mask | WS_EX_TOPMOST)
+            restore_ex &= ~(CLOAK_MASK | WS_EX_TOPMOST)
         else:
             restore_ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
         if was_topmost:
@@ -683,29 +711,18 @@ def _uncloak_hwnd_win32_fallback(
         else:
             set_position(HWND_NOTOPMOST)
         restore_z_order()
-        restore_foreground()
+        _restore_foreground(u32, hwnd, prev_fg, allowed_pids or set(), was_topmost, is_dwm_cloaked, set_position)
         if was_iconic:
             u32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
             if restore_maximized:
-                restore_placement()
+                _restore_placement(u32, hwnd)
         elif not was_visible:
             u32.ShowWindow(hwnd, SW_HIDE)
-        if not u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA):
-            last_err = ctypes.get_last_error()
-        ctypes.set_last_error(0)
-        if not set_ex(hwnd, GWL_EXSTYLE, restore_ex) and ctypes.get_last_error():
-            last_err = ctypes.get_last_error()
-        restore_z_order()
-        after_ex = read_style()
-        verify_mask = cloak_mask | WS_EX_TOOLWINDOW | WS_EX_TOPMOST
-        restored = (after_ex & verify_mask) == (restore_ex & verify_mask) and read_alpha(after_ex) == 255
-        if not restored:
-            if last_err == 1400 or not u32.IsWindow(hwnd):
-                return {**result, 'error': 'no_window', 'winerror': last_err or 1400}
-            return {**result, 'error': 'restore_failed', 'winerror': last_err}
-        return {**result, 'ok': True, 'restored': True}
+        return restore_attributes(restore_ex)
     except OSError as exc:
-        return restore_error(exc)
+        if getattr(exc, 'winerror', None) == 1400 or not u32.IsWindow(hwnd):
+            return {**result, 'error': 'no_window', 'winerror': getattr(exc, 'winerror', 0) or 1400}
+        return {**result, 'error': 'restore_failed', 'winerror': getattr(exc, 'winerror', 0), 'message': str(exc)}
 
 
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000

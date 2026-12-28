@@ -98,7 +98,7 @@ partial class GeminiDockUiaHelper {
     static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")]
     static extern bool IsIconic(IntPtr hWnd);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll", EntryPoint = "GetWindowLong", SetLastError = true)]
     static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
@@ -538,18 +538,29 @@ partial class GeminiDockUiaHelper {
         return TryGetExStyle(hWnd, out exStyle, out err) ? exStyle : 0L;
     }
 
-    static int GetWindowAlpha(IntPtr hWnd) {
+    static bool TryGetWindowAlpha(IntPtr hWnd, out int alpha, out int winError) {
+        alpha = -1;
         long exStyle;
-        int err;
-        if (!TryGetExStyle(hWnd, out exStyle, out err)) return -1;
-        if ((exStyle & WS_EX_LAYERED) == 0) return 255;
-        uint crKey;
-        byte bAlpha;
-        uint dwFlags;
-        if (GetLayeredWindowAttributes(hWnd, out crKey, out bAlpha, out dwFlags)) {
-            return (dwFlags & LWA_ALPHA) != 0 ? (int)bAlpha : 255;
+        if (!TryGetExStyle(hWnd, out exStyle, out winError)) return false;
+        if ((exStyle & WS_EX_LAYERED) == 0) {
+            alpha = 255;
+            return true;
         }
-        return -1;
+        uint crKey, dwFlags;
+        byte bAlpha;
+        SetLastError(0);
+        if (!GetLayeredWindowAttributes(hWnd, out crKey, out bAlpha, out dwFlags)) {
+            winError = Marshal.GetLastWin32Error();
+            return false;
+        }
+        alpha = (dwFlags & LWA_ALPHA) != 0 ? (int)bAlpha : 255;
+        return true;
+    }
+
+    static int GetWindowAlpha(IntPtr hWnd) {
+        int alpha, err;
+        TryGetWindowAlpha(hWnd, out alpha, out err);
+        return alpha;
     }
 
     static long ComputePrimaryCloakExStyle(long currentExStyle) {
@@ -602,7 +613,7 @@ partial class GeminiDockUiaHelper {
             GetClassName(hWnd, buf, buf.Capacity);
             string clsName = buf.ToString();
             GetWindowText(hWnd, buf, buf.Capacity);
-            string title = buf.ToString();
+            string title = buf.ToString().Trim();
             long exStyle = GetExStyle(hWnd);
             if (!IsPrimaryMainWindowMeta(clsName, title, w, h, exStyle)) return true;
             if (visible && !visibleOnly) {
@@ -951,10 +962,10 @@ partial class GeminiDockUiaHelper {
                 res["winerror"] = curExErr;
                 return res;
             }
-            int curAlpha = GetWindowAlpha(hwnd);
+            int curAlpha, alphaErr;
+            bool gotAlpha = TryGetWindowAlpha(hwnd, out curAlpha, out alphaErr);
             if (!IsPrimaryWindowCurrentlyCloaked(curEx, curAlpha)) {
-                if (curAlpha < 0) {
-                    int alphaErr = Marshal.GetLastWin32Error();
+                if (!gotAlpha) {
                     res["ok"] = false;
                     res["restored"] = false;
                     res["error"] = (alphaErr == ERROR_INVALID_WINDOW_HANDLE || !IsWindow(hwnd)) ? "no_window" : "unknown_alpha";
@@ -1004,7 +1015,8 @@ partial class GeminiDockUiaHelper {
             long afterEx;
             int afterExErr;
             bool gotAfterEx = TryGetExStyle(hwnd, out afterEx, out afterExErr);
-            int afterAlpha = gotAfterEx ? GetWindowAlpha(hwnd) : -1;
+            int afterAlpha = -1;
+            if (gotAfterEx) TryGetWindowAlpha(hwnd, out afterAlpha, out afterExErr);
             bool stillWindow = IsWindow(hwnd);
             bool restored = stillWindow && lwaOk && setExOk && gotAfterEx && afterAlpha == 255
                 && (afterEx & PRIMARY_CLOAK_EX_MASK) == (origExStyle & PRIMARY_CLOAK_EX_MASK)
