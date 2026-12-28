@@ -420,6 +420,89 @@ class TestMCPServer(MCPCase):
         self.assertEqual(parsed[4]['id'], 5)
         self.assertEqual(parsed[4]['error']['code'], -32602)
 
+    def test_wait_schema_defaults_and_strict_boolean_validation(self):
+        service = mock.Mock(spec=dock_mod.GeminiDockService)
+        server = mcp_mod.MCPServer(service=service)
+        definitions = {t['name']: t for t in mcp_mod.TOOL_DEFINITIONS}
+        for name, fn, args in (
+            ('gemini_run_task', service.run_task, dict(cwd=str(self.proj), prompt='task')),
+            ('gemini_followup', service.followup, dict(session_id='one', prompt='followup')),
+        ):
+            schema = definitions[name]['inputSchema']
+            self.assertNotIn('wait', schema['required'])
+            prop = schema['properties']['wait']
+            self.assertEqual(prop['type'], 'boolean')
+            self.assertIs(prop['default'], True)
+            fn.return_value = dict(ok=True)
+            msg = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name=name, arguments=args))
+            for invalid in (None, 0, 1, 'false', [], {}):
+                args['wait'] = invalid
+                self.assertEqual(server.handle_request(msg)['error']['code'], -32602)
+            fn.assert_not_called()
+            del args['wait']
+            for options in ({}, {'wait': False}, {'wait': True}):
+                args.update(options)
+                self.assertFalse(server.handle_request(msg)['result']['isError'])
+                self.assertIs(fn.call_args.kwargs['wait'], options.get('wait', True))
+        for term in ('stop_confirmed', 'result.md'):
+            self.assertIn(term, definitions['gemini_task_status']['description'])
+
+    def test_async_mcp_detaches_finished_rpc_and_joins_watchers_on_eof(self):
+        self.driver.on_fast_submit = None
+        with self._mcp_pipe(self.svc) as (server, send, receive, _, _):
+            def call(number, tool, **args):
+                send(dict(jsonrpc='2.0', id=number, method='tools/call', params=dict(name=tool, arguments=args)))
+                response = receive()
+                self.assertEqual(response['id'], number)
+                self.assertFalse(response['result']['isError'], response)
+                return json.loads(response['result']['content'][0]['text'])
+
+            first = call(1, 'gemini_run_task', prompt='first', cwd=str(self.proj), wait=False)
+            self.assertEqual(first['status'], 'running')
+            self._wait_until(lambda: not server._inflight, 'submit RPC did not finish')
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=1)))
+            self.assertFalse(call(2, 'gemini_task_status', task_id=first['task_id'])['stop_confirmed'])
+            Path(first['result_path']).write_bytes(b'complete')
+            done = call(3, 'gemini_task_status', task_id=first['task_id'])
+            self.assertEqual((done['reply_text'], done['turns'], done['stop_confirmed']), ('complete', 1, True))
+            self.assertFalse(self.driver.stop_conv_calls)
+            follow = call(4, 'gemini_followup', prompt='next', session_id=first['session_id'], wait=False)
+            self.assertEqual((follow['status'], follow['turns']), ('running', 1))
+            self.assertTrue(call(5, 'gemini_cancel_task', task_id=follow['task_id'])['stop_confirmed'])
+            last = call(6, 'gemini_run_task', prompt='last', cwd=str(self.proj), wait=False)
+            self._wait_until(lambda: not server._inflight, 'last RPC did not finish')
+            watcher = self.svc._watchers[last['task_id']]
+        self.assertFalse(watcher.is_alive())
+        self.assertFalse(self.svc.has_active_tasks())
+        self.assertFalse(self.svc._watchers)
+        self.assertEqual(self.driver.stop_conv_calls, [first['conversation_id'], last['conversation_id']])
+        self.assertTrue(self.db.get_dock_task(last['task_id'])['finished_at'])
+
+    def test_async_notification_during_fast_submit_still_cancels(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def submit(record):
+            entered.set()
+            release.wait(5)
+
+        self.driver.on_fast_submit = submit
+        with self._mcp_pipe(self.svc, release) as (server, send, receive, _, _):
+            send(dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(
+                name='gemini_run_task', arguments=dict(prompt='slow submit', cwd=str(self.proj), wait=False),
+            )))
+            self.assertTrue(entered.wait(3))
+            entry = server._inflight[mcp_mod._req_key(1)]
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=1)))
+            self.assertTrue(entry['cancel_event'].wait(2))
+            release.set()
+            self._wait_until(lambda: not server._inflight, 'cancelled submit did not drain')
+            send(dict(jsonrpc='2.0', id=2, method='ping'))
+            self.assertEqual(receive()['id'], 2)
+            self.assertFalse(self.svc._watchers)
+            status = self.svc.get_task_status(entry['task_id'])
+            self.assertEqual((status['status'], status['stop_confirmed']), ('cancelled', True))
+            self.assertEqual(self.driver.stop_conv_calls, [self.driver.fast_submits[0]['conv_id']])
+
     def test_mcp_requires_project_and_rejects_removed_options(self):
         server = mcp_mod.MCPServer(service=self.svc, stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.StringIO())
         response = server.handle_request({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})

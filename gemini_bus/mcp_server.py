@@ -25,6 +25,16 @@ MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_HEADER_LINE_BYTES = 8 * 1024
 MAX_HEADERS = 32
 
+_WAIT_PROPERTY = {
+    'type': 'boolean',
+    'default': True,
+    'description': (
+        'Wait for the reply by default. Set false for long tasks to return after submission with '
+        'status "running", task_id, session_id, conversation_url and result_path. The server watches '
+        'in the background. Poll gemini_task_status while keeping this server running.'
+    ),
+}
+
 TOOL_DEFINITIONS: list[dict] = [
     {
         'name': 'gemini_run_task',
@@ -40,6 +50,7 @@ TOOL_DEFINITIONS: list[dict] = [
                 'cwd': {'type': 'string', 'description': 'Absolute local project directory path.'},
                 'session_id': {'type': 'string', 'description': 'Optional existing dock session_id to continue.'},
                 'new_chat': {'type': 'boolean', 'description': 'Force starting a brand-new independent conversation.'},
+                'wait': _WAIT_PROPERTY,
                 'timeout': {
                     'type': 'number',
                     'description': 'Maximum wait for a reply in seconds. Defaults to dock_task_timeout (normally 300s).',
@@ -70,6 +81,7 @@ TOOL_DEFINITIONS: list[dict] = [
             'properties': {
                 'session_id': {'type': 'string', 'description': 'Existing dock session_id returned by gemini_run_task.'},
                 'prompt': {'type': 'string', 'description': 'Follow-up prompt to send in that conversation.'},
+                'wait': _WAIT_PROPERTY,
                 'timeout': {
                     'type': 'number',
                     'description': 'Maximum wait for a reply in seconds. Defaults to dock_task_timeout (normally 300s).',
@@ -89,7 +101,10 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         'name': 'gemini_task_status',
-        'description': 'Get stored status, summary, reply text, and conversation metadata for a Gemini Dock task.',
+        'description': (
+            'Get status, stop_confirmed, summary, reply text and conversation metadata. Automatically '
+            'reconcile result.md for queued, running or unconfirmed cancelled tasks.'
+        ),
         'inputSchema': {
             'type': 'object',
             'properties': {
@@ -268,6 +283,7 @@ class MCPServer:
         self._workers: list[threading.Thread] = []
         self._pipe_closed = False
         self._cleanup_started = False
+        self._shutting_down = threading.Event()
 
     def _log(self, msg: str) -> None:
         try:
@@ -431,11 +447,11 @@ class MCPServer:
         if unknown_keys:
             raise _RPCError(-32602, f'Invalid params for {name}: unexpected arguments {sorted(unknown_keys)}')
 
-        if name == 'gemini_run_task':
+        if name in _LONG_RUNNING_TOOLS:
+            wait = arguments.get('wait', True)
+            if not isinstance(wait, bool):
+                raise _RPCError(-32602, 'Invalid params: "wait" must be a boolean.')
             prompt = _require_str(arguments, 'prompt')
-            cwd = _require_str(arguments, 'cwd')
-            session_id = _optional_str(arguments, 'session_id')
-            new_chat = _optional_bool(arguments, 'new_chat')
             timeout = _optional_number(arguments, 'timeout')
             model = _optional_str(arguments, 'model')
             extra_kw: dict = {}
@@ -443,33 +459,17 @@ class MCPServer:
                 extra_kw['cancel_event'] = cancel_event
             if on_task_created is not None:
                 extra_kw['on_task_created'] = on_task_created
-            result = self.service.run_task(
-                prompt,
-                cwd=cwd,
-                session_id=session_id,
-                new_chat=bool(new_chat) if new_chat is not None else False,
-                timeout=timeout,
-                model=model,
-                **extra_kw,
-            )
-            is_error = not bool(result.get('ok'))
-        elif name == 'gemini_followup':
-            session_id = _require_str(arguments, 'session_id')
-            prompt = _require_str(arguments, 'prompt')
-            timeout = _optional_number(arguments, 'timeout')
-            model = _optional_str(arguments, 'model')
-            extra_kw = {}
-            if cancel_event is not None:
-                extra_kw['cancel_event'] = cancel_event
-            if on_task_created is not None:
-                extra_kw['on_task_created'] = on_task_created
-            result = self.service.followup(
-                session_id,
-                prompt,
-                timeout=timeout,
-                model=model,
-                **extra_kw,
-            )
+            if name == 'gemini_run_task':
+                result = self.service.run_task(
+                    prompt, cwd=_require_str(arguments, 'cwd'), session_id=_optional_str(arguments, 'session_id'),
+                    new_chat=bool(_optional_bool(arguments, 'new_chat')),
+                    timeout=timeout, model=model, wait=wait, **extra_kw,
+                )
+            else:
+                result = self.service.followup(
+                    _require_str(arguments, 'session_id'), prompt,
+                    timeout=timeout, model=model, wait=wait, **extra_kw,
+                )
             is_error = not bool(result.get('ok'))
         elif name == 'gemini_task_status':
             task_id = _require_str(arguments, 'task_id')
@@ -589,6 +589,13 @@ class MCPServer:
         def cancel() -> None:
             try:
                 res = self.service.cancel_task(task_id)
+                for delay in (0.1, 0.2):
+                    if not (isinstance(res, dict) and res.get('stop_confirmed') is False
+                            and res.get('error_code') == 'stop_lock_timeout'):
+                        break
+                    if self._pipe_closed or self._shutting_down.wait(delay):
+                        break
+                    res = self.service.cancel_task(task_id)
             except Exception as exc:
                 reset_dispatched()
                 self._log(f'Error cancelling requestId={req_id!r} task_id={task_id}: {exc}')
@@ -658,6 +665,7 @@ class MCPServer:
             if self._cleanup_started:
                 return
             self._cleanup_started = True
+            self._shutting_down.set()
         try:
             self._cancel_all_inflight(synchronous=True)
             has_active = getattr(self.service, 'has_active_tasks', None)
@@ -665,6 +673,9 @@ class MCPServer:
             if active:
                 with suppress(Exception):
                     self.service.cancel_task('')
+            join_watchers = getattr(self.service, 'join_watchers', None)
+            if callable(join_watchers):
+                join_watchers(timeout=self._SHUTDOWN_CANCEL_TIMEOUT)
             has_cloak = getattr(self.service, 'has_active_primary_cloak', None)
             deadline = time.monotonic() + self._CLOAK_UNWIND_TIMEOUT
             with suppress(Exception):
@@ -890,13 +901,15 @@ class MCPServer:
                 )
                 tool_name = raw_tool_name.strip() if isinstance(raw_tool_name, str) else ''
                 is_blocking_tool = tool_name in _LONG_RUNNING_TOOLS or tool_name in _CONTROL_TOOLS
+                valid_id = isinstance(msg, dict) and 'id' in msg and _is_valid_req_id(msg.get('id'))
+                should_thread = is_blocking_tool and valid_id and msg.get('jsonrpc') == '2.0'
                 req_key = entry = None
-                if isinstance(msg, dict) and 'id' in msg and _is_valid_req_id(msg.get('id')):
+                if valid_id:
                     req_key = _req_key(msg['id'])
-                    entry = self._register_request(msg['id'], tool_name, framing, threaded=is_blocking_tool)
+                    entry = self._register_request(msg['id'], tool_name, framing, threaded=should_thread)
                     if entry is None:
                         continue
-                if not is_blocking_tool:
+                if not should_thread:
                     resp = self.handle_request(msg)
                     if resp is not None:
                         self._write_message(resp, framing)
@@ -917,6 +930,7 @@ class MCPServer:
                                 self._inflight.pop(req_key, None)
                     raise
         finally:
+            self._shutting_down.set()
             try:
                 with self._state_lock:
                     cancel = self._pipe_closed or not clean_eof

@@ -383,6 +383,48 @@ class TestMCP(MCPCase):
                 self.assertIs(sys.stdout, orig_stdout)
         self.assertIs(sys.stdout, orig_stdout)
 
+    def test_cancel_worker_retries_only_lock_timeouts_with_a_bound(self):
+        timeout = dict(ok=False, stop_confirmed=False, error_code='stop_lock_timeout')
+        confirmed = dict(ok=True, stop_confirmed=True)
+        for replies, shutdown, attempts, warn in (
+            ([timeout, timeout, confirmed], False, 3, False),
+            ([timeout] * 3, False, 3, True),
+            ([timeout], True, 1, True),
+        ):
+            with self.subTest(shutdown=shutdown, attempts=attempts, warn=warn):
+                log = io.StringIO()
+                server = mcp.MCPServer(service=self.service, stderr=log)
+                entry = server._register_request(1, 'gemini_run_task', 'jsonl', threaded=True)
+                entry.update(task_id='retry', cancel_dispatched=True)
+                self.service.cancel_task.reset_mock()
+                self.service.cancel_task.side_effect = replies
+                if shutdown:
+                    server.shutdown_cleanup()
+                server._spawn_cancel_worker('retry', req_id=1)
+                self.assertFalse(server._join_workers(time.monotonic() + 3))
+                self.assertEqual(self.service.cancel_task.call_args_list, [mock.call('retry')] * attempts)
+                self.assertIs(entry['cancel_dispatched'], not warn)
+                self.assertEqual('stop_lock_timeout' in log.getvalue(), warn)
+
+    def test_invalid_blocking_requests_and_notifications_never_spawn_workers(self):
+        invalid = []
+        for tool in ('gemini_run_task', 'gemini_followup', 'gemini_dock_info', 'gemini_cancel_task'):
+            notification = call(1, tool)
+            del notification['id']
+            invalid.extend([notification, call(None, tool), call(True, tool), call([], tool),
+                            dict(call(1, tool), jsonrpc='1.0')])
+        messages = [*invalid, dict(jsonrpc='2.0', method='ping', id=1)]
+        source = io.BytesIO(b''.join((json.dumps(msg) + '\n').encode() for msg in messages))
+        output = io.BytesIO()
+        server = mcp.MCPServer(service=self.service, stdin=source, stdout=output)
+        with mock.patch.object(server, '_start_worker') as spawn:
+            self.assertEqual(server.serve_forever(), 0)
+        spawn.assert_not_called()
+        self.assertFalse(server._inflight)
+        replies = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([msg['error']['code'] for msg in replies[:-1]], [-32600] * 16)
+        self.assertEqual(replies[-1], dict(jsonrpc='2.0', id=1, result={}))
+
     def test_unconfirmed_cancel_logs_warning_and_resets_for_retry(self):
         stderr = io.StringIO()
         server = mcp.MCPServer(service=self.service, stdin=io.BytesIO(b''), stdout=io.BytesIO(), stderr=stderr)
@@ -2016,20 +2058,21 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
     def test_a3_03_wait_for_result_completed_stops_and_refreshes_on_concurrent_cancel(self):
         self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('DONE_ON_DISK', encoding='utf-8')
-        orig_finish_db = self.db.finish_dock_task
+        orig_commit = self.service._commit_reply
+        other_db = self.enterContext(db.BusDB(self.db.path))
         raced = [False]
 
         def race_cancel_before_complete(task_id, **kwargs):
-            if kwargs.get('status') == 'completed' and not raced[0]:
+            if not raced[0]:
                 raced[0] = True
-                # Simulate a cross-process cancel that won the DB CAS right before completed commit.
-                self.db.update_dock_task(
+                # A second connection wins the CAS immediately before the reply transaction.
+                other_db.update_dock_task(
                     task_id, expected_status='running', status='cancelled', finished_at='',
                     error_code='cancelled', error_message='已按请求取消任务。',
                 )
-            return orig_finish_db(task_id, **kwargs)
+            return orig_commit(task_id, **kwargs)
 
-        with mock.patch.object(self.db, 'finish_dock_task', side_effect=race_cancel_before_complete):
+        with mock.patch.object(self.service, '_commit_reply', side_effect=race_cancel_before_complete):
             res = self.service.run_task('complete cancel race', cwd=str(self.project), new_chat=True)
         self.assertTrue(raced[0])
         self.assertEqual(res['status'], 'cancelled')
@@ -2045,6 +2088,74 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertEqual(res['status'], 'failed')
         self.assertEqual(res['error_code'], 'driver_exception')
         self.assertIn('database is locked', res['error_message'])
+
+    def test_followup_exception_during_submit_stops_known_conversation(self):
+        self.db.create_dock_session(dict(session_id='resumed', conversation_id='known123', cwd=str(self.project)))
+        with mock.patch.object(self.driver, 'fast_submit_task', side_effect=RuntimeError('lost response')):
+            out = self.service.followup('resumed', 'send', wait=False)
+        self.assertEqual((out['status'], out['error_code']), ('failed', 'driver_exception'))
+        self.assertEqual(self.driver.stop_conv_calls, ['known123'])
+        self.assertFalse(self.service._find_busy_session_task('resumed'))
+
+    def test_submit_exception_with_inflight_cancel_waits_for_stop(self):
+        self.db.create_dock_session(dict(session_id='resumed', conversation_id='known123', cwd=str(self.project)))
+        created, entered = [], threading.Event()
+
+        def raise_after_cancel(*args, cancel_event, **kwargs):
+            entered.set()
+            cancel_event.wait(4)
+            raise RuntimeError('send outcome unknown')
+
+        with (
+            mock.patch.object(self.driver, 'fast_submit_task', side_effect=raise_after_cancel),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            run = pool.submit(self.service.followup, 'resumed', 'send', on_task_created=created.append)
+            self.assertTrue(entered.wait(3))
+            self.assertTrue(self.service.cancel_task(created[0])['stop_confirmed'])
+            self.assertEqual(run.result(4)['status'], 'cancelled')
+        self.assertEqual(self.driver.stop_conv_calls, ['known123'])
+        self.assertTrue(self.db.get_dock_task(created[0])['finished_at'])
+
+    def test_followup_mismatch_never_stops_target_or_leaves_unconfirmed_cancel(self):
+        self.db.create_dock_session(dict(session_id='resumed', conversation_id='target123', cwd=str(self.project)))
+        for cancel in ('none', 'event', 'task', 'driver_mismatch'):
+            entered, release, event = threading.Event(), threading.Event(), threading.Event()
+            created = []
+
+            def mismatch(*args, **kwargs):
+                entered.set()
+                release.wait(4)
+                if cancel == 'driver_mismatch':
+                    return dict(ok=False, submitted=True, conversation_id='target123', error='conversation_switch_mismatch')
+                return dict(ok=True, submitted=True, conversation_id='unrelated456')
+
+            with (
+                self.subTest(cancel=cancel),
+                mock.patch.object(self.driver, 'fast_submit_task', side_effect=mismatch),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                run = pool.submit(self.service.followup, 'resumed', 'send', cancel_event=event,
+                                  on_task_created=created.append, wait=False)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    if cancel == 'task':
+                        stop = pool.submit(self.service.cancel_task, created[0])
+                        self._wait_until(lambda: self.db.get_dock_task(created[0])['status'] == 'cancelled',
+                                         'cancel did not race the submit')
+                    if cancel in ('event', 'driver_mismatch'):
+                        event.set()
+                finally:
+                    release.set()
+                result = run.result(4)
+                if cancel == 'task':
+                    self.assertTrue(stop.result(4)['stop_confirmed'])
+                expected = 'conversation_switch_mismatch' if cancel == 'none' else 'cancelled'
+                self.assertEqual(result['error_code'], expected)
+                self.assertTrue(self.db.get_dock_task(created[0])['finished_at'])
+                self.assertFalse(self.service._find_busy_session_task('resumed'))
+                self.assertEqual(self.db.get_dock_session('resumed')['conversation_id'], 'target123')
+                self.assertFalse(self.driver.stop_conv_calls)
 
     def test_a3_07_followup_base_exception_during_submit_still_stops_generation(self):
         self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('TURN1_OK', encoding='utf-8')
