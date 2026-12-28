@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ import time
 from unittest import mock
 
 from gemini_bus import config as cfg, db, dock, dock_uia as uia, dock_uia_win32 as win
+from scripts import verify
 from tests._helpers import (
     CompiledHelperCase, FakeFastSubmitDriver, IsolatedBusTestCase, PS5, PollClock,
     REAL_STATE_DIR, REPO_ROOT, has_interactive_desktop, init_git_dir, read_json_line,
@@ -393,6 +395,63 @@ Write-Output ($rect.Bottom - $rect.Top)
             retry.assert_any_call(win._sha256_regular_file, exe)
             retry.assert_any_call(win.read_small_file, sha, limit=4096)
 
+    def test_compiler_discovery_rejects_x86_fallback_and_redirected_framework(self):
+        net = self.tmp / 'Microsoft.NET'
+        base = net / 'Framework' / 'v4.0.30319'
+        wpf = base / 'WPF'
+        wpf.mkdir(parents=True)
+        (base / 'csc.exe').touch()
+        for dll in ('UIAutomationClient.dll', 'UIAutomationTypes.dll', 'WindowsBase.dll'):
+            (wpf / dll).touch()
+
+        with mock.patch.object(win, '_windows_dir', return_value=self.tmp):
+            for redirected in (False, True):
+                with self.subTest(redirected=redirected):
+                    if redirected:
+                        self._mk_junction(net / 'Framework64', net / 'Framework')
+                    self.assertEqual(win._find_csc(), (None, None))
+                    with self.assertRaises(FileNotFoundError):
+                        verify._find_csc_64()
+
+    def test_verify_rejects_name_surrogate_compiler_and_wpf_files(self):
+        base = self.tmp / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319'
+        wpf = base / 'WPF'
+        wpf.mkdir(parents=True)
+        files = (base / 'csc.exe', wpf / 'UIAutomationClient.dll', wpf / 'UIAutomationTypes.dll', wpf / 'WindowsBase.dll')
+        for path in files:
+            path.touch()
+        real_lstat = Path.lstat
+        with mock.patch.object(cfg, '_win_dll', side_effect=OSError), mock.patch.dict(os.environ, SystemRoot=str(self.tmp)):
+            self.assertEqual(verify._find_csc_64(), (files[0], wpf))
+            for redirected in files:
+                def lstat(path):
+                    info = real_lstat(path)
+                    if path != redirected:
+                        return info
+                    return mock.Mock(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                                     st_reparse_tag=stat.IO_REPARSE_TAG_SYMLINK)
+
+                with self.subTest(file=redirected.name), mock.patch.object(Path, 'lstat', lstat):
+                    with self.assertRaises(FileNotFoundError):
+                        verify._find_csc_64()
+
+    def test_verify_uses_windows_directory_and_targets_x64(self):
+        with mock.patch.dict(os.environ, SystemRoot=str(self.tmp)):
+            compiler, wpf = verify._find_csc_64()
+        self.assertIn('Framework64', compiler.parts)
+        self.assertEqual(wpf.parent, compiler.parent)
+
+        def compile_cs(argv, **kwargs):
+            self.assertEqual(Path(argv[0]), compiler)
+            self.assertIn('/platform:x64', argv)
+            self.assertIn('/warnaserror+', argv)
+            Path(next(a[5:] for a in argv if a.startswith('/out:'))).write_bytes(b'MZ')
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(subprocess, 'run', side_effect=compile_cs) as run, mock.patch('builtins.print'):
+            self.assertEqual(verify.step_csc_compile(), [])
+        run.assert_called_once()
+
     def test_compiler_and_helper_stdin_and_lock(self):
         with mock.patch.dict(os.environ, SystemRoot=''), mock.patch.object(
             win, '_assert_not_reparse_regular', wraps=win._assert_not_reparse_regular
@@ -410,6 +469,8 @@ Write-Output ($rect.Bottom - $rect.Top)
             if Path(argv[0]) != compiler:
                 return run(argv, **kwargs)
             self.assertIn('/noconfig', argv)
+            self.assertIn('/platform:x64', argv)
+            self.assertIn('/warnaserror+', argv)
             self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
             self.assertTrue(Path(argv[-1]).is_absolute())
             with self.assertRaises(cfg.BusBusy), cfg.single_instance_lock(cache / 'helper_compile.lock'):

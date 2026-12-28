@@ -32,6 +32,7 @@ class TestRepoHygiene(IsolatedBusTestCase):
         self.assertNotIn('.agy-bus/', '\n'.join(attrs))
         ignored = (REPO_ROOT / '.gitignore').read_text(encoding='utf-8').splitlines()
         self.assertIn('bus/.tmp-*', ignored)
+        self.assertIn('bus/INSTRUCTIONS.md', ignored)
         self.assertIn('.gemini-bus/', ignored)
         self.assertNotIn('.agy-bus/', ignored)
         wrapper = (REPO_ROOT / 'gemini-subagent-mcp.cmd').read_bytes().decode('ascii')
@@ -123,12 +124,6 @@ class TestRepoHygiene(IsolatedBusTestCase):
         raw = (self.bus / 'INSTRUCTIONS.md').read_bytes()
         self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
         self.assertEqual(raw.decode('utf-8'), shims_mod.render_instructions(False))
-        with self.subTest(document='bus/INSTRUCTIONS.md'):
-            try:
-                checked_in = (REPO_ROOT / 'bus' / 'INSTRUCTIONS.md').read_bytes()
-            except PermissionError as exc:
-                self.skipTest(f'Cannot read checked-in instructions: {exc}')
-            self.assertEqual(checked_in, shims_mod.render_instructions(False).encode('utf-8'))
 
 
 if __name__ == '__main__':

@@ -34,21 +34,17 @@ class _UiaHelperUnsafeError(PermissionError):
 
 
 def _find_csc() -> tuple[Path | None, Path | None]:
-    sysroot = _windows_dir()
-    for arch in ('Framework64', 'Framework'):
-        base = sysroot / 'Microsoft.NET' / arch / 'v4.0.30319'
-        csc = base / 'csc.exe'
-        wpf = base / 'WPF'
-        try:
-            if any(is_name_surrogate_reparse(st) or not stat.S_ISDIR(st.st_mode)
-                   for st in (directory.lstat() for directory in (base, wpf))):
-                continue
-            if all(_assert_not_reparse_regular(path) is not None for path in (
-                csc, wpf / 'UIAutomationClient.dll', wpf / 'UIAutomationTypes.dll', wpf / 'WindowsBase.dll',
-            )):
-                return csc, wpf
-        except (OSError, ValueError):
-            continue
+    base = _windows_dir() / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319'
+    csc = base / 'csc.exe'
+    wpf = base / 'WPF'
+    try:
+        _assert_real_existing_dir(wpf)
+        if all(_assert_not_reparse_regular(path) is not None for path in (
+            csc, wpf / 'UIAutomationClient.dll', wpf / 'UIAutomationTypes.dll', wpf / 'WindowsBase.dll',
+        )):
+            return csc, wpf
+    except (OSError, ValueError):
+        pass
     return None, None
 
 
@@ -237,6 +233,7 @@ def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path]) ->
                 '/utf8output',
                 '/codepage:65001',
                 '/optimize+',
+                '/platform:x64',
                 '/warnaserror+',
                 f'/out:{exe_tmp}',
                 f'/r:{wpf / "UIAutomationClient.dll"}',

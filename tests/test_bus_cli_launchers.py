@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -28,7 +27,10 @@ import gemini_bus.executor as exec_mod
 import gemini_bus.startup as startup_mod
 import gemini_bus.worker as worker_mod
 
-from tests._helpers import CMD, PS5, REPO_ROOT, IsolatedBusTestCase, init_git_dir, make_task_row
+from scripts import verify as verify_mod
+from tests._helpers import (
+    CMD, PS5, REPO_ROOT, IsolatedBusTestCase, init_git_dir, make_shared_temp_dir, make_task_row, make_temp_dir,
+)
 
 _REAL_SLEEP = time.sleep
 
@@ -236,6 +238,17 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         self.assertEqual(report['warnings'], ['unsafe bus'])
         self.assertEqual(list(self.bus.iterdir()), [instructions])
         self.assertEqual(instructions.read_bytes(), b'original')
+
+    def test_real_script_and_module_entrypoints_show_help(self):
+        for args in (['-I', '-B', '-X', 'utf8', 'gemini_bus/run.py'], ['-B', '-X', 'utf8', '-m', 'gemini_bus']):
+            with self.subTest(entrypoint=args[-1]):
+                proc = subprocess.run(
+                    [sys.executable, *args, '--help'], cwd=REPO_ROOT, capture_output=True,
+                    encoding='utf-8', timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                for command in ('worker', 'doctor', 'attach', 'mcp', 'dock'):
+                    self.assertIn(command, proc.stdout.split())
 
     def test_f63_launchers_select_highest_working_stable_uv_python(self):
         root_broken = self._launcher_fixture('tmp_launcher_broken')
@@ -1457,10 +1470,6 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                             time.sleep(0.05)
 
     def test_a2_07_verify_script_temp_pyc_utf8_and_skip_gate(self):
-        spec = importlib.util.spec_from_file_location('verify_gate_mod', REPO_ROOT / 'scripts' / 'verify.py')
-        verify_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verify_mod)
-
         # 1. step_py_compile compiles into temp dir without writing __pycache__ in source tree
         sample_py = self.tmp / 'sample_mod.py'
         sample_py.write_text('x = 1 + 2\n', encoding='utf-8')
@@ -1479,6 +1488,8 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         hyg_root = self.tmp / 'hyg_repo'
         (hyg_root / 'scripts').mkdir(parents=True)
         (hyg_root / 'doc').mkdir(parents=True)
+        (hyg_root / 'bus').mkdir()
+        (hyg_root / 'bus' / 'INSTRUCTIONS.md').write_bytes(b'ignored runtime data\r\n')
         ps1_ok = hyg_root / 'scripts' / 'helper.ps1'
         json_ok = hyg_root / 'config.json'
         toml_ok = hyg_root / 'maxwell.toml'
@@ -1496,115 +1507,125 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             json_ok.write_bytes(b'\xef\xbb\xbf{"bad": true}\n')
             toml_ok.write_bytes(b'[docs]\r\nmode = "strict"\r\n')
             doc_ok.write_bytes(b'# Architecture\r\n')
+            (hyg_root / 'scripts' / 'bad.py').write_bytes(b'\xef\xbb\xbfimport ctypes as ct\r\nct.windll\r\n')
+            (hyg_root / 'bad.txt').write_bytes(b'\xef\xbb\xbf\xff')
             errs = verify_mod.step_hygiene()
+        for error in ('BOM', 'LF', 'usage at line(s) [2]'):
+            self.assertTrue(any('bad.py' in e and error in e for e in errs), errs)
+        self.assertTrue(any('bad.txt' in e and 'invalid UTF-8' in e for e in errs), errs)
         self.assertTrue(any('scripts/helper.ps1' in e and 'LF' in e for e in errs), errs)
         self.assertTrue(any('config.json' in e and 'BOM' in e for e in errs), errs)
         self.assertTrue(any('maxwell.toml' in e and 'LF' in e for e in errs), errs)
         self.assertTrue(any('doc/ARCHITECTURE.md' in e and 'LF' in e for e in errs), errs)
 
-        # 3. step_unittest passes '-X', 'utf8' and enforces strict skip-reason validation
-        class FakeProc:
-            def __init__(self, lines, rc=0):
-                self.stdout = io.StringIO(''.join(lines))
-                self._rc = rc
+        # Run the real child with class and subtest skips, plus misleading stdout after the summary.
+        suite = self.tmp / 'tests'
+        suite.mkdir()
+        sample = suite / 'test_fixture.py'
+        report = self.tmp / 'summary.txt'
+        popen = subprocess.Popen
 
-            def wait(self):
-                return self._rc
-
-        headless_skip_out = [
-            'test_a (tests.test_config_security.TestConfigSecurity.test_a) ... ok\n',
-            "test_b (tests.test_dock_uia_driver.TestDockUiaDriverUnit.test_b) ... skipped 'No interactive input desktop'\n",
-            'Ran 2 tests in 0.100s\n',
-            'OK (skipped=1)\n',
-        ]
-        unexpected_skip_out = [
-            'test_a (tests.test_config_security.TestConfigSecurity.test_a) ... ok\n',
-            "test_b (tests.test_dock_uia_driver.TestDockUiaDriverUnit.test_b) ... skipped 'No interactive input desktop'\n",
-            "test_c (tests.test_dock_uia_driver.TestDockUiaDriverUnit.test_c) ... skipped 'unexpected broken dependency'\n",
-            'Ran 3 tests in 0.100s\n',
-            'OK (skipped=2)\n',
-        ]
-        suffix_skip_out = [
-            'test_a (tests.test_config_security.TestConfigSecurity.test_a) ... ok\n',
-            "test_b (tests.test_dock_uia_driver.TestDockUiaDriverUnit.test_b) ... skipped 'No interactive input desktop; extra'\n",
-            'Ran 2 tests in 0.100s\n',
-            'OK (skipped=1)\n',
-        ]
-        spoofed_unanchored_out = [
-            "random stdout ... skipped 'No interactive input desktop'\n",
-            'Ran 2 tests in 0.100s\n',
-            'OK (skipped=1)\n',
-        ]
-        zero_ran_out = [
-            'Ran 0 tests in 0.000s\n',
-            'NO TESTS RAN\n',
-        ]
-        unmatched_skip_out = [
-            'test_a (tests.test_config_security.TestConfigSecurity.test_a) ... ok\n',
-            "test_b (tests.test_dock_uia_driver.TestDockUiaDriverUnit.test_b) ... skipped 'No interactive input desktop'\n",
-            'Ran 2 tests in 0.100s\n',
-            'OK (skipped=2)\n',
-        ]
-        docstring_skip_out = [
-            'test_a (tests.test_config_security.TestConfigSecurity.test_a) ... ok\n',
-            'test_b (tests.test_dock_uia_driver.TestDockUiaDriverUnit.test_b)\n',
-            "Verify real desktop focus handling. ... skipped 'No interactive input desktop'\n",
-            'Ran 2 tests in 0.100s\n',
-            'OK (skipped=1)\n',
-        ]
-        self.assertEqual(verify_mod._parse_unittest_counts(headless_skip_out), (2, 1, ['No interactive input desktop']))
-        self.assertEqual(verify_mod._parse_unittest_counts(docstring_skip_out), (2, 1, ['No interactive input desktop']))
-        self.assertEqual(
-            verify_mod._parse_unittest_counts(unexpected_skip_out),
-            (3, 2, ['No interactive input desktop', 'unexpected broken dependency']),
-        )
-        self.assertEqual(verify_mod._parse_unittest_counts(spoofed_unanchored_out), (2, 1, []))
-
-        # A2-07: ran == 0 fails closed even when subprocess returns rc == 0 (Python 3.11)
-        with (
-            mock.patch.object(verify_mod.subprocess, 'Popen', return_value=FakeProc(zero_ran_out, rc=0)),
-            contextlib.redirect_stdout(io.StringIO()),
-            contextlib.redirect_stderr(io.StringIO()) as err,
-        ):
-            self.assertEqual(verify_mod.step_unittest(), 1)
-            self.assertIn('0 tests ran', err.getvalue())
-
-        # Default (GEMINI_VERIFY_ALLOW_SKIPS unset) rejects even headless desktop skips
-        with (
-            mock.patch.object(verify_mod.subprocess, 'Popen', return_value=FakeProc(headless_skip_out)) as popen,
-            mock.patch.dict(os.environ, {}, clear=False),
-            contextlib.redirect_stdout(io.StringIO()),
-            contextlib.redirect_stderr(io.StringIO()) as err,
-        ):
-            os.environ.pop('GEMINI_VERIFY_ALLOW_SKIPS', None)
-            self.assertEqual(verify_mod.step_unittest(), 1)
-            self.assertIn('unexpected skipped', err.getvalue())
-            argv = popen.call_args.args[0]
-            self.assertIn('-X', argv)
-            self.assertEqual(argv[argv.index('-X') + 1], 'utf8')
-
-        # GEMINI_VERIFY_ALLOW_SKIPS=1 allows ONLY exact 'No interactive input desktop' skips
-        with (
-            mock.patch.object(verify_mod.subprocess, 'Popen', return_value=FakeProc(headless_skip_out)),
-            mock.patch.dict(os.environ, {'GEMINI_VERIFY_ALLOW_SKIPS': '1'}),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            self.assertEqual(verify_mod.step_unittest(), 0)
-
-        # GEMINI_VERIFY_ALLOW_SKIPS=1 STILL rejects non-exact, unanchored, or unattributed skips
-        for bad_lines in (unexpected_skip_out, suffix_skip_out, spoofed_unanchored_out, unmatched_skip_out):
+        def run_gate(source, allow=False):
+            sample.write_text(source, encoding='utf-8', newline='\n')
+            report.write_bytes(b'')
             with (
-                mock.patch.object(verify_mod.subprocess, 'Popen', return_value=FakeProc(bad_lines)),
-                mock.patch.dict(os.environ, {'GEMINI_VERIFY_ALLOW_SKIPS': '1'}),
+                mock.patch.object(verify_mod, 'REPO_ROOT', self.tmp),
+                mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(report)),
+                mock.patch.object(subprocess, 'Popen', side_effect=lambda *a, **kw: popen(
+                    *a, stdout=subprocess.DEVNULL, **kw,
+                )) as child,
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(io.StringIO()) as err,
             ):
-                self.assertEqual(verify_mod.step_unittest(), 1)
-                self.assertIn('disallowed skip reason', err.getvalue())
+                if allow:
+                    os.environ['GEMINI_VERIFY_ALLOW_SKIPS'] = '1'
+                else:
+                    os.environ.pop('GEMINI_VERIFY_ALLOW_SKIPS', None)
+                rc = verify_mod.step_unittest()
+            self.assertEqual(child.call_args.args[0][:4], [sys.executable, '-B', '-X', 'utf8'])
+            return rc, err.getvalue()
 
-        # A6-05: CI workflow emits headless warning annotation
+        source = """
+import atexit, unittest
+atexit.register(print, 'Ran 999 tests in 1s\\nFAILED (skipped=99)')
+class NoDesktop(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest('No interactive input desktop')
+    def test_unavailable(self):
+        pass
+class Windows(unittest.TestCase):
+    def test_window(self):
+        'Test a desktop window.'
+        with self.subTest(hwnd=1):
+            self.skipTest('No interactive input desktop')
+"""
+        rc, err = run_gate('')
+        self.assertEqual(rc, 1)
+        self.assertIn('0 tests ran', err)
+        rc, err = run_gate(source)
+        self.assertEqual(rc, 1)
+        self.assertIn('2 unexpected skipped', err)
+        self.assertEqual(run_gate(source, allow=True), (0, ''))
+        self.assertIn('**2** GUI/HWND skips', report.read_text(encoding='utf-8'))
+        for original in ('raise unittest.SkipTest', 'self.skipTest'):
+            with self.subTest(skip=original):
+                bad = source.replace(original + "('No interactive input desktop')",
+                                     original + "('No interactive input desktop; extra')")
+                rc, err = run_gate(bad, allow=True)
+                self.assertEqual(rc, 1)
+                self.assertIn('disallowed skip reason', err)
+
         ci_text = (REPO_ROOT / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
         self.assertIn('::warning::Headless Session 0 desktop detected', ci_text)
+        self.assertIn('$env:GITHUB_STEP_SUMMARY', ci_text)
+
+    def test_verify_rejects_missing_inconsistent_or_failed_result(self):
+        for result in (None, {'ran': 1, 'skipped': 1, 'skip_reasons': [], 'was_successful': True},
+                       {'ran': 1, 'skipped': 0, 'skip_reasons': [], 'was_successful': False}):
+            def child(argv, **kwargs):
+                if result is not None:
+                    Path(argv[-1]).write_text(json.dumps(result), encoding='utf-8')
+                return mock.Mock(_handle=None, **{'wait.return_value': 0})
+
+            with (
+                self.subTest(summary=result),
+                mock.patch.object(subprocess, 'Popen', side_effect=child),
+                mock.patch.dict(os.environ, GEMINI_VERIFY_ALLOW_SKIPS='1', GITHUB_STEP_SUMMARY=''),
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(verify_mod.step_unittest(), 1)
+
+    def test_verify_timeout_kills_only_unittest_tree_and_reaps_child(self):
+        with (
+            mock.patch.object(subprocess, 'Popen') as popen,
+            mock.patch.object(subprocess, 'run', side_effect=OSError) as taskkill,
+            mock.patch.object(exec_mod, 'create_kill_job') as create_job,
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            child = popen.return_value
+            child.pid = 123
+            child._handle = 456
+            child.wait.side_effect = [subprocess.TimeoutExpired('unittest', 600), 1]
+            self.assertEqual(verify_mod.step_unittest(), 1)
+            self.assertIn('timed out', err.getvalue())
+            self.assertEqual(child.wait.call_args_list[0], mock.call(timeout=600))
+            self.assertEqual(child.wait.call_count, 2)
+            self.assertEqual(Path(taskkill.call_args.args[0][0]).name, 'taskkill.exe')
+            self.assertEqual(taskkill.call_args.args[0][1:], ['/F', '/T', '/PID', '123'])
+            job = create_job.return_value
+            job.assign.assert_called_once_with(child._handle)
+            job.terminate.assert_called_once_with()
+            job.close.assert_called_once_with()
+            child.kill.assert_called_once_with()
+
+    def test_temp_permission_errors_do_not_retry_in_tests_directory(self):
+        for make_dir in (make_temp_dir, make_shared_temp_dir):
+            with self.subTest(factory=make_dir.__name__), mock.patch('tempfile.mkdtemp', side_effect=PermissionError) as mk:
+                with self.assertRaises(PermissionError):
+                    make_dir('denied_')
+                mk.assert_called_once()
+                self.assertNotEqual(mk.call_args.kwargs.get('dir'), REPO_ROOT / 'tests')
 
     def test_a2_01_one_click_launchers_ignore_cwd_chcp_decoy(self):
         install = self.tmp / 'one_click_install'
@@ -1833,10 +1854,6 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
 
         # 3. A2-09: scripts/verify.py _has_ctypes_windll_ast catches aliased ctypes.windll imports
         import ast
-
-        spec = importlib.util.spec_from_file_location('verify_alias_mod', REPO_ROOT / 'scripts' / 'verify.py')
-        verify_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verify_mod)
 
         self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse('import ctypes as ct\nx = ct.windll.kernel32\n')), [2])
         self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse('from ctypes import windll\n')), [1])

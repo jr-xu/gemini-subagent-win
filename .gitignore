@@ -4,6 +4,7 @@ bus/in/
 bus/out/
 bus/logs/
 bus/state.json
+bus/INSTRUCTIONS.md
 bus/.tmp-*
 .gemini-bus/
 

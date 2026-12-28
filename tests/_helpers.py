@@ -1,4 +1,4 @@
-"""Windows test fixtures. Keep all writable trees inside tests/."""
+"""Windows test fixtures with isolated temporary directories."""
 from __future__ import annotations
 
 import atexit
@@ -38,34 +38,14 @@ _BASE_ENV = dict(os.environ)
 CMD = os.path.join(os.environ.get('SystemRoot') or r'C:\Windows', 'System32', 'cmd.exe')
 PS5 = str(Path(CMD).parent / 'WindowsPowerShell/v1.0/powershell.exe')
 
-if os.name == 'nt':
-    try:
-        _winmm = ctypes.WinDLL('winmm')
-        _winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
-        _winmm.timeBeginPeriod.restype = wintypes.UINT
-        _winmm.timeEndPeriod.argtypes = [wintypes.UINT]
-        _winmm.timeEndPeriod.restype = wintypes.UINT
-        if _winmm.timeBeginPeriod(1) == 0:
-            atexit.register(_winmm.timeEndPeriod, 1)
-    except OSError:
-        pass
-
 
 def make_temp_dir(prefix: str) -> Path:
-    try:
-        directory = tempfile.mkdtemp(prefix=prefix)
-    except PermissionError:
-        directory = tempfile.mkdtemp(dir=REPO_ROOT / 'tests', prefix=prefix)
-    return Path(directory).resolve()
+    return Path(tempfile.mkdtemp(prefix=prefix)).resolve()
 
 
 def make_shared_temp_dir(prefix: str) -> Path:
     """Create a process-lifetime temp dir outside any per-test tempfile.tempdir patch."""
-    try:
-        directory = tempfile.mkdtemp(prefix=prefix, dir=_SYSTEM_TEMP_DIR)
-    except PermissionError:
-        directory = tempfile.mkdtemp(dir=REPO_ROOT / 'tests', prefix=prefix)
-    return Path(directory).resolve()
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=_SYSTEM_TEMP_DIR)).resolve()
 
 
 def init_git_dir(repo_dir: Path):
@@ -1440,22 +1420,13 @@ class CompiledHelperCase(IsolatedBusTestCase):
             healthy = [False] * len(procs)
             released = [False] * len(procs)
             try:
+                # Serialize the initial HWND_BOTTOM placements across hosts. Racing them can
+                # leave a later HWND_TOPMOST call reporting success without WS_EX_TOPMOST.
+                pairs = []
                 for idx, child in enumerate(procs):
                     try:
                         child.stdin.write(b'create\n')
                         child.stdin.flush()
-                    except BaseException as exc:
-                        released[idx] = True
-                        err = _release_dummy_pool_proc(child, False, read_stderr=True)
-                        if err:
-                            raise AssertionError(
-                                f'Pooled dummy window {child.pid} create write failed: {exc}; '
-                                f'stderr={err.decode("utf-8", errors="replace")!r}'
-                            ) from exc
-                        raise
-                pairs = []
-                for idx, child in enumerate(procs):
-                    try:
                         initial = read_json_line(child.stdout)
                     except BaseException as exc:
                         released[idx] = True

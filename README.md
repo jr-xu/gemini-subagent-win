@@ -105,7 +105,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 仅在重试完全相同的请求时沿用原 ID。更改请求内容会触发 `request_id_conflict`，原回执保持不变。冲突回执通常在 `.gemini-bus/out/<unique_id>-conflict.json`，ID 超过 55 个字符时只取前 55 个字符。请换新 ID 提交。
 
-中央通道使用相同的文件协议，路径见 [bus/INSTRUCTIONS.md](./bus/INSTRUCTIONS.md)。项目通道会尝试在 Git 的 `info/exclude` 中加入 `.gemini-bus/`。取消监听可用 `gemini-bus.cmd detach <dir>`，加 `--remove-files` 会一并删除该项目的通道目录。
+中央通道使用相同的文件协议，命令总线首次启动时会自动生成 `bus/INSTRUCTIONS.md`。项目通道会尝试在 Git 的 `info/exclude` 中加入 `.gemini-bus/`。取消监听可用 `gemini-bus.cmd detach <dir>`，加 `--remove-files` 会一并删除该项目的通道目录。
 
 ## 配置与维护
 

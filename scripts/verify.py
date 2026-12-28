@@ -4,12 +4,14 @@ Runs 4 checks in order and exits 0 only if all pass:
 1. Repository hygiene (UTF-8 LF no BOM on source/docs/YAML, CRLF no BOM on .cmd, zero ctypes.windll).
 2. Python bytecode compilation (py_compile) into %TEMP% (zero __pycache__ written to repo).
 3. 64-bit .NET Framework csc.exe /warnaserror+ build of all 3 C# UIA helper files into %TEMP%.
-4. Full unittest suite (python -B -X utf8 -m unittest discover -s tests -v), failing on unexpected skips
+4. Full unittest discovery (python -B -X utf8), failing on unexpected skips
    unless GEMINI_VERIFY_ALLOW_SKIPS=1 (which permits ONLY 'No interactive input desktop' skips).
 """
 from __future__ import annotations
 
 import ast
+from contextlib import suppress
+import json
 import os
 from pathlib import Path
 import py_compile
@@ -37,9 +39,6 @@ def _iter_hygiene_files() -> list[Path]:
             entry.name in LF_NAMES or entry.suffix.lower() in LF_SUFFIXES or entry.suffix.lower() == '.cmd'
         ):
             files.append(entry)
-    instructions = REPO_ROOT / 'bus' / 'INSTRUCTIONS.md'
-    if instructions.is_file():
-        files.append(instructions)
     for subdir in ('gemini_bus', 'tests', 'scripts', 'doc', '.github'):
         base = REPO_ROOT / subdir
         if not base.is_dir():
@@ -96,7 +95,7 @@ def step_hygiene() -> list[str]:
         checked += 1
         if raw.startswith(b'\xef\xbb\xbf'):
             errors.append(f'{rel}: UTF-8 BOM is forbidden')
-            continue
+            raw = raw[3:]
         try:
             text = raw.decode('utf-8')
         except UnicodeDecodeError as exc:
@@ -145,19 +144,12 @@ def step_py_compile() -> list[str]:
 
 
 def _find_csc_64() -> tuple[Path, Path]:
-    sysroot = Path(os.environ.get('SystemRoot') or r'C:\Windows')
-    base = sysroot / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319'
-    csc = base / 'csc.exe'
-    wpf = base / 'WPF'
-    required = (
-        csc,
-        wpf / 'UIAutomationClient.dll',
-        wpf / 'UIAutomationTypes.dll',
-        wpf / 'WindowsBase.dll',
-    )
-    missing = [str(p) for p in required if not p.is_file()]
-    if missing:
-        raise FileNotFoundError('Missing 64-bit .NET Framework 4.x compiler/WPF assemblies: ' + ', '.join(missing))
+    # Share GetWindowsDirectoryW, Framework64 and the full reparse checks with the runtime.
+    from gemini_bus.dock_uia_win32 import _find_csc
+
+    csc, wpf = _find_csc()
+    if csc is None or wpf is None:
+        raise FileNotFoundError('Missing or unsafe 64-bit .NET Framework 4.x compiler/WPF assemblies')
     return csc, wpf
 
 
@@ -179,6 +171,7 @@ def step_csc_compile() -> list[str]:
             '/utf8output',
             '/codepage:65001',
             '/optimize+',
+            '/platform:x64',
             '/warnaserror+',
             f'/out:{exe_out}',
             f'/r:{wpf / "UIAutomationClient.dll"}',
@@ -210,80 +203,78 @@ def step_csc_compile() -> list[str]:
 
 
 _ALLOWED_HEADLESS_SKIP_REASON = 'No interactive input desktop'
-_RAN_RE = re.compile(r'^Ran (\d+) tests? in ')
-_SKIPPED_SUMMARY_RE = re.compile(r'\bskipped=(\d+)\b')
-_SKIPPED_LINE_RE = re.compile(
-    r'^test_[A-Za-z0-9_]+\s+\([^)]+\)(?:\s+\[[^\]]+\])?\s+\.\.\.\s+skipped\s+(?P<reason>.+)$'
-)
-_TEST_HEADER_RE = re.compile(r'^test_[A-Za-z0-9_]+\s+\([^)]+\)(?:\s+\[[^\]]+\])?$')
-_DOCSTRING_SKIP_RE = re.compile(r'^.+\s+\.\.\.\s+skipped\s+(?P<reason>.+)$')
+_UNITTEST_TIMEOUT = 600
+_UNITTEST_RUNNER = """
+import json
+from pathlib import Path
+import sys
+import unittest
 
-
-def _parse_skip_reason(raw_reason: str) -> str:
-    text = (raw_reason or '').strip()
-    if not text:
-        return ''
-    try:
-        parsed = ast.literal_eval(text)
-        if isinstance(parsed, str):
-            return parsed
-    except (SyntaxError, ValueError):
-        pass
-    return text.strip('\'"')
-
-
-def _parse_unittest_counts(lines: list[str]) -> tuple[int, int, list[str]]:
-    ran = 0
-    skipped_summary: int | None = None
-    skip_reasons: list[str] = []
-    prev_test_header = False
-    for line in lines:
-        s = line.strip()
-        m_skip_line = _SKIPPED_LINE_RE.search(s)
-        if m_skip_line:
-            skip_reasons.append(_parse_skip_reason(m_skip_line.group('reason') or ''))
-            prev_test_header = False
-        elif prev_test_header and (m_doc_skip := _DOCSTRING_SKIP_RE.match(s)):
-            skip_reasons.append(_parse_skip_reason(m_doc_skip.group('reason') or ''))
-            prev_test_header = False
-        else:
-            prev_test_header = bool(_TEST_HEADER_RE.match(s))
-        m_ran = _RAN_RE.match(s)
-        if m_ran:
-            ran = int(m_ran.group(1))
-        if s.startswith(('OK', 'FAILED')):
-            m_skip = _SKIPPED_SUMMARY_RE.search(s)
-            if m_skip:
-                skipped_summary = int(m_skip.group(1))
-    skipped = skipped_summary if skipped_summary is not None else len(skip_reasons)
-    return ran, skipped, skip_reasons
+suite = unittest.defaultTestLoader.discover('tests')
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+Path(sys.argv[1]).write_text(json.dumps({
+    'ran': result.testsRun,
+    'skipped': len(result.skipped),
+    'skip_reasons': [reason for _, reason in result.skipped],
+    'was_successful': result.wasSuccessful(),
+}), encoding='utf-8')
+sys.exit(not result.wasSuccessful())
+"""
 
 
 def step_unittest() -> int:
-    print('[4/4] Running full unittest suite (python -B -X utf8 -m unittest discover -s tests -v)...', flush=True)
-    proc = subprocess.Popen(
-        [sys.executable, '-B', '-X', 'utf8', '-m', 'unittest', 'discover', '-s', 'tests', '-v'],
-        cwd=REPO_ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-    )
-    lines: list[str] = []
-    assert proc.stdout is not None
-    try:
-        for line in proc.stdout:
-            lines.append(line)
-            sys.stdout.write(line)
-            sys.stdout.flush()
-    finally:
-        proc.stdout.close()
-    rc = proc.wait()
-    ran, skipped, skip_reasons = _parse_unittest_counts(lines)
+    from gemini_bus.executor import create_kill_job, terminate_tree
+
+    print('[4/4] Running full unittest suite (python -B -X utf8)...', flush=True)
+    with tempfile.TemporaryDirectory(prefix='gemini_verify_tests_') as tmp_dir:
+        summary = Path(tmp_dir) / 'result.json'
+        proc = subprocess.Popen(
+            [sys.executable, '-B', '-X', 'utf8', '-c', _UNITTEST_RUNNER, str(summary)],
+            cwd=REPO_ROOT, stderr=subprocess.STDOUT,
+        )
+        # Restricted Windows sessions can deny taskkill /T even for our own descendants.
+        job = None
+        try:
+            if os.name == 'nt' and getattr(proc, '_handle', None):
+                with suppress(OSError):
+                    job = create_kill_job()
+                    if job is not None:
+                        job.assign(int(proc._handle))
+            rc = proc.wait(timeout=_UNITTEST_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            if os.name == 'nt':
+                from gemini_bus.config import _windows_dir
+
+                taskkill = _windows_dir() / 'System32' / 'taskkill.exe'
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run([str(taskkill), '/F', '/T', '/PID', str(proc.pid)], timeout=10)
+            terminate_tree(job, proc)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=10)
+            print(f'FAIL [unittest]: timed out after {_UNITTEST_TIMEOUT}s', file=sys.stderr)
+            return 1
+        finally:
+            if job is not None:
+                job.close()
+        try:
+            result = json.loads(summary.read_text(encoding='utf-8'))
+            ran, skipped = result['ran'], result['skipped']
+            skip_reasons = result['skip_reasons']
+            successful = result['was_successful']
+            if (type(ran) is not int or type(skipped) is not int or skipped < 0
+                    or not isinstance(skip_reasons, list) or len(skip_reasons) != skipped):
+                raise ValueError('inconsistent test or skip counts')
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f'FAIL [unittest]: missing or invalid result summary ({exc})', file=sys.stderr)
+            return rc or 1
+
     print(f'[4/4] unittest summary: ran={ran}, skipped={skipped}', flush=True)
-    if rc != 0:
-        return rc
+    if report := os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(report, 'a', encoding='utf-8', newline='\n') as stream:
+            print(f'- Tests run: **{ran}**. Skips: **{skipped}**, including '
+                  f'**{skip_reasons.count(_ALLOWED_HEADLESS_SKIP_REASON)}** GUI/HWND skips.', file=stream)
+    if rc != 0 or successful is not True:
+        return rc or 1
     if ran <= 0:
         print('FAIL [unittest]: 0 tests ran (test discovery failure)', file=sys.stderr)
         return 1
@@ -296,10 +287,10 @@ def step_unittest() -> int:
             )
             return 1
         unexpected = [r for r in skip_reasons if r != _ALLOWED_HEADLESS_SKIP_REASON]
-        if unexpected or len(skip_reasons) != skipped:
+        if unexpected:
             print(
                 f'FAIL [unittest]: disallowed skip reason(s) under GEMINI_VERIFY_ALLOW_SKIPS=1 '
-                f'(allowed only {_ALLOWED_HEADLESS_SKIP_REASON!r}; parsed={len(skip_reasons)}/{skipped}, '
+                f'(allowed only {_ALLOWED_HEADLESS_SKIP_REASON!r}, '
                 f'unexpected={unexpected!r})',
                 file=sys.stderr,
             )
@@ -331,4 +322,5 @@ def main() -> int:
 
 
 if __name__ == '__main__':
+    sys.path.insert(0, str(REPO_ROOT))
     raise SystemExit(main())

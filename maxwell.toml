@@ -3,7 +3,6 @@ mode = "strict"
 allowed_md = [
     "AGENTS.md",
     "README.md",
-    "bus/INSTRUCTIONS.md",
     "doc/*.md",
 ]
 check_links = true
@@ -128,12 +127,13 @@ protected_files = [
     "AGENTS.md",
     "doc/ARCHITECTURE.md",
     "maxwell.toml",
+    ".maxwell_baseline.json",
     "scripts/verify.py",
     ".github/workflows/ci.yml",
 ]
 require_checklist = true
 allow_agent_ack = true
-protected_files_require_tty = false
+protected_files_require_tty = true
 ack_env_var = "MAIN_CHECKLIST_ACK"
 checklist = """
 ========================================
