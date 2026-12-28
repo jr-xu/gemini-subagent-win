@@ -1630,6 +1630,27 @@ class TestRecovery(IsolatedBusTestCase):
         self.path = self.state / 'primary_cloak.json'
         self.lease = dict(token='lease', owner_pid=0, state='active', hwnd=1234, pids=[101], orig_ex_style=42)
 
+    def test_spawn_detached_job_breakaway(self):
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        first = flags | subprocess.CREATE_BREAKAWAY_FROM_JOB
+        for errors, expected_flags in (
+            ([0], [first]),
+            ([5, 0], [first, flags]),
+            ([2], [first]),
+            ([5, 5], [first, flags]),
+        ):
+            with self.subTest(errors=errors), mock.patch.object(win, '_win_dll') as dll:
+                kernel = dll.return_value
+                kernel.CreateProcessW.side_effect = [err == 0 for err in errors]
+                with mock.patch.object(ctypes, 'get_last_error', side_effect=[err for err in errors if err]):
+                    if errors[-1]:
+                        with self.assertRaises(OSError) as raised:
+                            win._spawn_detached_win32([sys.executable], self.tmp, show_window=0, create_no_window=True)
+                        self.assertEqual(raised.exception.winerror, errors[-1])
+                    else:
+                        win._spawn_detached_win32([sys.executable], self.tmp, show_window=0, create_no_window=True)
+                self.assertEqual([call.args[5] for call in kernel.CreateProcessW.call_args_list], expected_flags)
+
     def test_spawn_detached_real_pid_and_handle_count(self):
         kernel = ctypes.WinDLL('kernel32', use_last_error=True)
 
