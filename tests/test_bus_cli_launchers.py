@@ -1047,6 +1047,35 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                     self.assertEqual(Path(data['executable']), expected / 'python.exe')
                     self.assertEqual(data['argv'], ['probe'])
 
+    def test_cmd_start_job_breakaway(self):
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        first = flags | subprocess.CREATE_BREAKAWAY_FROM_JOB
+        denied = PermissionError('breakaway denied')
+        denied.winerror = 5
+        missing = OSError('worker missing')
+        missing.winerror = 2
+        worker = mock.Mock(pid=43210)
+        for outcomes, expected_flags, error in (
+            ([worker], [first], None),
+            ([denied, worker], [first, flags], None),
+            ([missing], [first], missing),
+            ([denied, denied], [first, flags], denied),
+        ):
+            with (
+                self.subTest(outcomes=outcomes),
+                mock.patch.object(cli, 'worker_is_alive', side_effect=[(False, {}), (True, {'pid': worker.pid})]),
+                mock.patch.object(cli, 'discover_pythonw', return_value=Path(sys.executable)),
+                mock.patch.object(cli.subprocess, 'Popen', side_effect=outcomes) as spawn,
+            ):
+                rc, out, err = self._cli('start')
+                self.assertEqual([call.kwargs['creationflags'] for call in spawn.call_args_list], expected_flags)
+                if error is None:
+                    self.assertEqual(rc, 0, err)
+                    self.assertIn(str(worker.pid), out)
+                else:
+                    self.assertEqual(rc, 1)
+                    self.assertIn(str(error), err)
+
     def test_a2_03_a2_04_cmd_start_stale_pid_and_corrupt_lock_degradation(self):
         # 1. A6-09: _open_db() default path reads patched cli.DB_FILE at call time
         with cli._open_db() as db:

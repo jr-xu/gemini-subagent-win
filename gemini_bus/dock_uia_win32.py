@@ -708,6 +708,9 @@ def _uncloak_hwnd_win32_fallback(
         return restore_error(exc)
 
 
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
 def _spawn_detached_win32(
     argv: list[str],
     cwd: Path,
@@ -726,24 +729,29 @@ def _spawn_detached_win32(
     si.wShowWindow = int(show_window)
     pi = _PROCESS_INFORMATION()
 
-    cmd_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+    cmdline = subprocess.list2cmdline(argv)
     flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
     if create_no_window:
         flags |= getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
-    ok = k32.CreateProcessW(
-        str(argv[0]),
-        cmd_buf,
-        None,
-        None,
-        False,
-        flags,
-        None,
-        str(cwd),
-        ctypes.byref(si),
-        ctypes.byref(pi),
-    )
-    if not ok:
-        raise ctypes.WinError(ctypes.get_last_error())
+    for creationflags in (flags | CREATE_BREAKAWAY_FROM_JOB, flags):
+        # CreateProcessW may modify its command line, so each attempt needs a fresh buffer.
+        ok = k32.CreateProcessW(
+            str(argv[0]),
+            ctypes.create_unicode_buffer(cmdline),
+            None,
+            None,
+            False,
+            creationflags,
+            None,
+            str(cwd),
+            ctypes.byref(si),
+            ctypes.byref(pi),
+        )
+        if ok:
+            break
+        err = ctypes.get_last_error()
+        if err != 5 or creationflags == flags:
+            raise ctypes.WinError(err)
     pid = int(pi.dwProcessId)
     try:
         if pi.hThread:

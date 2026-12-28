@@ -197,19 +197,24 @@ def cmd_start(args) -> int:
         return 1
     entry = APP_ROOT / 'gemini_bus' / 'run.py'
     flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | subprocess.CREATE_NO_WINDOW
-    try:
-        proc = subprocess.Popen(
-            [str(pyw), '-I', '-B', '-X', 'utf8', str(entry), 'worker'],
-            cwd=str(APP_ROOT),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-            close_fds=True,
-        )
-    except OSError as exc:
-        print(f'后台启动失败：{exc}。{hint}', file=sys.stderr)
-        return 1
+    breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
+    for creationflags in (flags | breakaway, flags):
+        try:
+            proc = subprocess.Popen(
+                [str(pyw), '-I', '-B', '-X', 'utf8', str(entry), 'worker'],
+                cwd=str(APP_ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                close_fds=True,
+            )
+            break
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 5 and creationflags != flags:
+                continue
+            print(f'后台启动失败：{exc}。{hint}', file=sys.stderr)
+            return 1
 
     child_pid = getattr(proc, 'pid', None)
 
