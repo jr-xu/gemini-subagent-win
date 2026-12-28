@@ -266,21 +266,30 @@ partial class GeminiDockUiaHelper {
                     var root = AutomationElement.FromHandle(hWnd);
                     if (root != null) {
                         int nodeBudget = 3000;
-                        WalkForDocs(root, 0, 14, hWnd, vis, found, ref nodeBudget, ref foundBestVisible, docCache, stopOnBestVisible);
+                        WalkForDocs(root, 0, 14, hWnd, vis && !IsIconic(hWnd), found, ref nodeBudget, ref foundBestVisible, docCache, stopOnBestVisible);
                     }
                 }
             } catch {}
             return !(stopOnBestVisible && foundBestVisible) && !IsCommandTimedOut();
         }, IntPtr.Zero);
 
-        DocCandidate best = null;
-        bool preferVisible = found.Exists(c => c.Score >= 40 && IsWindowVisible(c.Hwnd));
-        foreach (var c in found) {
-            if (preferVisible && !IsWindowVisible(c.Hwnd)) continue;
-            if (best == null || c.Score > best.Score) best = c;
-        }
-        primaryWinHwnd = (best != null && best.Score >= 40) ? best.Hwnd : fallbackHwnd;
+        DocCandidate best = SelectMainDoc(found);
+        primaryWinHwnd = best != null ? best.Hwnd : fallbackHwnd;
         return best;
+    }
+
+    static DocCandidate SelectMainDoc(List<DocCandidate> found) {
+        DocCandidate visibleDoc = null, visibleWindow = null, best = null;
+        foreach (var c in found) {
+            if (c.Score < 40) continue;
+            if (best == null || c.Score > best.Score) best = c;
+            // Minimized windows still have WS_VISIBLE. Keep them ahead of unrelated HTTPS helpers.
+            if (!IsWindowVisible(c.Hwnd)) continue;
+            if (visibleWindow == null || c.Score > visibleWindow.Score) visibleWindow = c;
+            if (c.Score >= 70 && !c.Offscreen && c.HasValidBounds && !IsIconic(c.Hwnd)
+                    && (visibleDoc == null || c.Score > visibleDoc.Score)) visibleDoc = c;
+        }
+        return visibleDoc ?? visibleWindow ?? best;
     }
 
     static DocCandidate FindMainDoc(HashSet<uint> pids, out IntPtr primaryWinHwnd) {
@@ -400,6 +409,15 @@ partial class GeminiDockUiaHelper {
         var result = CommandTimedOutResult(message);
         result["has_folder_selection"] = outObj["has_folder_selection"];
         return result;
+    }
+
+    static void SetLoginState(Dictionary<string, object> result, string url, bool hasLoginBtn,
+            bool hasAccount, bool hasNewChat, bool hasQuill) {
+        bool needsLogin = IsLoginUrl(url) || hasLoginBtn;
+        Uri uri;
+        result["needs_login"] = needsLogin;
+        result["logged_in"] = !needsLogin && TryGeminiUri(url, out uri)
+            && (hasAccount || hasNewChat || (hasQuill && IsGeminiAppUrl(url)));
     }
 
     static Dictionary<string, object> InspectDoc(DocCandidate cand, bool includeResponses, IntPtr primaryHwnd = default(IntPtr)) {
@@ -621,20 +639,13 @@ partial class GeminiDockUiaHelper {
             outObj["resp_count"] = count;
         }
 
-        bool urlIsLogin = IsLoginUrl(url);
-        bool appUrl = IsGeminiAppUrl(url);
-        bool confirmedLoggedIn = !urlIsLogin && appUrl && hasQuill && hasAccount;
-        bool needsLogin = urlIsLogin || (!hasAccount && hasLoginBtn);
-        bool structuralLoggedIn = !urlIsLogin && !hasLoginBtn && hasQuill && appUrl;
-        bool loggedIn = confirmedLoggedIn || (!urlIsLogin && !hasLoginBtn && ((hasAccount && (hasQuill || appUrl)) || structuralLoggedIn));
+        SetLoginState(outObj, url, hasLoginBtn, hasAccount, hasNewChat, hasQuill);
         bool hasStrongPairedDeny = approvalEls.Exists(a => strongDenyEls.Exists(d => SharePermissionContainer(a, d, 4, false, cand.Doc)));
         bool hasTightWeakDeny = !hasStrongPairedDeny && approvalEls.Exists(a => weakDenyEls.Exists(d => SharePermissionContainer(a, d, 3, true, cand.Doc)));
         bool needsApproval = approvalEls.Count > 0 && (hasStrongPairedDeny || hasTightWeakDeny || highConfApprovalEls.Count > 0);
 
         outObj["ok"] = true;
         outObj["has_doc"] = true;
-        outObj["logged_in"] = loggedIn;
-        outObj["needs_login"] = needsLogin;
         outObj["busy"] = busy;
         outObj["needs_approval"] = needsApproval;
         outObj["approval_buttons"] = approvalNames;
@@ -800,6 +811,7 @@ partial class GeminiDockUiaHelper {
         bool hasQuill = false;
         bool hasAccount = false;
         bool hasLoginBtn = false;
+        bool hasNewChat = false;
         string uiMode = "";
         string bestPickerLabel = "";
         int bestPickerScore = -1;
@@ -866,6 +878,8 @@ partial class GeminiDockUiaHelper {
                                 uiModeEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, mScore, name, false));
                                 if ((uiMode == "" || IsUiModeSegment(cls)) && IsButtonToggledOn(el)) uiMode = mode;
                             }
+                            if (!hasNewChat && !offscreen && IsNewChatControl(name, cls, aid, "", false)
+                                    && !IsInsideMessageContent(el, cand.Doc)) hasNewChat = true;
                             if (!hasAccount && !offscreen && IsAccountControl(name, cls, aid, "")
                                     && !IsInsideMessageContent(el, cand.Doc)) hasAccount = true;
                             if (!hasLoginBtn && !offscreen && IsLoginControl(name, cls, aid, "")
@@ -894,6 +908,8 @@ partial class GeminiDockUiaHelper {
                             }
                         } else if (ct == ControlType.Hyperlink) {
                             string v = CachedValue(el);
+                            if (!hasNewChat && !offscreen && IsNewChatControl(name, cls, aid, v, true)
+                                    && !IsInsideMessageContent(el, cand.Doc)) hasNewChat = true;
                             if (!hasAccount && !offscreen && IsAccountControl(name, cls, aid, v)
                                     && !IsInsideMessageContent(el, cand.Doc)) {
                                 hasAccount = true;
@@ -940,20 +956,13 @@ partial class GeminiDockUiaHelper {
             return InspectionFailed(outObj, ex.Message);
         }
 
-        bool urlIsLogin = IsLoginUrl(rawUrl);
-        bool appUrl = IsGeminiAppUrl(rawUrl);
-        bool confirmedLoggedIn = !urlIsLogin && appUrl && hasQuill && hasAccount;
-        bool needsLogin = urlIsLogin || (!hasAccount && hasLoginBtn);
-        bool structuralLoggedIn = !urlIsLogin && !hasLoginBtn && hasQuill && appUrl;
-        bool loggedIn = confirmedLoggedIn || (!urlIsLogin && !hasLoginBtn && ((hasAccount && (hasQuill || appUrl)) || structuralLoggedIn));
+        SetLoginState(outObj, rawUrl, hasLoginBtn, hasAccount, hasNewChat, hasQuill);
         bool hasStrongPairedDeny = approvalEls.Exists(a => strongDenyEls.Exists(d => SharePermissionContainer(a, d, 4, false, cand.Doc)));
         bool hasTightWeakDeny = !hasStrongPairedDeny && approvalEls.Exists(a => weakDenyEls.Exists(d => SharePermissionContainer(a, d, 3, true, cand.Doc)));
         bool needsApproval = approvalEls.Count > 0 && (hasStrongPairedDeny || hasTightWeakDeny || highConfApprovalEls.Count > 0);
 
         outObj["ok"] = true;
         outObj["has_doc"] = true;
-        outObj["logged_in"] = loggedIn;
-        outObj["needs_login"] = needsLogin;
         outObj["needs_approval"] = needsApproval;
         outObj["ui_mode"] = uiMode;
         outObj["model_label"] = RedactNamePreview(bestPickerLabel, false);
@@ -1305,6 +1314,7 @@ partial class GeminiDockUiaHelper {
                 using (MakeCtrlCache().Activate()) {
                     var controls = cand.Doc.FindAll(TreeScope.Subtree, confirmCondition);
                     AutomationElement input = null;
+                    bool inputQuill = false;
                     int bestInputScore = -1;
                     foreach (AutomationElement el in controls) {
                         if (IsCommandTimedOut()) break;
@@ -1316,6 +1326,7 @@ partial class GeminiDockUiaHelper {
                                 if (inScore > bestInputScore) {
                                     bestInputScore = inScore;
                                     input = el;
+                                    inputQuill = quill;
                                 }
                             } else if (ct == ControlType.Button && CachedEnabled(el)) {
                                 string cls = el.Cached.ClassName ?? "";
@@ -1345,7 +1356,12 @@ partial class GeminiDockUiaHelper {
                                 object pat;
                                 if (input.TryGetCachedPattern(ValuePattern.Pattern, out pat)) {
                                     draft = ((ValuePattern)pat).Cached.Value;
-                                    hasDraft = draft != null;
+                                    if (inputQuill && draft == "") {
+                                        string textErr;
+                                        hasDraft = TryReadText(input, 256, out draft, out textErr);
+                                    } else {
+                                        hasDraft = draft != null;
+                                    }
                                 }
                             }
                         } catch (ElementNotAvailableException) {}
@@ -1805,6 +1821,18 @@ partial class GeminiDockUiaHelper {
         return res;
     }
 
+    // After the soft timeout only use the existing element, never rediscover the menu.
+    static void CollapseExistingControl(AutomationElement control) {
+        try {
+            object pat;
+            if (control == null || !control.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) return;
+            var ecp = (ExpandCollapsePattern)pat;
+            var state = ecp.Current.ExpandCollapseState;
+            if (state == ExpandCollapseState.Expanded || state == ExpandCollapseState.PartiallyExpanded)
+                ecp.Collapse();
+        } catch {}
+    }
+
     static Dictionary<string, object> CmdSetModel(DocCandidate cand, string rawModel) {
         var res = new Dictionary<string, object>();
         string target = NormalizeModel(rawModel);
@@ -1988,16 +2016,7 @@ partial class GeminiDockUiaHelper {
         } finally {
             if (expanded) {
                 if (IsCommandTimedOut()) {
-                    try {
-                        object pat;
-                        if (picker != null && picker.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
-                            var ecp = (ExpandCollapsePattern)pat;
-                            var state = ecp.Current.ExpandCollapseState;
-                            if (state == ExpandCollapseState.Expanded || state == ExpandCollapseState.PartiallyExpanded) {
-                                ecp.Collapse();
-                            }
-                        }
-                    } catch {}
+                    CollapseExistingControl(picker);
                 } else if (!switched || IsModePickerExpanded(cand.Doc, picker, searchScope)) {
                     TryCollapseModePicker(cand.Doc, picker, searchScope);
                 }
@@ -2166,7 +2185,10 @@ partial class GeminiDockUiaHelper {
             if (!bound) res["reason"] = "folder_select_unconfirmed";
             return res;
         } finally {
-            if (expanded) TryCollapseFolderChip(cand.Doc, chip, searchScope);
+            if (expanded) {
+                if (IsCommandTimedOut()) CollapseExistingControl(chip);
+                else TryCollapseFolderChip(cand.Doc, chip, searchScope);
+            }
             ReleaseCloakFocusNow();
         }
     }

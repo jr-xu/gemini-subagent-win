@@ -1672,10 +1672,11 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool HasVisibleFolderList(AutomationElement searchScope) {
-        if (searchScope == null) return false;
+        if (searchScope == null || IsCommandTimedOut()) return false;
         try {
             using (MakeButtonCache().Activate()) {
                 foreach (AutomationElement list in FolderLists(searchScope)) {
+                    if (IsCommandTimedOut()) return false;
                     if (IsFolderMenuList(list, searchScope)) return true;
                 }
             }

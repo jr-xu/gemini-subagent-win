@@ -962,6 +962,44 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
         self.assertTrue(r['preview_long'].endswith('...'))
         self.assertEqual(r['preview_clean'], 'Send Button')
 
+    def test_visible_gemini_and_login_documents_outrank_offscreen_app(self):
+        script = r"""
+$flags = [Reflection.BindingFlags]'Static,NonPublic,Public'
+$type = $__type.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic')
+$docs = [Activator]::CreateInstance([Collections.Generic.List`1].MakeGenericType($type))
+function Add-Doc($name, $handle, $score, $offscreen, $bounds) {
+    $doc = [Activator]::CreateInstance($type)
+    $doc.Name = $name
+    $doc.Hwnd = [IntPtr][long]$handle
+    $doc.Score = $score
+    $doc.Offscreen = $offscreen
+    $doc.HasValidBounds = $bounds
+    $docs.Add($doc)
+}
+function Get-SelectedDoc {
+    $__type.GetMethod('SelectMainDoc', $flags).Invoke($null, (, $docs)).Name
+}
+$names = @(
+    Add-Doc 'helper' $env:VISIBLE_HWND 60 $false $true
+    Add-Doc 'minimized' $env:ICONIC_HWND 100 $false $true
+    Get-SelectedDoc
+    Add-Doc 'login' $env:VISIBLE_HWND 90 $false $true
+    Get-SelectedDoc
+    Add-Doc 'offscreen' $env:VISIBLE_HWND 105 $true $true
+    Add-Doc 'zero-size' $env:VISIBLE_HWND 102 $false $false
+    Get-SelectedDoc
+    Add-Doc 'usage' $env:VISIBLE_HWND 100 $false $true
+    Get-SelectedDoc
+    Add-Doc 'app' $env:VISIBLE_HWND 120 $false $true
+    Get-SelectedDoc
+)
+ConvertTo-Json -InputObject $names -Compress
+"""
+        with self._dummy_windows(sys.executable, sys.executable) as windows:
+            env = {'VISIBLE_HWND': str(windows[0][1]()['hwnd']), 'ICONIC_HWND': str(windows[1][1]('iconic')['hwnd'])}
+            selected = json.loads(self._run_ps_reflection(script, env=env))
+        self.assertEqual(selected, ['minimized', 'login', 'login', 'usage', 'app'])
+
     def test_compiled_diagnose_uia_real_dummy_window_readonly(self):
         # Stage 2 & A6-05: Real dummy window probe kept isolated under interactive desktop guard.
         expected_landmarks = {
@@ -1433,6 +1471,96 @@ ConvertTo-Json -InputObject $out -Compress
         self.assertEqual(r['collect_err'], '')
         self.assertIn('Hello from local UIA [clicked]', r['collected_text'])
 
+    def test_compiled_shell_login_and_send_confirmation_with_text_only_draft(self):
+        content = r"""
+Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
+Add-Type -ReferencedAssemblies @(
+    [Windows.Window].Assembly.Location, [Windows.UIElement].Assembly.Location,
+    [Windows.Point].Assembly.Location, [Windows.Automation.Provider.IInvokeProvider].Assembly.Location,
+    [Windows.Automation.ElementNotAvailableException].Assembly.Location, 'System.Xaml.dll'
+) -TypeDefinition @'
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
+using System.Windows.Controls;
+public class Draft : TextBox {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : TextBoxAutomationPeer, IValueProvider {
+        public Peer(Draft edit) : base(edit) {}
+        protected override string GetClassNameCore() { return "ql-editor"; }
+        bool IValueProvider.IsReadOnly { get { return false; } }
+        void IValueProvider.SetValue(string text) { ((Draft)Owner).Text = text; }
+        string IValueProvider.Value { get { return ((Draft)Owner).Tag == null ? ((Draft)Owner).Text : ""; } }
+    }
+}
+public class ActionButton : Button {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : ButtonAutomationPeer {
+        public Peer(ActionButton button) : base(button) {}
+        protected override bool IsOffscreenCore() { return false; }
+        protected override string GetClassNameCore() { return (string)((ActionButton)Owner).Tag; }
+        protected override AutomationControlType GetAutomationControlTypeCore() {
+            return GetClassNameCore() == "link" ? AutomationControlType.Hyperlink : AutomationControlType.Button;
+        }
+    }
+}
+'@
+foreach ($tag in @('button', 'link', 'account', 'login', 'send-button')) {
+    $group = [Windows.Controls.GroupBox]::new()
+    [Windows.Automation.AutomationProperties]::SetAutomationId($group, $tag)
+    $group.Content = [Windows.Controls.StackPanel]::new()
+    $null = $panel.Children.Add($group)
+    $button = [ActionButton]::new()
+    $button.Tag = $tag
+    $button.Content = 'New chat'
+    if ($tag -eq 'account') { $button.Content = 'Google Account' }
+    if ($tag -eq 'login') { $button.Content = 'Sign in' }
+    if ($tag -eq 'send-button') {
+        $edit = [Draft]::new()
+        $null = $group.Content.Children.Add($edit)
+        $button.Content = 'Send'
+        $button.Add_Click({ $edit.Tag = 'hide value'; $edit.Text = 'still pending' })
+    }
+    $null = $group.Content.Children.Add($button)
+}
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Hwnd = $hwnd
+$cand.Score = 100
+function Get-Group($tag) {
+    $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $tag))
+}
+foreach ($tag in @('button', 'link', 'account', 'signin', 'external', 'login')) {
+    $cand.Url = 'https://gemini.google.com/u/1/usage'
+    $cand.Doc = Get-Group 'button'
+    if ($tag -eq 'signin') { $cand.Url = 'https://accounts.google.com/v3/signin/identifier' }
+    elseif ($tag -eq 'external') { $cand.Url = 'https://example.test/usage' }
+    elseif ($tag -eq 'login') { $cand.Doc = $root }
+    else { $cand.Doc = Get-Group $tag }
+    $inspect = Invoke-H InspectDoc @($cand, $false, $hwnd)
+    $diag = Invoke-H CmdDiagnoseUia @($cand, $null, $hwnd)
+    $out[$tag] = @($inspect['logged_in'], $diag['logged_in'], $inspect['needs_login'], $diag['needs_login'])
+}
+$cand.Doc = Get-Group 'send-button'
+$cand.Url = 'https://gemini.google.com/app/abc123'
+$out.send = Invoke-H CmdSend @($cand, 'test draft', 'abc123')
+$out.value = Invoke-H TryValue @((Invoke-H FindInputEdit @($cand.Doc)))
+$out.draft = (Invoke-H InspectDoc @($cand, $false, $hwnd))['input_has_draft']
+ConvertTo-Json -InputObject $out -Depth 4 -Compress
+"""
+        result = self._run_wpf_probe(content, probe)
+        for tag in ('button', 'link', 'account'):
+            self.assertEqual(result[tag], [True, True, False, False], result)
+        for tag in ('signin', 'login'):
+            self.assertEqual(result[tag], [False, False, True, True], result)
+        self.assertEqual(result['external'], [False] * 4)
+        self.assertEqual(result['value'], '')
+        self.assertTrue(result['draft'], result)
+        self.assertTrue(result['send']['invoked'])
+        self.assertEqual(result['send']['error'], 'send_not_confirmed')
+
     # Real WPF peers supply Chromium's UIA class names. The popup lives outside the document.
     _WPF_FOLDER_PS = r"""
 Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
@@ -1558,6 +1686,13 @@ function Wait-List([bool]$expected) {
 $out.closed = Invoke-H HasVisibleFolderList @($root)
 $out.opened = Invoke-H InvokeEl @($chip)
 $out.visible = Wait-List $true
+$t.GetField('_cmdBudgetMs', $flags).SetValue($null, [long]1)
+$timer = [Diagnostics.Stopwatch]::StartNew()
+$t.GetField('_cmdSw', $flags).SetValue($null, $timer)
+[Threading.Thread]::Sleep(10)
+$out.expired_list = Invoke-H HasVisibleFolderList @($root)
+$null = Invoke-H CollapseExistingControl @($chip)
+$t.GetField('_cmdBudgetMs', $flags).SetValue($null, [long]0)
 $out.doc_only = Invoke-H HasVisibleFolderList @($doc)
 $out.expanded = Invoke-H IsFolderChipExpanded @($doc, $chip, $root)
 $out.collapse = Invoke-H TryCollapseFolderChip @($doc, $chip, $root)
@@ -1582,7 +1717,7 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
         self.assertEqual(r['blank'], [True, False, 0], r)
         self.assertEqual(r['approval'], [True, 1], r)
         self.assertIs(r['before'], False, r)
-        for key in ('closed', 'doc_only', 'after_collapse', 'closed_again', 'after_miss', 'after_rebind'):
+        for key in ('closed', 'expired_list', 'doc_only', 'after_collapse', 'closed_again', 'after_miss', 'after_rebind'):
             self.assertIs(r[key], False, (key, r))
         for key in ('opened', 'visible', 'expanded', 'collapse', 'after'):
             self.assertIs(r[key], True, (key, r))
@@ -1955,6 +2090,83 @@ class TestRecovery(IsolatedBusTestCase):
         ):
             self.assertEqual(self.drv.emergency_uncloak_primary()['reason'], 'gemini_not_running')
         self.assertFalse(self.path.exists())
+
+    def test_emergency_uncloak_short_budget_skips_helper_and_rechecks_live_pids(self):
+        for remaining in (-0.1, 0.1):
+            cfg.atomic_write(self.path, dict(self.lease, pids=[101, 102]))
+            with (
+                self.subTest(remaining=remaining),
+                mock.patch.object(uia, 'time') as clock,
+                mock.patch.object(uia, '_is_pid_alive_win32', side_effect=lambda pid: pid == 101),
+                mock.patch.object(self.drv, '_find_primary_pids') as lookup,
+                mock.patch.object(self.drv, '_run_helper') as run,
+                mock.patch.object(uia, '_uncloak_hwnd_win32_fallback', return_value={'ok': True}) as restore,
+            ):
+                clock.monotonic.return_value = 100.0
+                result = self.drv.emergency_uncloak_primary(deadline=100.0 + remaining)
+            self.assertTrue(result['recovered'], result)
+            lookup.assert_not_called()
+            run.assert_not_called()
+            clock.sleep.assert_not_called()
+            self.assertEqual(restore.call_args.args, (1234, 42, False, True, {101}))
+            self.assertFalse(self.path.exists())
+
+    def test_emergency_uncloak_bounds_retries_and_falls_back_after_pid_lookup(self):
+        for slow_lookup in (True, False):
+            cfg.atomic_write(self.path, self.lease)
+            with (
+                self.subTest(slow_lookup=slow_lookup),
+                mock.patch.object(uia, 'time') as clock,
+                mock.patch.object(self.drv, '_find_primary_pids') as lookup,
+                mock.patch.object(self.drv, '_run_helper', return_value={'ok': False, 'error': 'uia_timeout'}) as run,
+                mock.patch.object(uia, '_uncloak_hwnd_win32_fallback', return_value={'ok': True}) as restore,
+            ):
+                clock.monotonic.return_value = 100.0
+
+                def lookup_pids(**kwargs):
+                    clock.monotonic.return_value += 2.0 if slow_lookup else 0.5
+                    return 101, [101, 102]
+
+                lookup.side_effect = lookup_pids
+                result = self.drv.emergency_uncloak_primary(deadline=102.0)
+            self.assertTrue(result['confirmed'], result)
+            self.assertEqual(restore.call_args.args, (1234, 42, False, True, {101}))
+            if slow_lookup:
+                lookup.assert_called_once_with(fresh=True, timeout=2.0)
+                run.assert_not_called()
+                clock.sleep.assert_not_called()
+            else:
+                self.assertEqual(lookup.call_args_list, [
+                    mock.call(fresh=True, timeout=2.0), mock.call(fresh=True, timeout=1.5),
+                ])
+                self.assertEqual([c.kwargs for c in run.call_args_list], [
+                    {'timeout': 1.5, 'deadline': 102.0}, {'timeout': 1.0, 'deadline': 102.0},
+                ])
+                self.assertTrue(all(c.args[:2] == ('primary_cloak', 'end') for c in run.call_args_list))
+
+    def test_emergency_uncloak_no_extra_grace_after_helper_lock_consumes_deadline(self):
+        cfg.atomic_write(self.path, self.lease)
+        with (
+            mock.patch.object(uia.GeminiDockDriver, '_run_helper', self.real_run_helper),
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(101, [101])),
+            mock.patch.object(uia, 'time') as clock,
+            mock.patch.object(self.drv, '_helper') as prepare,
+            mock.patch.object(subprocess, 'run') as run,
+            mock.patch.object(uia, '_uncloak_hwnd_win32_fallback', return_value={'ok': True}) as restore,
+        ):
+            clock.monotonic.return_value = 100.0
+
+            def prepare_helper(*, lock_timeout):
+                clock.monotonic.return_value += lock_timeout
+                return self.state / 'helper.exe'
+
+            prepare.side_effect = prepare_helper
+            result = self.drv.emergency_uncloak_primary(deadline=101.0)
+        self.assertTrue(result['confirmed'], result)
+        prepare.assert_called_once_with(lock_timeout=1.0)
+        run.assert_not_called()
+        clock.sleep.assert_not_called()
+        restore.assert_called_once()
 
     def test_cloak_yield_does_not_block_inspection_or_force_recovery(self):
         entered, release = threading.Event(), threading.Event()
