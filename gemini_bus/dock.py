@@ -1765,6 +1765,8 @@ class GeminiDockService:
                                   error_message=_format_timeout_message(eff_timeout, session.get('conversation_url', '')))
                 submit_fn = self.driver.fast_submit_task
                 submit_kwargs = {}
+                if _fn_accepts_kwarg(submit_fn, 'cwd'):
+                    submit_kwargs['cwd'] = str(resolved_cwd)
                 if _fn_accepts_kwarg(submit_fn, 'cancel_event'):
                     submit_kwargs['cancel_event'] = combined_cancel
                 if _fn_accepts_kwarg(submit_fn, 'deadline'):

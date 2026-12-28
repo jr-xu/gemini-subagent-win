@@ -1980,6 +1980,177 @@ partial class GeminiDockUiaHelper {
         }
     }
 
+    static Dictionary<string, object> CmdSetFolder(DocCandidate cand, string rawCwd) {
+        var res = new Dictionary<string, object>();
+        string targetNorm = NormPath(rawCwd);
+        if (string.IsNullOrEmpty(targetNorm)) {
+            res["ok"] = false;
+            res["error"] = "invalid_cwd";
+            res["message"] = "缺少有效的工作目录路径。";
+            return res;
+        }
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            res["ok"] = false;
+            res["error"] = "no_main_doc";
+            res["message"] = "Gemini 主窗口尚未就绪。";
+            return res;
+        }
+
+        var pre = InspectDoc(cand, false);
+        if (ComposerBlocked(pre, res)) return res;
+
+        string chipName, chipClass;
+        var chip = FindFolderChipButton(cand.Doc, out chipName, out chipClass);
+        if (chip == null) {
+            if (IsCommandTimedOut()) return CommandTimedOutResult("查找文件夹选择按钮超时。");
+            res["ok"] = true;
+            res["bound"] = false;
+            res["reason"] = "folder_chip_not_found";
+            return res;
+        }
+        bool chipEnabled = false;
+        try { chipEnabled = chip.Current.IsEnabled; } catch {}
+        if (!chipEnabled) {
+            res["ok"] = true;
+            res["bound"] = false;
+            res["reason"] = "folder_chip_disabled";
+            return res;
+        }
+
+        AutomationElement winRoot = null;
+        if (cand.Hwnd != IntPtr.Zero) {
+            try { winRoot = AutomationElement.FromHandle(cand.Hwnd); } catch {}
+        }
+
+        bool expanded = false;
+        bool bound = false;
+        try {
+            try {
+                object pat;
+                if (chip.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                    var ecp = (ExpandCollapsePattern)pat;
+                    if (ecp.Current.ExpandCollapseState != ExpandCollapseState.Expanded) {
+                        ecp.Expand();
+                    }
+                    expanded = true;
+                }
+            } catch {}
+            if (!expanded && !IsCommandTimedOut()) {
+                expanded = InvokeEl(chip);
+            }
+            ReleaseCloakFocusNow();
+            if (!expanded) {
+                if (IsCommandTimedOut()) return CommandTimedOutResult("展开文件夹列表超时。");
+                res["ok"] = true;
+                res["bound"] = false;
+                res["reason"] = "folder_menu_open_failed";
+                return res;
+            }
+
+            bool listFound = false;
+            string optName = "", optLabel = "", optNorm = "";
+            bool optSelected = false, optOffscreen = false;
+            AutomationElement option = null;
+            var openSw = Stopwatch.StartNew();
+            while (openSw.ElapsedMilliseconds < 1500 && option == null && !IsCommandTimedOut()) {
+                option = FindFolderOptionInScope(cand.Doc, targetNorm, out listFound,
+                    out optName, out optLabel, out optNorm, out optSelected, out optOffscreen);
+                if (option == null && !listFound && winRoot != null) {
+                    bool sameScope = false;
+                    try { sameScope = Automation.Compare(cand.Doc, winRoot); } catch {}
+                    if (!sameScope) {
+                        option = FindFolderOptionInScope(winRoot, targetNorm, out listFound,
+                            out optName, out optLabel, out optNorm, out optSelected, out optOffscreen);
+                    }
+                }
+                if (option != null || (listFound && openSw.ElapsedMilliseconds >= 350)) break;
+                SleepGuardingCloak(90);
+            }
+            if (IsCommandTimedOut() && option == null) return CommandTimedOutResult("等待文件夹列表展开超时。");
+            if (option == null) {
+                res["ok"] = true;
+                res["bound"] = false;
+                res["reason"] = listFound ? "folder_not_mounted" : "folder_menu_not_found";
+                return res;
+            }
+
+            if (optSelected && HasFolderChipSelection(chipClass)) {
+                bound = true;
+                res["ok"] = true;
+                res["bound"] = true;
+                res["already_selected"] = true;
+                res["folder_path"] = optNorm;
+                res["option_name"] = optName;
+                res["chip_name"] = chipName;
+                return res;
+            }
+
+            if (optOffscreen) {
+                try {
+                    object scrollPat;
+                    if (option.TryGetCurrentPattern(ScrollItemPattern.Pattern, out scrollPat)) {
+                        ((ScrollItemPattern)scrollPat).ScrollIntoView();
+                        SleepGuardingCloak(80);
+                    }
+                } catch {}
+            }
+
+            string expectedLabel = !string.IsNullOrEmpty(optLabel) ? optLabel
+                : System.IO.Path.GetFileName(optNorm.TrimEnd('\\'));
+            string usedMethod = "";
+            string afterName = chipName, afterClass = chipClass;
+            foreach (string patName in new[] { "InvokePattern.Invoke", "SelectionItemPattern.Select" }) {
+                if (IsCommandTimedOut()) break;
+                if (!TryActivateOptionPattern(option, patName)) continue;
+                usedMethod = patName;
+                ReleaseCloakFocusNow();
+                var patSw = Stopwatch.StartNew();
+                while (patSw.ElapsedMilliseconds < 1500 && !IsCommandTimedOut()) {
+                    SleepGuardingCloak(100);
+                    FindFolderChipButton(cand.Doc, out afterName, out afterClass);
+                    bool selectedNow = HasFolderChipSelection(afterClass);
+                    bool labelMatches = string.IsNullOrEmpty(expectedLabel)
+                        || string.Equals(afterName, expectedLabel, StringComparison.OrdinalIgnoreCase);
+                    if (selectedNow && labelMatches && !IsFolderChipExpanded(cand.Doc, chip)) {
+                        bound = true;
+                        break;
+                    }
+                }
+                if (bound || IsCommandTimedOut()) break;
+                if (!IsFolderChipExpanded(cand.Doc, chip)) break;
+            }
+
+            if (!bound && IsCommandTimedOut()) return CommandTimedOutResult("绑定已挂载文件夹超时。");
+            res["ok"] = true;
+            res["bound"] = bound;
+            res["already_selected"] = false;
+            res["folder_path"] = optNorm;
+            res["option_name"] = optName;
+            res["chip_name"] = afterName;
+            res["method"] = usedMethod;
+            if (!bound) res["reason"] = "folder_select_unconfirmed";
+            return res;
+        } finally {
+            if (expanded) {
+                if (IsCommandTimedOut()) {
+                    try {
+                        object pat;
+                        if (chip != null && chip.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                            var ecp = (ExpandCollapsePattern)pat;
+                            var state = ecp.Current.ExpandCollapseState;
+                            if (state == ExpandCollapseState.Expanded || state == ExpandCollapseState.PartiallyExpanded) {
+                                ecp.Collapse();
+                            }
+                        }
+                    } catch {}
+                } else if (IsFolderChipExpanded(cand.Doc, chip)) {
+                    TryCollapseFolderChip(cand.Doc, chip);
+                }
+            }
+            ReleaseCloakFocusNow();
+        }
+    }
+
     static int Main(string[] args) {
         var sw = Stopwatch.StartNew();
         _cmdSw = sw;
@@ -2000,7 +2171,8 @@ partial class GeminiDockUiaHelper {
             string cmd = filtered.Count > 0 ? filtered[0] : "";
             bool watchdog = cmd == "primary_cloak" && filtered.Count > 1 && filtered[1] == "watchdog";
             if (!watchdog && filtered.Count > 1) {
-                int minFlagIdx = (cmd == "send" || cmd == "open_conv" || cmd == "set_model" || cmd == "set_mode")
+                int minFlagIdx = (cmd == "send" || cmd == "open_conv" || cmd == "set_model"
+                        || cmd == "set_mode" || cmd == "set_folder")
                     ? 2
                     : (cmd == "primary_cloak" ? (filtered[1] == "end" ? 4 : 2) : 1);
                 var cleaned = new List<string>(filtered.Count);
@@ -2065,7 +2237,7 @@ partial class GeminiDockUiaHelper {
             string arg1 = "";
             int pidStart = 1;
             if (cmd == "send" || cmd == "open_conv" || cmd == "set_model"
-                || cmd == "set_mode" || cmd == "primary_cloak") {
+                || cmd == "set_mode" || cmd == "set_folder" || cmd == "primary_cloak") {
                 arg1 = args.Length >= 2 ? args[1] : "";
                 pidStart = cmd == "primary_cloak" && arg1 == "end" ? 4 : 2;
             }
@@ -2126,7 +2298,8 @@ partial class GeminiDockUiaHelper {
                 IntPtr prevFg = GetForegroundWindow();
                 uint prevFgPid = GetWindowPid(prevFg);
                 bool wasCloaked = IsCloakedPrimaryWindow(primaryHwnd);
-                bool isMutating = (cmd == "send" || cmd == "new_chat" || cmd == "open_conv" || cmd == "stop_gen" || cmd == "set_model" || cmd == "set_mode");
+                bool isMutating = (cmd == "send" || cmd == "new_chat" || cmd == "open_conv" || cmd == "stop_gen"
+                    || cmd == "set_model" || cmd == "set_mode" || cmd == "set_folder");
                 if (wasCloaked && isMutating) {
                     _cloakHwnd = primaryHwnd;
                     _cloakPrevFg = prevFg;
@@ -2154,6 +2327,8 @@ partial class GeminiDockUiaHelper {
                         result = CmdSetModel(cand, arg1);
                     } else if (cmd == "set_mode") {
                         result = CmdSetMode(cand, arg1);
+                    } else if (cmd == "set_folder") {
+                        result = CmdSetFolder(cand, DecodeB64(arg1));
                     } else {
                         result = new Dictionary<string, object> { { "ok", false }, { "error", "unknown_command" } };
                     }

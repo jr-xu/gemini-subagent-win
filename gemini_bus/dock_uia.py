@@ -1593,6 +1593,16 @@ class GeminiDockDriver:
             return {**state, 'ok': False, 'error': 'model_select_failed'}
         return state
 
+    def _select_folder(
+        self, pid_args: list[str], cwd: Path | str, *, cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> dict:
+        if deadline is not None and time.monotonic() >= deadline:
+            return {'ok': False, 'error': 'timed_out'}
+        if _is_cancelled(cancel_event):
+            return {'ok': False, 'cancelled': True, 'error': 'cancelled'}
+        return self._run_before_deadline('set_folder', _b64(str(cwd)), *pid_args, timeout=15.0, deadline=deadline)
+
     def _stop_generation(self, pid_args: list[str], conv_id: str, *, deadline: float | None = None) -> dict:
         if deadline is None:
             return self._run_helper('stop_gen', f'--conversation={conv_id}', *pid_args, timeout=10.0)
@@ -1688,6 +1698,7 @@ class GeminiDockDriver:
     def fast_submit_task(
         self, text: str, *, new_conversation: bool = True, conversation_id: str = '',
         model: str = 'neon', return_to_original: bool = True,
+        cwd: Path | str | None = None,
         cancel_event: threading.Event | None = None,
         deadline: float | None = None,
     ) -> dict:
@@ -1853,8 +1864,28 @@ class GeminiDockDriver:
                     if _is_cancelled(cancel_event):
                         return cancelled()
 
+                    dirty_folder = False
+                    if new_conversation and cwd and self.is_folder_mounted(cwd):
+                        selected_folder = self._select_folder(pid_args, cwd, cancel_event=cancel_event, **budget)
+                        if selected_folder.get('cancelled') or _is_cancelled(cancel_event):
+                            return cancelled()
+                        if selected_folder.get('error') in _HELPER_ERRORS or selected_folder.get('error') == 'timed_out':
+                            return fail(selected_folder['error'], selected_folder)
+                        if selected_folder.get('uia_error') or selected_folder.get('error') == 'uia_timeout':
+                            return fail('folder_select_failed', selected_folder)
+                        if (selected_folder.get('error') == 'user_draft_present'
+                                or selected_folder.get('input_has_draft')):
+                            result['input_draft_len'] = int(selected_folder.get('input_draft_len') or 0)
+                            return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
+                        if (selected_folder.get('needs_login') or selected_folder.get('needs_approval')
+                                or selected_folder.get('error') == 'dock_busy'):
+                            return fail('folder_select_failed', selected_folder)
+                        if (selected_folder.get('ok') and selected_folder.get('bound')
+                                and not selected_folder.get('already_selected')):
+                            dirty_folder = True
+
                     # A follow-up always needs a fresh response baseline from its own conversation.
-                    if new_conversation and not dirty_mode and not dirty_model:
+                    if new_conversation and not dirty_mode and not dirty_model and not dirty_folder:
                         pre = known_state
                     else:
                         pre = self._poll_before_send(pid_args, cancel_event=cancel_event, **budget)

@@ -122,6 +122,9 @@ partial class GeminiDockUiaHelper {
         @"^/(?:v3/signin|servicelogin|interactivelogin|accountchooser|signin|login|o/oauth2/(?:v2/)?auth)(?:/|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     static readonly Regex RE_URI_SCHEME_PREFIX = new Regex(@"^([A-Za-z][A-Za-z0-9+.-]*):", RegexOptions.Compiled);
+    static readonly Regex RE_FOLDER_OPTION_PATH = new Regex(
+        @"(?:^|\s)([A-Za-z]:[\\/][^\r\n]*|\\\\[^\\\s\r\n]+\\[^\r\n]*)",
+        RegexOptions.Compiled);
 
     static readonly HashSet<string> RESERVED_CONV_SEGMENTS = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
         "about", "account", "accounts", "advanced", "auth", "billing", "download", "downloads",
@@ -372,8 +375,10 @@ partial class GeminiDockUiaHelper {
         attempted = true;
         try {
             ((InvokePattern)pat).Invoke();
+            ReleaseCloakFocusNow();
             return true;
         } catch {
+            ReleaseCloakFocusNow();
             return false;
         }
     }
@@ -1558,16 +1563,19 @@ partial class GeminiDockUiaHelper {
             if (patternName == "SelectionItemPattern.Select") {
                 if (opt.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) {
                     ((SelectionItemPattern)pat).Select();
+                    ReleaseCloakFocusNow();
                     return true;
                 }
             } else if (patternName == "InvokePattern.Invoke") {
                 if (opt.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) {
                     ((InvokePattern)pat).Invoke();
+                    ReleaseCloakFocusNow();
                     return true;
                 }
             } else if (patternName == "TogglePattern.Toggle") {
                 if (opt.TryGetCurrentPattern(TogglePattern.Pattern, out pat)) {
                     ((TogglePattern)pat).Toggle();
+                    ReleaseCloakFocusNow();
                     return true;
                 }
             }
@@ -1579,5 +1587,177 @@ partial class GeminiDockUiaHelper {
         if (TryActivateOptionPattern(btn, "TogglePattern.Toggle")) return;
         if (TryActivateOptionPattern(btn, "SelectionItemPattern.Select")) return;
         TryActivateOptionPattern(btn, "InvokePattern.Invoke");
+    }
+
+    static bool TryParseFolderOption(string raw, out string label, out string normPath) {
+        label = "";
+        normPath = "";
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        Match m = RE_FOLDER_OPTION_PATH.Match(raw);
+        if (!m.Success) return false;
+        normPath = NormPath(m.Groups[1].Value);
+        if (string.IsNullOrEmpty(normPath)) return false;
+        label = raw.Substring(0, m.Index).Trim();
+        return true;
+    }
+
+    static bool IsMountedPathMatch(string targetNorm, string optionNorm) {
+        if (string.IsNullOrEmpty(targetNorm) || string.IsNullOrEmpty(optionNorm)) return false;
+        if (string.Equals(targetNorm, optionNorm, StringComparison.OrdinalIgnoreCase)) return true;
+        string prefix = optionNorm.EndsWith("\\", StringComparison.Ordinal) ? optionNorm : optionNorm + "\\";
+        return targetNorm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool IsFolderChipClass(string cls) {
+        return HasAnyExactToken(cls, new string[] { "folder-chip" });
+    }
+
+    static bool HasFolderChipSelection(string cls) {
+        return IsFolderChipClass(cls) && HasAnyExactToken(cls, new string[] { "has-selection" });
+    }
+
+    static AutomationElement FindFolderChipButton(AutomationElement doc, out string chipName, out string chipClass) {
+        chipName = "";
+        chipClass = "";
+        if (doc == null || IsCommandTimedOut()) return null;
+        AutomationElement best = null;
+        int bestScore = -1;
+        try {
+            using (MakeButtonCache().Activate()) {
+                var btns = doc.FindAll(TreeScope.Subtree,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                foreach (AutomationElement b in btns) {
+                    if (IsCommandTimedOut()) return null;
+                    try {
+                        string c = b.Cached.ClassName ?? "";
+                        if (!IsFolderChipClass(c) || IsInsideMessageOrSidebar(b, doc)) continue;
+                        bool inInput = HasMarker(b, INPUT_MARKERS);
+                        if (!inInput) {
+                            foreach (var parent in Ancestors(b, doc)) {
+                                if (HasMarker(parent, INPUT_MARKERS)) { inInput = true; break; }
+                            }
+                        }
+                        int score = (inInput ? 4 : 0) + (CachedEnabled(b) ? 2 : 0) + (!CachedOffscreen(b) ? 1 : 0);
+                        if (score > bestScore) {
+                            bestScore = score;
+                            best = b;
+                            chipName = (b.Cached.Name ?? "").Trim();
+                            chipClass = c;
+                        }
+                    } catch (ElementNotAvailableException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    catch (COMException) { continue; }
+                }
+            }
+        } catch {}
+        return best;
+    }
+
+    static bool IsFolderMenuList(AutomationElement list, AutomationElement scope) {
+        if (list == null) return false;
+        try {
+            if (CachedOffscreen(list)) return false;
+            string cls = list.Cached.ClassName ?? "";
+            string aid = list.Cached.AutomationId ?? "";
+            bool matched = cls.IndexOf("connect-folder-list", StringComparison.OrdinalIgnoreCase) >= 0
+                || (aid.IndexOf("connect-folder", StringComparison.OrdinalIgnoreCase) >= 0
+                    && aid.IndexOf("listbox", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (!matched) return false;
+            return !IsInsideMessageOrSidebar(list, scope);
+        } catch { return false; }
+    }
+
+    static AutomationElement FindFolderOptionInScope(AutomationElement scope, string targetNorm,
+            out bool listFound, out string matchedName, out string matchedLabel, out string matchedNorm,
+            out bool matchedSelected, out bool matchedOffscreen) {
+        listFound = false;
+        matchedName = "";
+        matchedLabel = "";
+        matchedNorm = "";
+        matchedSelected = false;
+        matchedOffscreen = false;
+        if (scope == null || string.IsNullOrEmpty(targetNorm) || IsCommandTimedOut()) return null;
+        AutomationElement best = null;
+        int bestLen = -1;
+        bool bestVisible = false;
+        try {
+            using (MakeButtonCache().Activate()) {
+                var lists = scope.FindAll(TreeScope.Subtree,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List));
+                foreach (AutomationElement list in lists) {
+                    if (IsCommandTimedOut()) return null;
+                    if (!IsFolderMenuList(list, scope)) continue;
+                    listFound = true;
+                    AutomationElementCollection items;
+                    try {
+                        items = list.FindAll(TreeScope.Subtree,
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem));
+                    } catch { continue; }
+                    foreach (AutomationElement item in items) {
+                        if (IsCommandTimedOut()) return null;
+                        try {
+                            if (!CachedEnabled(item)) continue;
+                            string itemCls = item.Cached.ClassName ?? "";
+                            if (itemCls.IndexOf("add-folder", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                            string name = (item.Cached.Name ?? "").Trim();
+                            string label, optNorm;
+                            if (!TryParseFolderOption(name, out label, out optNorm)) continue;
+                            if (!IsMountedPathMatch(targetNorm, optNorm)) continue;
+                            bool visible = !CachedOffscreen(item);
+                            if (optNorm.Length < bestLen || (optNorm.Length == bestLen && (!visible || bestVisible))) continue;
+                            bool isSelected = false;
+                            object selPat;
+                            if (item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out selPat)) {
+                                try { isSelected = ((SelectionItemPattern)selPat).Current.IsSelected; } catch {}
+                            }
+                            best = item;
+                            bestLen = optNorm.Length;
+                            bestVisible = visible;
+                            matchedName = name;
+                            matchedLabel = label;
+                            matchedNorm = optNorm;
+                            matchedSelected = isSelected;
+                            matchedOffscreen = !visible;
+                        } catch { continue; }
+                    }
+                }
+            }
+        } catch {}
+        return best;
+    }
+
+    static bool IsFolderChipExpanded(AutomationElement doc, AutomationElement fallbackChip) {
+        try {
+            string unusedName, unusedCls;
+            var chip = FindFolderChipButton(doc, out unusedName, out unusedCls) ?? fallbackChip;
+            if (chip != null) {
+                object pat;
+                if (chip.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                    var state = ((ExpandCollapsePattern)pat).Current.ExpandCollapseState;
+                    return state == ExpandCollapseState.Expanded || state == ExpandCollapseState.PartiallyExpanded;
+                }
+            }
+        } catch {}
+        return false;
+    }
+
+    static bool TryCollapseFolderChip(AutomationElement doc, AutomationElement fallbackChip) {
+        try {
+            string unusedName, unusedCls;
+            var chip = FindFolderChipButton(doc, out unusedName, out unusedCls) ?? fallbackChip;
+            if (chip != null) {
+                object pat;
+                if (chip.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                    var ecp = (ExpandCollapsePattern)pat;
+                    var state = ecp.Current.ExpandCollapseState;
+                    if (state == ExpandCollapseState.Expanded || state == ExpandCollapseState.PartiallyExpanded) {
+                        ecp.Collapse();
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        } catch {}
+        return false;
     }
 }

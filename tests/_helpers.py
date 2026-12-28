@@ -572,6 +572,7 @@ class FakeFastSubmitDriver:
         conversation_id: str = '',
         model: str = 'neon',
         return_to_original: bool = True,
+        cwd=None,
         cancel_event=None,
         deadline=None,
     ) -> dict:

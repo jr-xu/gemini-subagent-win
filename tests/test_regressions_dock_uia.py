@@ -119,6 +119,8 @@ class TestCompiledHelper(CompiledHelperCase):
             ('stop_gen', '--conversation=abc123', 'no_main_doc'),
             ('set_model', 'unknown', 'invalid_model'),
             ('set_mode', 'unknown', 'invalid_mode'),
+            ('set_folder', uia._b64(''), 'invalid_cwd'),
+            ('set_folder', uia._b64(r'E:\Work\Repo'), 'no_main_doc'),
         ]
         with ThreadPoolExecutor(max_workers=len(cases)) as pool:
             futures = [(cmd, arg, pool.submit(self._helper_command, cmd, arg, 999999, error=err))
@@ -1554,6 +1556,22 @@ $out.approval_chain = @(
         [string[]]@('', '', '')
     ))
 )
+$out.folder_parse = @(
+    foreach ($raw in @('公司研究 E:\公司研究', 'My Project E:\Work\My Project', 'Share \\server\share\dir', '添加新文件夹')) {
+        $pArgs = [object[]]@($raw, $null, $null)
+        $ok = [bool](Invoke-H TryParseFolderOption $pArgs)
+        ,@($ok, [string]$pArgs[1], [string]$pArgs[2])
+    }
+)
+$out.folder_match = @(
+    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究', 'e:\公司研究')),
+    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究\sub', 'e:\公司研究')),
+    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究', 'e:\公司研究\.gemini-bus\dock\dock_1')),
+    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究2', 'e:\公司研究')),
+    [bool](Invoke-H IsFolderChipClass @('folder-chip has-selection')),
+    [bool](Invoke-H HasFolderChipSelection @('folder-chip has-selection')),
+    [bool](Invoke-H HasFolderChipSelection @('folder-chip'))
+)
 
 ConvertTo-Json -InputObject $out -Depth 5 -Compress
 """
@@ -1589,6 +1607,13 @@ ConvertTo-Json -InputObject $out -Depth 5 -Compress
         self.assertEqual(r['sidebar_true'], [True] * 6)
         self.assertEqual(r['quill_blank'], [True, False, False])
         self.assertEqual(r['approval_chain'], [False, True, True, True])
+        self.assertEqual(r['folder_parse'], [
+            [True, '公司研究', 'e:\\公司研究'],
+            [True, 'My Project', 'e:\\work\\my project'],
+            [True, 'Share', '\\\\server\\share\\dir'],
+            [False, '', ''],
+        ])
+        self.assertEqual(r['folder_match'], [True, True, False, False, True, True, False])
         # A6-06: shared temp helpers register in _SHARED_CLEANUP_DIRS
         import tests._helpers as helpers_mod
         seed_bus_db(self.tmp / 'seed_check.db')

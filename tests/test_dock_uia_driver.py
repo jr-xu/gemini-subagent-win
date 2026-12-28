@@ -1076,6 +1076,54 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertEqual(launch_res['error'], 'launch_failed')
         self.assertIn('spawn denied', launch_res['message'])
 
+    def test_fast_submit_binds_mounted_folder_only_on_new_chat(self):
+        bare = self._doc(url='https://gemini.google.com/app')
+        sent = {'ok': True, 'invoked': True, 'url': 'https://gemini.google.com/app/new999', 'conversation_id': 'new999'}
+        # 1. Mounted cwd on new_conversation=True calls set_folder and refreshes pre_poll when newly bound
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, 'is_folder_mounted', return_value=True),
+            mock.patch.object(self.drv, '_run_helper', side_effect=[
+                bare,
+                {'ok': True, 'bound': True, 'already_selected': False, 'folder_path': r'e:\work\proj'},
+                bare,
+                sent,
+                bare,
+            ]) as run,
+        ):
+            r1 = self.drv.fast_submit_task('hello', new_conversation=True, cwd=r'E:\Work\Proj')
+        self.assertTrue(r1['ok'], r1)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder', 'poll', 'send', 'new_chat'])
+        self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(r'E:\Work\Proj'))
+
+        # 2. Unmounted cwd skips set_folder completely
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, 'is_folder_mounted', return_value=False),
+            mock.patch.object(self.drv, '_run_helper', side_effect=[bare, sent, bare]) as run,
+        ):
+            r2 = self.drv.fast_submit_task('hello', new_conversation=True, cwd=r'E:\Unmounted')
+        self.assertTrue(r2['ok'], r2)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'send', 'new_chat'])
+
+        # 3. Draft or approval reported by set_folder aborts cleanly without sending
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, 'is_folder_mounted', return_value=True),
+            mock.patch.object(self.drv, '_run_helper', side_effect=[
+                bare,
+                {'ok': False, 'error': 'user_draft_present', 'input_draft_len': 5},
+            ]) as run,
+        ):
+            r3 = self.drv.fast_submit_task('hello', new_conversation=True, cwd=r'E:\Work\Proj')
+        self.assertFalse(r3['ok'])
+        self.assertEqual(r3['error'], 'user_draft_present')
+        self.assertEqual(r3['input_draft_len'], 5)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder'])
+
 
 class TestDockUiaDriverCompiled(CompiledHelperCase):
     def setUp(self):
