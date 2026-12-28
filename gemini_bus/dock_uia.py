@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 import datetime as dt
 import hashlib
@@ -1462,7 +1462,7 @@ class GeminiDockDriver:
             state.get('ok') and not state.get('uia_error') and state.get('has_doc') is not False
             and not _state_conversation_id(state) and _is_bare_app_url(str(state.get('url') or ''))
             and not state.get('busy') and not state.get('needs_login') and not state.get('needs_approval')
-            and not state.get('input_has_draft') and state.get('has_quill')
+            and not state.get('input_has_draft') and not state.get('has_folder_selection') and state.get('has_quill')
             and state.get('resp_count') == 0 and not state.get('has_response_actions')
             and controls.get('has_ui_mode_toggle', True)
         )
@@ -1671,8 +1671,12 @@ class GeminiDockDriver:
             elif observed_needs_approval:
                 return
 
-            if _is_cancelled(cancel_event) or known_state.get('needs_approval') or known_state.get('needs_login'):
+            if _is_cancelled(cancel_event) or any(known_state.get(key) for key in ('needs_approval', 'needs_login')):
                 return
+            if deadline is not None:
+                now = time.monotonic()
+                if now >= deadline:
+                    budget['deadline'] = now + 4.0
             mode = _normalize_ui_mode(orig_ui_mode)
             model = _normalize_model(orig_model)
             model_state = known_state
@@ -1698,7 +1702,7 @@ class GeminiDockDriver:
     def fast_submit_task(
         self, text: str, *, new_conversation: bool = True, conversation_id: str = '',
         model: str = 'neon', return_to_original: bool = True,
-        cwd: Path | str | None = None,
+        cwd: Path | str | None = None, pointer_text: str = '',
         cancel_event: threading.Event | None = None,
         deadline: float | None = None,
     ) -> dict:
@@ -1708,10 +1712,15 @@ class GeminiDockDriver:
             'ok': False, 'url': '', 'conversation_id': '', 'model': target_model, 'ui_mode': '',
             'baseline_reply': '', 'baseline_resp_count': 0, 'baseline_response_action_count': 0,
             'orig_conversation_id': '', 'borrow_seconds': 0.0, 'needs_login': False, 'needs_approval': False,
-            'approval_buttons': [], 'error': '', 'message': '', 'submitted': False,
+            'approval_buttons': [], 'error': '', 'message': '', 'submitted': False, 'folder_bound': False,
         }
 
         def fail(code: str, state: dict | None = None) -> dict:
+            if code == 'cancelled':
+                if result['submitted'] and new_conversation and not result['conversation_id']:
+                    self._recover_cancelled_submission_id(pid_args, result)
+                result['cancelled'] = True
+                state = {'message': '已取消提交任务。'}
             state = state or {}
             if state.get('uia_error'):
                 state = _inspect_error(state)
@@ -1728,27 +1737,8 @@ class GeminiDockDriver:
             )
             return result
 
-        def cancelled() -> dict:
-            # After Send, even a cancelled new task needs its ID for a targeted stop.
-            if result['submitted'] and new_conversation and not result['conversation_id']:
-                until = time.monotonic() + 2.5
-                for _ in range(13):
-                    remaining = until - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    state = self._run_helper('poll', *pid_args, timeout=min(2.5, remaining))
-                    if state.get('ok') and not state.get('uia_error') and _state_conversation_id(state):
-                        result.update(
-                            conversation_id=_state_conversation_id(state),
-                            url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
-                        )
-                        break
-                    time.sleep(_remaining(0.2, until))
-            result['cancelled'] = True
-            return fail('cancelled', {'cancelled': True, 'message': '已取消提交任务。'})
-
         if _is_cancelled(cancel_event):
-            return cancelled()
+            return fail('cancelled')
         if deadline is not None and time.monotonic() >= deadline:
             return fail('timed_out')
         if not isinstance(text, str) or not text.strip():
@@ -1770,7 +1760,7 @@ class GeminiDockDriver:
         borrow_start = time.monotonic()
         try:
             if _is_cancelled(cancel_event):
-                return cancelled()
+                return fail('cancelled')
             cloak_kwargs: dict = {}
             if deadline is not None:
                 cloak_kwargs['deadline'] = deadline
@@ -1779,236 +1769,314 @@ class GeminiDockDriver:
                     cloak_kwargs['lease_seconds'] = lease
             with self._reuse_primary_pids(root_pid, pids), self.temporary_primary_cloak(**cloak_kwargs) as cloak:
                 if _is_cancelled(cancel_event):
-                    return cancelled()
+                    return fail('cancelled')
                 if cloak and cloak.get('ok') is False:
                     return fail('cloak_failed', cloak)
                 initial = self._inspect_before_borrow(pid_args, **budget)
-                if _is_cancelled(cancel_event):
-                    return cancelled()
-                if error := _inspect_error(initial):
-                    return fail(error['error'], error)
-                if initial.get('input_has_draft'):
-                    result['input_draft_len'] = int(initial.get('input_draft_len') or 0)
-                    return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
-                if initial.get('needs_approval') and (
-                    new_conversation or (target_conv_id and not _same_conv_id(target_conv_id, _state_conversation_id(initial)))
-                ):
-                    result.update(_other_tab_approval(initial, submitting=True))
-                    return result
-                error = _composer_error(initial)
-                if error:
-                    return fail(error['error'], error)
-                if not initial.get('has_doc'):
-                    return fail('no_main_doc')
-                orig_conv_id = _state_conversation_id(initial)
-                orig_ui_mode = str(initial.get('ui_mode') or '')
-                orig_model = str(initial.get('current_model') or '')
-                result['orig_conversation_id'] = orig_conv_id
-                known_state = initial
-                dirty_nav = dirty_mode = dirty_model = False
-                try:
-                    if new_conversation and not self._clean_composer(initial):
-                        dirty_nav = True
-                        known_state = self._new_chat(pid_args, cancel_event=cancel_event, **budget)
-                        if known_state.get('cancelled') or _is_cancelled(cancel_event):
-                            return cancelled()
-                        if not known_state.get('ok') or known_state.get('uia_error'):
-                            if _nav_failed_without_leaving_origin(known_state, orig_conv_id, _NEW_CHAT_NO_CLICK_ERRORS):
-                                dirty_nav = False
-                            return fail('new_chat_failed', known_state)
-                    elif not new_conversation and not _same_conv_id(orig_conv_id, target_conv_id):
-                        dirty_nav = True
-                        known_state = self._open_conversation(pid_args, target_conv_id, cancel_event=cancel_event, **budget)
-                        if known_state.get('cancelled') or _is_cancelled(cancel_event):
-                            return cancelled()
-                        if not known_state.get('ok') or known_state.get('uia_error'):
-                            if _nav_failed_without_leaving_origin(known_state, orig_conv_id, _OPEN_CONV_NO_CLICK_ERRORS):
-                                dirty_nav = False
-                            return fail('conversation_switch_failed', known_state)
-
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-                    if known_state.get('input_has_draft'):
-                        return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
-                    controls = known_state.get('controls_summary') or {}
-                    toggle = known_state.get('has_ui_mode_toggle', controls.get('has_ui_mode_toggle'))
-                    if not new_conversation and toggle is False and known_state.get('ui_mode') != 'chat':
-                        selected = {**known_state, 'ok': True, 'already_selected': True}
-                    else:
-                        selected = self._select_mode(pid_args, 'task', known_state, cancel_event=cancel_event, **budget)
-                    if selected.get('cancelled') or _is_cancelled(cancel_event):
-                        return cancelled()
-                    if selected.get('uia_error'):
-                        return fail('mode_select_failed', selected)
-                    if selected.get('ok'):
-                        dirty_mode = not selected.get('already_selected')
-                        model_state = selected
-                    elif not new_conversation and selected.get('error') == 'mode_button_not_found':
-                        # Existing Task Mode conversations often hide the Chat/Task toggle.
-                        dirty_mode = False
-                        model_state = known_state
-                    else:
-                        dirty_mode = selected.get('error') == 'mode_select_failed'
-                        return fail('mode_select_failed', selected)
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-                    # Switching modes can reset the model picker.
-                    selected_model = self._select_model(pid_args, target_model, model_state, cancel_event=cancel_event, **budget)
-                    if selected_model.get('cancelled') or _is_cancelled(cancel_event):
-                        return cancelled()
-                    if selected_model.get('ok') and not selected_model.get('uia_error'):
-                        dirty_model = not selected_model.get('already_selected')
-                    else:
-                        dirty_model = selected_model.get('error') == 'model_select_failed'
-                        return fail('model_select_failed', selected_model)
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-
-                    dirty_folder = False
-                    if new_conversation and cwd and self.is_folder_mounted(cwd):
-                        selected_folder = self._select_folder(pid_args, cwd, cancel_event=cancel_event, **budget)
-                        if selected_folder.get('cancelled') or _is_cancelled(cancel_event):
-                            return cancelled()
-                        if selected_folder.get('error') in _HELPER_ERRORS or selected_folder.get('error') == 'timed_out':
-                            return fail(selected_folder['error'], selected_folder)
-                        if selected_folder.get('uia_error') or selected_folder.get('error') == 'uia_timeout':
-                            return fail('folder_select_failed', selected_folder)
-                        if (selected_folder.get('error') == 'user_draft_present'
-                                or selected_folder.get('input_has_draft')):
-                            result['input_draft_len'] = int(selected_folder.get('input_draft_len') or 0)
-                            return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
-                        if (selected_folder.get('needs_login') or selected_folder.get('needs_approval')
-                                or selected_folder.get('error') == 'dock_busy'):
-                            return fail('folder_select_failed', selected_folder)
-                        if (selected_folder.get('ok') and selected_folder.get('bound')
-                                and not selected_folder.get('already_selected')):
-                            dirty_folder = True
-
-                    # A follow-up always needs a fresh response baseline from its own conversation.
-                    if new_conversation and not dirty_mode and not dirty_model and not dirty_folder:
-                        pre = known_state
-                    else:
-                        pre = self._poll_before_send(pid_args, cancel_event=cancel_event, **budget)
-                    if pre.get('cancelled') or _is_cancelled(cancel_event):
-                        return cancelled()
-                    if not pre.get('ok') or pre.get('uia_error'):
-                        return fail('pre_poll_failed', pre)
-                    pre_resp_count = int(pre.get('resp_count') or 0)
-                    pre_reply = str(pre.get('last_reply') or '')
-                    result['baseline_response_action_count'] = int(pre.get('response_action_count') or 0)
-                    if not new_conversation:
-                        result['baseline_reply'] = pre_reply
-                        result['baseline_resp_count'] = pre_resp_count
-                    pre_url = str(pre.get('url') or '')
-                    pre_id = _state_conversation_id(pre)
-                    # Check the route both here and in the helper immediately before writing.
-                    if (new_conversation and (pre_id or not _is_bare_app_url(pre_url))) or (
-                        not new_conversation and not _same_conv_id(pre_id, target_conv_id)
-                    ):
-                        return fail('conversation_switch_mismatch')
-                    if pre.get('ui_mode') and pre['ui_mode'] != 'task':
-                        return fail('mode_select_failed')
-                    result['ui_mode'] = 'task'
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-                    send_timeout = _remaining(20.0, deadline)
-                    if send_timeout <= 0:
-                        return fail('timed_out')
-                    dirty_nav = dirty_nav or new_conversation
-                    sent = self._run_helper('send', '-', f'--conversation={target_conv_id}', *pid_args,
-                                            timeout=send_timeout, stdin_text=text)
-                    if not sent.get('ok') or sent.get('uia_error'):
-                        if sent.get('invoked'):
-                            result['submitted'] = True
-                            result['url'] = _redact_diagnostic_url(str(sent.get('url') or pre_url))
-                            result['conversation_id'] = _state_conversation_id(sent) or pre_id or target_conv_id
-                        if deadline is not None and time.monotonic() >= deadline:
-                            return fail('timed_out')
-                        return fail('send_failed', sent)
-                    result['submitted'] = True
-                    result['url'] = _redact_diagnostic_url(str(sent.get('url') or pre_url))
-                    result['conversation_id'] = _state_conversation_id(sent) or pre_id or target_conv_id
-                    if not (new_conversation and result['conversation_id']):
-                        post_start = time.monotonic()
-                        post_deadline = post_start + 25.0
-                        if deadline is not None:
-                            post_deadline = min(post_deadline, max(post_start + 2.5, deadline))
-                        transient_inspect_failures = 0
-                        while (remaining := post_deadline - time.monotonic()) > 0:
-                            if _is_cancelled(cancel_event):
-                                return cancelled()
-                            state = self._run_helper('poll', *pid_args, timeout=min(15.0, remaining))
-                            if _is_cancelled(cancel_event):
-                                if new_conversation and state.get('ok') and not state.get('uia_error') and _state_conversation_id(state):
-                                    result.update(
-                                        conversation_id=_state_conversation_id(state),
-                                        url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
-                                    )
-                                return cancelled()
-                            if state.get('error') in _HELPER_ERRORS:
-                                return fail('send_failed', state)
-                            if error := _inspect_error(state):
-                                retryable = (
-                                    error['error'] == 'uia_timeout'
-                                    or (error['error'] == 'uia_inspect_failed' and transient_inspect_failures < 3)
-                                )
-                                rem_after = post_deadline - time.monotonic()
-                                if not retryable or rem_after <= 0:
-                                    if deadline is not None and time.monotonic() >= deadline:
-                                        return fail('timed_out')
-                                    return fail(error['error'], error)
-                                if error['error'] == 'uia_inspect_failed':
-                                    transient_inspect_failures += 1
-                                if _wait_or_cancel(min(0.35, max(0.0, rem_after)), cancel_event):
-                                    return cancelled()
-                                continue
-                            transient_inspect_failures = 0
-                            if state.get('needs_login') or state.get('needs_approval'):
-                                result['url'] = _redact_diagnostic_url(str(state.get('url') or '')) or result['url']
-                                result['conversation_id'] = _state_conversation_id(state) or result['conversation_id']
-                                return fail('send_failed', state)
-                            if state.get('ok') and state.get('has_doc') is not False:
-                                current_id = _state_conversation_id(state)
-                                if target_conv_id and current_id and not _same_conv_id(current_id, target_conv_id):
-                                    return fail('conversation_switch_mismatch')
-                                result['url'] = _redact_diagnostic_url(str(state.get('url') or '')) or result['url']
-                                result['conversation_id'] = current_id or result['conversation_id']
-                                if new_conversation:
-                                    if current_id:
-                                        result['conversation_id'] = current_id
-                                        break
-                                else:
-                                    cur_reply = str(state.get('last_reply') or '')
-                                    if (state.get('busy') or int(state.get('resp_count') or 0) > pre_resp_count
-                                            or (cur_reply and cur_reply != pre_reply)):
-                                        break
-                            remaining = post_deadline - time.monotonic()
-                            if _wait_or_cancel(min(0.35, max(0.0, remaining)), cancel_event):
-                                return cancelled()
-                        else:
-                            if _is_cancelled(cancel_event):
-                                return cancelled()
-                            if deadline is not None and post_deadline >= deadline:
-                                return fail('timed_out')
-                            return fail('conversation_id_timeout' if new_conversation else 'response_start_timeout')
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-                    result['ok'] = True
-                    return result
-                finally:
-                    if return_to_original and (dirty_nav or dirty_mode or dirty_model):
-                        self._restore_after_borrow(
-                            pid_args,
-                            orig_conv_id,
-                            orig_ui_mode if (dirty_mode or (dirty_nav and not orig_conv_id)) else '',
-                            orig_model=orig_model if (dirty_model or dirty_mode or (dirty_nav and not orig_conv_id)) else '',
-                            restore_navigation=dirty_nav,
-                            observed_needs_approval=result['needs_approval'],
-                            cancel_event=cancel_event,
-                            **budget,
-                        )
+                if error := self._check_submit_origin(initial, target_conv_id, cancel_event, result, fail):
+                    return error
+                return self._submit_from_composer(
+                    pid_args, initial, target_conv_id, result, fail, text, pointer_text, cwd,
+                    return_to_original=return_to_original, cancel_event=cancel_event, deadline=deadline,
+                )
         finally:
             result['borrow_seconds'] = round(time.monotonic() - borrow_start, 3)
+
+    def _recover_cancelled_submission_id(self, pid_args: list[str], result: dict) -> None:
+        # Even a cancelled send needs a conversation ID for a targeted stop.
+        until = time.monotonic() + 2.5
+        for _ in range(13):
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                break
+            state = self._run_helper('poll', *pid_args, timeout=min(2.5, remaining))
+            if self._capture_submission_id(state, result):
+                break
+            time.sleep(_remaining(0.2, until))
+
+    @staticmethod
+    def _capture_submission_id(state: dict, result: dict) -> bool:
+        if not state.get('ok') or state.get('uia_error') or not _state_conversation_id(state):
+            return False
+        result.update(
+            conversation_id=_state_conversation_id(state),
+            url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
+        )
+        return True
+
+    @staticmethod
+    def _check_submit_origin(initial: dict, target_conv_id: str, cancel_event, result: dict, fail: Callable) -> dict | None:
+        if _is_cancelled(cancel_event):
+            return fail('cancelled')
+        if error := _inspect_error(initial):
+            return fail(error['error'], error)
+        if initial.get('input_has_draft'):
+            result['input_draft_len'] = int(initial.get('input_draft_len') or 0)
+            return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
+        if initial.get('needs_approval') and (
+            not target_conv_id or not _same_conv_id(target_conv_id, _state_conversation_id(initial))
+        ):
+            result.update(_other_tab_approval(initial, submitting=True))
+            return result
+        error = _composer_error(initial)
+        if error:
+            return fail(error['error'], error)
+        if not initial.get('has_doc'):
+            return fail('no_main_doc')
+        return None
+
+    def _submit_from_composer(
+        self, pid_args: list[str], initial: dict, target_conv_id: str, result: dict, fail: Callable,
+        text: str, pointer_text: str, cwd: Path | str | None, *, return_to_original: bool,
+        cancel_event: threading.Event | None, deadline: float | None,
+    ) -> dict:
+        new_conversation = not target_conv_id
+        budget = {'deadline': deadline} if deadline is not None else {}
+        orig_conv_id = _state_conversation_id(initial)
+        orig_ui_mode = str(initial.get('ui_mode') or '')
+        orig_model = str(initial.get('current_model') or '')
+        result['orig_conversation_id'] = orig_conv_id
+        known_state = initial
+        dirty_nav = dirty_mode = dirty_model = dirty_folder = False
+
+        def navigate() -> dict | None:
+            nonlocal dirty_nav, known_state
+            if new_conversation and not self._clean_composer(initial):
+                dirty_nav = True
+                known_state = self._new_chat(pid_args, cancel_event=cancel_event, **budget)
+            elif not new_conversation and not _same_conv_id(orig_conv_id, target_conv_id):
+                dirty_nav = True
+                known_state = self._open_conversation(pid_args, target_conv_id, cancel_event=cancel_event, **budget)
+            if known_state.get('cancelled') or _is_cancelled(cancel_event):
+                return fail('cancelled')
+            if not known_state.get('ok') or known_state.get('uia_error'):
+                errors = _NEW_CHAT_NO_CLICK_ERRORS if new_conversation else _OPEN_CONV_NO_CLICK_ERRORS
+                dirty_nav = not _nav_failed_without_leaving_origin(known_state, orig_conv_id, errors)
+                return fail('new_chat_failed' if new_conversation else 'conversation_switch_failed', known_state)
+            if known_state.get('input_has_draft'):
+                return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
+            return None
+
+        def configure() -> dict | None:
+            nonlocal dirty_mode, dirty_model
+            controls = known_state.get('controls_summary') or {}
+            toggle = known_state.get('has_ui_mode_toggle', controls.get('has_ui_mode_toggle'))
+            if not new_conversation and toggle is False and known_state.get('ui_mode') != 'chat':
+                selected = {**known_state, 'ok': True, 'already_selected': True}
+            else:
+                selected = self._select_mode(pid_args, 'task', known_state, cancel_event=cancel_event, **budget)
+            if selected.get('cancelled') or _is_cancelled(cancel_event):
+                return fail('cancelled')
+            if selected.get('uia_error'):
+                return fail('mode_select_failed', selected)
+            if selected.get('ok'):
+                dirty_mode = not selected.get('already_selected')
+                model_state = selected
+            elif not new_conversation and selected.get('error') == 'mode_button_not_found':
+                # Existing Task Mode conversations often hide the Chat/Task toggle.
+                dirty_mode = False
+                model_state = known_state
+            else:
+                dirty_mode = selected.get('error') == 'mode_select_failed'
+                return fail('mode_select_failed', selected)
+            if _is_cancelled(cancel_event):
+                return fail('cancelled')
+            # Switching modes can reset the model picker.
+            selected_model = self._select_model(pid_args, result['model'], model_state, cancel_event=cancel_event, **budget)
+            if selected_model.get('cancelled') or _is_cancelled(cancel_event):
+                return fail('cancelled')
+            if selected_model.get('ok') and not selected_model.get('uia_error'):
+                dirty_model = not selected_model.get('already_selected')
+            else:
+                dirty_model = selected_model.get('error') == 'model_select_failed'
+                return fail('model_select_failed', selected_model)
+            if _is_cancelled(cancel_event):
+                return fail('cancelled')
+            return None
+
+        def restore() -> None:
+            restore_navigation = dirty_nav or (dirty_folder and not orig_conv_id)
+            reset_composer = restore_navigation and not orig_conv_id
+            self._restore_after_borrow(
+                pid_args, orig_conv_id, orig_ui_mode if dirty_mode or reset_composer else '',
+                orig_model=orig_model if dirty_model or dirty_mode or reset_composer else '',
+                restore_navigation=restore_navigation, observed_needs_approval=result['needs_approval'],
+                cancel_event=cancel_event, **budget,
+            )
+
+        try:
+            if error := navigate():
+                return error
+            if error := configure():
+                return error
+            if new_conversation and cwd and self.is_folder_mounted(cwd):
+                selected_folder = self._select_folder(pid_args, cwd, cancel_event=cancel_event, **budget)
+                dirty_folder = self._folder_changed(selected_folder)
+                if error := self._check_folder_selection(selected_folder, result, fail, cancel_event):
+                    return error
+
+            # A follow-up always needs a fresh response baseline from its own conversation.
+            pre = known_state
+            if not new_conversation or dirty_mode or dirty_model or dirty_folder:
+                pre = self._poll_before_send(pid_args, cancel_event=cancel_event, **budget)
+            if error := self._check_submit_baseline(pre, target_conv_id, result, fail, cancel_event):
+                return error
+            send_text = text
+            if pointer_text:
+                accessible = result['folder_bound'] if new_conversation else bool(cwd) and self.is_folder_mounted(cwd)
+                if accessible:
+                    send_text = pointer_text
+            if _is_cancelled(cancel_event):
+                return fail('cancelled')
+            send_timeout = _remaining(20.0, deadline)
+            if send_timeout <= 0:
+                return fail('timed_out')
+            dirty_nav = dirty_nav or new_conversation
+            return self._send_task(
+                pid_args, target_conv_id, send_text, send_timeout, pre, result, fail, cancel_event, deadline,
+            )
+        finally:
+            if return_to_original and any((dirty_nav, dirty_mode, dirty_model, dirty_folder)):
+                restore()
+
+    @staticmethod
+    def _folder_changed(selected_folder: dict) -> bool:
+        return bool(
+            (selected_folder.get('bound') and not selected_folder.get('already_selected'))
+            or selected_folder.get('reason') == 'folder_select_unconfirmed'
+        )
+
+    @staticmethod
+    def _check_folder_selection(selected_folder: dict, result: dict, fail: Callable, cancel_event) -> dict | None:
+        if selected_folder.get('cancelled') or _is_cancelled(cancel_event):
+            return fail('cancelled')
+        if selected_folder.get('error') == 'user_draft_present' or selected_folder.get('input_has_draft'):
+            result['input_draft_len'] = int(selected_folder.get('input_draft_len') or 0)
+            return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
+        if (not selected_folder.get('ok') or selected_folder.get('uia_error') or selected_folder.get('error')
+                or selected_folder.get('needs_login') or selected_folder.get('needs_approval')):
+            return fail('folder_select_failed', selected_folder)
+        result['folder_bound'] = bool(selected_folder.get('bound'))
+        return None
+
+    @staticmethod
+    def _check_submit_baseline(pre: dict, target_conv_id: str, result: dict, fail: Callable, cancel_event) -> dict | None:
+        new_conversation = not target_conv_id
+        if pre.get('cancelled') or _is_cancelled(cancel_event):
+            return fail('cancelled')
+        if not pre.get('ok') or pre.get('uia_error'):
+            return fail('pre_poll_failed', pre)
+        pre_resp_count = int(pre.get('resp_count') or 0)
+        pre_reply = str(pre.get('last_reply') or '')
+        result['baseline_response_action_count'] = int(pre.get('response_action_count') or 0)
+        if not new_conversation:
+            result['baseline_reply'] = pre_reply
+            result['baseline_resp_count'] = pre_resp_count
+        pre_url = str(pre.get('url') or '')
+        pre_id = _state_conversation_id(pre)
+        # Check the route both here and in the helper immediately before writing.
+        if (new_conversation and (pre_id or not _is_bare_app_url(pre_url))) or (
+            not new_conversation and not _same_conv_id(pre_id, target_conv_id)
+        ):
+            return fail('conversation_switch_mismatch')
+        if pre.get('ui_mode') and pre['ui_mode'] != 'task':
+            return fail('mode_select_failed')
+        result['ui_mode'] = 'task'
+        return None
+
+    def _send_task(
+        self, pid_args: list[str], target_conv_id: str, send_text: str, send_timeout: float,
+        pre: dict, result: dict, fail: Callable, cancel_event: threading.Event | None, deadline: float | None,
+    ) -> dict:
+        sent = self._run_helper('send', '-', f'--conversation={target_conv_id}', *pid_args,
+                                timeout=send_timeout, stdin_text=send_text)
+        sent_ok = sent.get('ok') and not sent.get('uia_error')
+        if sent_ok or sent.get('invoked'):
+            result['submitted'] = True
+            result['url'] = _redact_diagnostic_url(str(sent.get('url') or pre.get('url') or ''))
+            result['conversation_id'] = _state_conversation_id(sent) or _state_conversation_id(pre) or target_conv_id
+        if not sent_ok:
+            if deadline is not None and time.monotonic() >= deadline:
+                return fail('timed_out')
+            return fail('send_failed', sent)
+        if target_conv_id or not result['conversation_id']:
+            error = self._confirm_submission(pid_args, target_conv_id, result, fail, cancel_event, deadline)
+            if error:
+                return error
+        if _is_cancelled(cancel_event):
+            return fail('cancelled')
+        result['ok'] = True
+        return result
+
+    @staticmethod
+    def _followup_started(state: dict, result: dict) -> bool:
+        cur_reply = str(state.get('last_reply') or '')
+        actions = state.get('response_action_count')
+        return bool(
+            state.get('busy') or int(state.get('resp_count') or 0) > result['baseline_resp_count']
+            or (cur_reply and cur_reply != result['baseline_reply'])
+            or (type(actions) is int and actions > result['baseline_response_action_count'])
+        )
+
+    def _confirm_submission(
+        self, pid_args: list[str], target_conv_id: str, result: dict, fail: Callable,
+        cancel_event: threading.Event | None, deadline: float | None,
+    ) -> dict | None:
+        post_start = time.monotonic()
+        post_deadline = post_start + 25.0
+        if deadline is not None:
+            post_deadline = min(post_deadline, max(post_start + 2.5, deadline))
+        transient_inspect_failures = 0
+        while (remaining := post_deadline - time.monotonic()) > 0:
+            if _is_cancelled(cancel_event):
+                return fail('cancelled')
+            state = self._run_helper('poll', *pid_args, timeout=min(15.0, remaining))
+            if _is_cancelled(cancel_event):
+                if not target_conv_id:
+                    self._capture_submission_id(state, result)
+                return fail('cancelled')
+            if state.get('error') in _HELPER_ERRORS:
+                return fail('send_failed', state)
+            if error := _inspect_error(state):
+                retryable = (
+                    error['error'] == 'uia_timeout'
+                    or (error['error'] == 'uia_inspect_failed' and transient_inspect_failures < 3)
+                )
+                rem_after = post_deadline - time.monotonic()
+                if not retryable or rem_after <= 0:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return fail('timed_out')
+                    return fail(error['error'], error)
+                if error['error'] == 'uia_inspect_failed':
+                    transient_inspect_failures += 1
+                if _wait_or_cancel(min(0.35, max(0.0, rem_after)), cancel_event):
+                    return fail('cancelled')
+                continue
+            transient_inspect_failures = 0
+            confirmed, error = self._check_post_send(state, target_conv_id, result, fail)
+            if confirmed or error:
+                return error
+            if _wait_or_cancel(_remaining(0.35, post_deadline), cancel_event):
+                return fail('cancelled')
+        if _is_cancelled(cancel_event):
+            return fail('cancelled')
+        if deadline is not None and post_deadline >= deadline:
+            return fail('timed_out')
+        return fail('response_start_timeout' if target_conv_id else 'conversation_id_timeout')
+
+    def _check_post_send(self, state: dict, target_conv_id: str, result: dict, fail: Callable) -> tuple[bool, dict | None]:
+        if state.get('needs_login') or state.get('needs_approval'):
+            result['url'] = _redact_diagnostic_url(str(state.get('url') or '')) or result['url']
+            result['conversation_id'] = _state_conversation_id(state) or result['conversation_id']
+            return False, fail('send_failed', state)
+        if state.get('ok') and state.get('has_doc') is not False:
+            current_id = _state_conversation_id(state)
+            if target_conv_id and current_id and not _same_conv_id(current_id, target_conv_id):
+                return False, fail('conversation_switch_mismatch')
+            result['url'] = _redact_diagnostic_url(str(state.get('url') or '')) or result['url']
+            result['conversation_id'] = current_id or result['conversation_id']
+            return (self._followup_started(state, result) if target_conv_id else bool(current_id)), None
+        return False, None
 
     def inspect_conversation(
         self, conversation_id: str, *, return_to_original: bool = True,
