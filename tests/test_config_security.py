@@ -705,7 +705,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
                 examples = [json.loads(line) for line in text.splitlines() if line.startswith('{')]
                 self.assertEqual(len(examples), 2)
                 for request in examples:
-                    self.assertTrue(Path(request['cwd']).is_absolute())
+                    self.assertEqual(request['cwd'], '<project-dir>')
                     self.assertNotEqual('cmd' in request, 'script' in request)
 
     def test_f52_dynamic_startup_empty_appdata_and_stale_target(self):

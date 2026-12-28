@@ -49,11 +49,11 @@ def render_instructions(is_project_channel: bool = False) -> str:
 3. 用 `write_to_file` 将一个 UTF-8 JSON 对象写入 `.gemini-bus/in/<unique_id>.json`。替换示例中的占位符，`cmd` 和 `script` 二选一。
 
 ```json
-{{"id":"<unique_id>","cwd":"E:/my-project","cmd":"git status --short"}}
+{{"id":"<unique_id>","cwd":"<project-dir>","cmd":"git status --short"}}
 ```
 
 ```json
-{{"id":"<unique_id>","cwd":"E:/my-project","engine":"python","script":"print('你好')","timeout":120}}
+{{"id":"<unique_id>","cwd":"<project-dir>","engine":"python","script":"print('你好')","timeout":120}}
 ```
 
 命令默认使用 PowerShell（`"shell":"pwsh"`），也可指定 `"shell":"cmd"`。脚本的 `engine` 可选 `python`、`node` 或 `powershell`。两种请求都可指定 `timeout`（整数秒）和 `env`（字符串键值对象）。

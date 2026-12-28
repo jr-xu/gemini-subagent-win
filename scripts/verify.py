@@ -20,7 +20,7 @@ import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-LF_SUFFIXES = frozenset({'.py', '.cs', '.ps1', '.json', '.md', '.yml', '.yaml', '.txt'})
+LF_SUFFIXES = frozenset({'.py', '.cs', '.ps1', '.json', '.md', '.yml', '.yaml', '.txt', '.toml'})
 LF_NAMES = frozenset({'.gitattributes', '.gitignore'})
 CS_FILES = (
     REPO_ROOT / 'gemini_bus' / 'dock_uia_helper.cs',
@@ -40,7 +40,7 @@ def _iter_hygiene_files() -> list[Path]:
     instructions = REPO_ROOT / 'bus' / 'INSTRUCTIONS.md'
     if instructions.is_file():
         files.append(instructions)
-    for subdir in ('gemini_bus', 'tests', 'scripts', '.github'):
+    for subdir in ('gemini_bus', 'tests', 'scripts', 'doc', '.github'):
         base = REPO_ROOT / subdir
         if not base.is_dir():
             continue
@@ -215,6 +215,8 @@ _SKIPPED_SUMMARY_RE = re.compile(r'\bskipped=(\d+)\b')
 _SKIPPED_LINE_RE = re.compile(
     r'^test_[A-Za-z0-9_]+\s+\([^)]+\)(?:\s+\[[^\]]+\])?\s+\.\.\.\s+skipped\s+(?P<reason>.+)$'
 )
+_TEST_HEADER_RE = re.compile(r'^test_[A-Za-z0-9_]+\s+\([^)]+\)(?:\s+\[[^\]]+\])?$')
+_DOCSTRING_SKIP_RE = re.compile(r'^.+\s+\.\.\.\s+skipped\s+(?P<reason>.+)$')
 
 
 def _parse_skip_reason(raw_reason: str) -> str:
@@ -234,11 +236,18 @@ def _parse_unittest_counts(lines: list[str]) -> tuple[int, int, list[str]]:
     ran = 0
     skipped_summary: int | None = None
     skip_reasons: list[str] = []
+    prev_test_header = False
     for line in lines:
         s = line.strip()
         m_skip_line = _SKIPPED_LINE_RE.search(s)
         if m_skip_line:
             skip_reasons.append(_parse_skip_reason(m_skip_line.group('reason') or ''))
+            prev_test_header = False
+        elif prev_test_header and (m_doc_skip := _DOCSTRING_SKIP_RE.match(s)):
+            skip_reasons.append(_parse_skip_reason(m_doc_skip.group('reason') or ''))
+            prev_test_header = False
+        else:
+            prev_test_header = bool(_TEST_HEADER_RE.match(s))
         m_ran = _RAN_RE.match(s)
         if m_ran:
             ran = int(m_ran.group(1))

@@ -1457,15 +1457,21 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             self.assertEqual(verify_mod.step_py_compile(), [])
         self.assertFalse((self.tmp / '__pycache__').exists())
 
-        # 2. P-04: LF_SUFFIXES covers .ps1 and .json (rejecting CRLF / BOM on them)
+        # 2. P-04: LF_SUFFIXES covers .ps1, .json, .toml and doc/ files (rejecting CRLF / BOM)
         self.assertIn('.ps1', verify_mod.LF_SUFFIXES)
         self.assertIn('.json', verify_mod.LF_SUFFIXES)
+        self.assertIn('.toml', verify_mod.LF_SUFFIXES)
         hyg_root = self.tmp / 'hyg_repo'
         (hyg_root / 'scripts').mkdir(parents=True)
+        (hyg_root / 'doc').mkdir(parents=True)
         ps1_ok = hyg_root / 'scripts' / 'helper.ps1'
         json_ok = hyg_root / 'config.json'
+        toml_ok = hyg_root / 'maxwell.toml'
+        doc_ok = hyg_root / 'doc' / 'ARCHITECTURE.md'
         ps1_ok.write_bytes(b'Write-Output "ok"\n')
         json_ok.write_bytes(b'{"ok": true}\n')
+        toml_ok.write_bytes(b'[docs]\nmode = "strict"\n')
+        doc_ok.write_bytes(b'# Architecture\n')
         with (
             mock.patch.object(verify_mod, 'REPO_ROOT', hyg_root),
             contextlib.redirect_stdout(io.StringIO()),
@@ -1473,9 +1479,13 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             self.assertEqual(verify_mod.step_hygiene(), [])
             ps1_ok.write_bytes(b'Write-Output "bad"\r\n')
             json_ok.write_bytes(b'\xef\xbb\xbf{"bad": true}\n')
+            toml_ok.write_bytes(b'[docs]\r\nmode = "strict"\r\n')
+            doc_ok.write_bytes(b'# Architecture\r\n')
             errs = verify_mod.step_hygiene()
         self.assertTrue(any('scripts/helper.ps1' in e and 'LF' in e for e in errs), errs)
         self.assertTrue(any('config.json' in e and 'BOM' in e for e in errs), errs)
+        self.assertTrue(any('maxwell.toml' in e and 'LF' in e for e in errs), errs)
+        self.assertTrue(any('doc/ARCHITECTURE.md' in e and 'LF' in e for e in errs), errs)
 
         # 3. step_unittest passes '-X', 'utf8' and enforces strict skip-reason validation
         class FakeProc:
@@ -1520,7 +1530,15 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             'Ran 2 tests in 0.100s\n',
             'OK (skipped=2)\n',
         ]
+        docstring_skip_out = [
+            'test_a (tests.test_config_security.TestConfigSecurity.test_a) ... ok\n',
+            'test_b (tests.test_dock_uia_driver.TestDockUiaDriverUnit.test_b)\n',
+            "Verify real desktop focus handling. ... skipped 'No interactive input desktop'\n",
+            'Ran 2 tests in 0.100s\n',
+            'OK (skipped=1)\n',
+        ]
         self.assertEqual(verify_mod._parse_unittest_counts(headless_skip_out), (2, 1, ['No interactive input desktop']))
+        self.assertEqual(verify_mod._parse_unittest_counts(docstring_skip_out), (2, 1, ['No interactive input desktop']))
         self.assertEqual(
             verify_mod._parse_unittest_counts(unexpected_skip_out),
             (3, 2, ['No interactive input desktop', 'unexpected broken dependency']),
