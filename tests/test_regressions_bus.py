@@ -245,6 +245,48 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         self.assertFalse(startup.validate_startup_entry()[0])
         self.assertFalse(startup.uninstall_startup())
 
+    def test_startup_checks_run_file_and_pythonw_acls_before_probe(self):
+        entry = self.app / 'gemini_bus/run.py'
+        entry.parent.mkdir()
+        entry.touch()
+        pyw = cfg.discover_pythonw()
+
+        def inspect(target, *, check_read):
+            self.assertFalse(check_read)
+            if target == entry:
+                return [f'{target}: Everyone:(M)'], {'everyone': 'Everyone'}
+            return [], {}
+
+        with (
+            mock.patch.object(cfg, '_inspect_path_dacl', side_effect=inspect),
+            mock.patch.object(startup, '_is_python_311_plus', return_value=True) as probe,
+        ):
+            report = cfg.check_app_root_acl(self.app)
+            self.assertFalse(report['ok'])
+            self.assertIn(str(entry), report['remediation'])
+            self.assertIn('/remove:g "Everyone"', report['remediation'])
+            self.assertNotIn('(OI)(CI)', report['remediation'])
+            with self.assertRaises(PermissionError):
+                startup.install_startup()
+            probe.assert_not_called()
+            self.assertFalse(startup.is_installed())
+            with self.assertWarns(UserWarning):
+                startup.install_startup(force=True)
+            probe.assert_called_once_with(pyw)
+            valid, warning = startup.validate_startup_entry(self.app)
+            self.assertFalse(valid)
+            self.assertIn('run.py', warning)
+            self.assertIn('写权限', warning)
+
+        with (
+            mock.patch.object(startup, 'check_startup_app_root_acl', return_value={'ok': True}),
+            mock.patch.object(startup, 'check_startup_pythonw_acl', return_value={'ok': False}),
+            mock.patch.object(startup, '_is_python_311_plus') as probe,
+        ):
+            with self.assertRaises(PermissionError):
+                startup.install_startup()
+            probe.assert_not_called()
+
     def test_startup_acl_refuses_by_default_allows_force_and_validates_tampering(self):
         entry = self.app / 'gemini_bus/run.py'
         entry.parent.mkdir()
@@ -1178,6 +1220,32 @@ class TestQueue(IsolatedBusTestCase):
         self.assertIn('Traceback (most recent call last):', log_text)
         self.assertIn('test_log_worker_error_preserves_traceback_outside_except_block', log_text)
         self.assertNotIn('NoneType: None', log_text)
+
+    def test_full_workers_still_cancel_invalid_quarantined_and_expired_behind_head(self):
+        self.bw.cfg = cfg.normalize_config({'max_workers': 1})
+        self.bw._active['busy'] = {'workspace_key': str(self.tmp / 'busy')}
+        isolated = self.tmp / 'isolated'
+        isolated.mkdir()
+        self.db.quarantine(str(isolated).casefold(), str(isolated), 'previous', 'blocked')
+        rows = [
+            make_task_row(self.bus, self.proj, 'head'),
+            make_task_row(self.bus, self.tmp / 'missing', 'invalid'),
+            make_task_row(self.bus, isolated, 'quarantined'),
+            make_task_row(self.bus, self.proj, 'expired', created_at='2020-01-01T00:00:00Z'),
+        ]
+        for row in rows:
+            self.db.insert(row)
+        with (
+            mock.patch.object(self.db, 'by_status', return_value=rows),
+            mock.patch.object(self.bw, '_start_pending_locked') as start,
+        ):
+            self.assertFalse(self.bw._schedule_pending())
+            start.assert_not_called()
+        self.assertEqual(self.db.get('head')['status'], 'pending')
+        for tid, code in (('invalid', 'cwd_not_allowed'), ('quarantined', 'workspace_quarantined'),
+                          ('expired', 'queue_ttl_expired')):
+            row = self.db.get(tid)
+            self.assertEqual((row['status'], row['error_code']), ('cancelled', code))
 
     def test_schedule_pending_thread_start_rollback_and_naive_queue_ttl(self):
         # Thread start failure rolls back pending status and clears _active/_threads.

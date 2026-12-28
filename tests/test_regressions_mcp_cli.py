@@ -677,6 +677,26 @@ class TestCLI(IsolatedBusTestCase):
                 self.assertEqual(json.loads(out)['error_code'], 'invalid_dock_options')
             build.assert_not_called()
 
+    def test_read_only_doctor_warns_about_missing_attached_project_without_detaching(self):
+        present = self.tmp / 'present'
+        present.mkdir()
+        missing = self.tmp / 'gone project'
+        cfg.save_config({'attached_projects': [str(present), str(missing)]})
+        before = cfg.CONFIG_FILE.read_bytes()
+        with mock.patch.object(cli, 'save_config') as save:
+            rc, out, err = self.invoke('doctor', '--read-only', '--json')
+            self.assertEqual(rc, 0, err)
+            warnings = [w for w in json.loads(out)['warnings'] if 'attached_projects' in w]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn(f'gemini-bus.cmd detach "{missing}"', warnings[0])
+            self.assertNotIn(str(present), warnings[0])
+            rc, out, err = self.invoke('doctor', '--read-only')
+            self.assertEqual(rc, 0, err)
+            self.assertIn(warnings[0], out)
+            save.assert_not_called()
+        self.assertEqual(cfg.CONFIG_FILE.read_bytes(), before)
+        self.assertFalse(missing.exists())
+
     def test_help_and_read_only_doctor_do_not_initialize_state(self):
         self.state.rmdir()
         with self.assertRaises(SystemExit) as err:

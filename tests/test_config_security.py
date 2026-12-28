@@ -138,14 +138,14 @@ class TestConfigSecurity(IsolatedBusTestCase):
 
         def load():
             barrier.wait(timeout=5)
-            return startup_mod._version_dll()
+            return cfg_mod._win_dll('version')
 
         def make_dll(*args, **kwargs):
             time.sleep(0.02)
             return mock.Mock()
 
         with (
-            mock.patch.object(startup_mod, '_VERSION_DLL', None),
+            mock.patch.object(cfg_mod, '_dlls', {}),
             mock.patch.object(ctypes, 'WinDLL', side_effect=make_dll) as loader,
             ThreadPoolExecutor(max_workers=8) as pool,
         ):
@@ -908,6 +908,41 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertIn(str(pkg_dir), app_acl['remediation'])
         self.assertTrue(any(str(pkg_dir) in w for w in app_acl['warnings']))
 
+    def test_discover_pythonw_scans_uv_then_trusted_path_without_executing_candidates(self):
+        py = self.proj_a / 'python.exe'
+        py.touch()
+        real_pyw = Path(sys.executable).with_name('pythonw.exe')
+        uv = Path(os.environ['APPDATA']) / 'uv/python'
+
+        def install(directory):
+            directory.mkdir(parents=True)
+            return Path(shutil.copyfile(real_pyw, directory / 'pythonw.exe'))
+
+        lower = install(uv / 'cpython-3.12.9-windows-x86_64-none')
+        x86 = install(uv / 'cpython-3.12.10-windows-x86-none')
+        arm = install(uv / 'cpython-3.12.10-windows-aarch64-none')
+        install(uv / 'cpython-3.10.9-windows-x86_64-none')
+        invalid = uv / 'cpython-3.13.0-windows-x86_64-none'
+        invalid.mkdir()
+        (invalid / 'pythonw.exe').write_bytes(b'not a PE')
+        host = install(self.tmp / 'host')
+        self._mk_junction(uv / 'cpython-3.14.1-windows-x86_64-none', host.parent)
+        venv = install(self.tmp / '.venv/Scripts')
+        stub = install(self.tmp / 'Microsoft/WindowsApps')
+        shim = install(self.tmp / 'plugin_cli_shims')
+        alias = self.tmp / 'disguised-venv'
+        self._mk_junction(alias, venv.parent)
+        search = (venv.parent, stub.parent, shim.parent, alias, invalid, host.parent)
+        with (
+            mock.patch.object(sys, 'executable', str(py)),
+            mock.patch.object(cfg_mod, 'trusted_host_path', return_value=os.pathsep.join(map(str, search))),
+            mock.patch.object(subprocess, 'run', side_effect=AssertionError('must not execute pythonw')),
+        ):
+            for expected in (arm, x86, lower, host):
+                self.assertEqual(cfg_mod.discover_pythonw(), expected)
+                expected.unlink()
+            self.assertEqual(cfg_mod.discover_pythonw(), py)
+
     def test_f23_discover_python_semver_reparse_probe_and_versioned_exe(self):
         # 1. Versioned current python3.14.exe reused when sys.version_info >= (3, 11)
         ver_dir = self.tmp / 'ver_py'
@@ -1515,6 +1550,31 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertIn(self.tmp.absolute(), pinned_dirs)
         self.assertIn(rm_root.absolute(), pinned_dirs)
         self.assertIn(rm_sub.absolute(), pinned_dirs)
+
+    def test_tighten_dir_acl_falls_back_after_icacls_failure_only_with_valid_sid(self):
+        icacls = Path(CMD).with_name('icacls.exe')
+        sid = 'S-1-5-21-1'
+        denied = subprocess.CompletedProcess([], 1, stderr=b'access denied')
+        for user_sid, fallback_error in ((sid, ''), (sid, 'DACL failed'), ('', ''), ('invalid', '')):
+            with (
+                self.subTest(sid=user_sid, error=fallback_error),
+                mock.patch.object(cfg_mod, '_win32_user_identity', return_value=('DOMAIN\\Me', user_sid)),
+                mock.patch.object(subprocess, 'run', return_value=denied) as run,
+                mock.patch.object(cfg_mod, '_set_private_dir_dacl_win32', return_value=fallback_error) as fallback,
+            ):
+                error = cfg_mod._tighten_dir_acl(self.state, ['Everyone'], icacls)
+                self.assertIn('/inheritance:r', run.call_args_list[0].args[0])
+                if user_sid != sid:
+                    fallback.assert_not_called()
+                    self.assertIn('access denied', error)
+                    continue
+                self.assertEqual(run.call_count, 2)
+                fallback.assert_called_once_with(self.state, sid)
+                if fallback_error:
+                    self.assertIn('access denied', error)
+                    self.assertIn(fallback_error, error)
+                else:
+                    self.assertEqual(error, '')
 
     def test_tighten_dir_acl_uses_win32_sddl_on_orphan_sid(self):
         target = self.tmp / 'orphan_sid_dir'

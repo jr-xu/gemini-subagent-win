@@ -285,6 +285,21 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                 self.assertEqual(Path(data['executable']), expected / 'python.exe')
                 self.assertEqual(data['argv'], expected_argv)
 
+    def test_launchers_prefer_same_version_64_bit_uv_and_allow_x86_fallback(self):
+        for arch in ('x86_64', 'aarch64', None):
+            with self.subTest(arch=arch):
+                root = self._launcher_fixture(f'launcher-{arch}')
+                uv = root / 'appdata/uv/python'
+                uv.mkdir(parents=True)
+                x86 = uv / 'cpython-3.12.10-windows-x86-none'
+                self._mk_junction(x86, Path(sys.executable).parent)
+                self._mk_junction(uv / 'cpython-3.12.9-windows-x86_64-none', Path(sys.executable).parent)
+                expected = x86
+                if arch:
+                    expected = uv / f'cpython-3.12.10-windows-{arch}-none'
+                    self._mk_junction(expected, Path(sys.executable).parent)
+                self._check_launchers(root, [], expected)
+
     def test_f56_launchers_skip_windowsapps_on_path(self):
         root = self._launcher_fixture()
         stub = root / 'Microsoft/WindowsApps'

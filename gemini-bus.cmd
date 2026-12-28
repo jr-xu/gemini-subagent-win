@@ -1,7 +1,7 @@
 @echo off
 setlocal DisableDelayedExpansion
 set "PY="
-set "BEST_KEY=0000.0000.0000.0"
+set "BEST_KEY=0000.0000.0000.0.0"
 set "UV_APPDATA="
 if defined APPDATA set "UV_APPDATA=%APPDATA%"
 if not defined UV_APPDATA if defined USERPROFILE set "UV_APPDATA=%USERPROFILE%\AppData\Roaming"
@@ -61,8 +61,11 @@ if "%PAT%"=="%PAT_RAW%" set "IS_FINAL=1"
 set "P_MAJ=0000%MAJ%"
 set "P_MIN=0000%MIN%"
 set "P_PAT=0000%PAT%"
-set "KEY=%P_MAJ:~-4%.%P_MIN:~-4%.%P_PAT:~-4%.%IS_FINAL%"
-if "%KEY%" LSS "0003.0011.0000.0" exit /b 1
+set "ARCH_RANK=0"
+if /I not "%UV_NAME:-windows-x86_64-=%"=="%UV_NAME%" set "ARCH_RANK=1"
+if /I not "%UV_NAME:-windows-aarch64-=%"=="%UV_NAME%" set "ARCH_RANK=1"
+set "KEY=%P_MAJ:~-4%.%P_MIN:~-4%.%P_PAT:~-4%.%IS_FINAL%.%ARCH_RANK%"
+if "%KEY%" LSS "0003.0011.0000.0.0" exit /b 1
 if "%KEY%" LEQ "%BEST_KEY%" exit /b 1
 call :try_py
 if errorlevel 1 exit /b 1

@@ -1,12 +1,8 @@
 """One-click Windows login auto-start via per-user HKCU Run registry + pythonw.exe (no UAC)."""
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
-import os
 from pathlib import Path
 import stat
-import threading
 import warnings
 
 try:
@@ -14,15 +10,16 @@ try:
 except ImportError:
     winreg = None
 
-from . import config as _config_mod
 from .config import (
     APP_ROOT,
     _PYTHONW_EXE_RE,
+    _check_file_write_acl,
     _expand_short_path_safe,
     _is_ephemeral_shim,
     _is_local_drive_path,
     _is_project_bin,
     _is_python_311_plus,
+    _is_pythonw_pe_311_plus,
     _is_store_stub,
     _strip_extended_prefix,
     check_app_root_acl,
@@ -83,34 +80,6 @@ def check_startup_app_root_acl(app_root: Path | None = None) -> dict:
     return check_app_root_acl(APP_ROOT if app_root is None else app_root)
 
 
-def _check_file_write_acl(target_file: Path) -> dict:
-    """Verify no non-privileged local principal has write/modify/delete ACEs on *target_file*."""
-    target = Path(target_file)
-    warnings_list: list[str] = []
-    explicit: dict[str, str] = {}
-
-    def report() -> dict:
-        return {
-            'ok': not warnings_list,
-            'path': str(target),
-            'warnings': warnings_list,
-            'remediation': _config_mod._build_acl_remediation(target, explicit.values(), is_file=True),
-        }
-
-    try:
-        st = target.lstat()
-        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
-            warnings_list.append(f'目标文件不能是符号链接或非普通文件: {target}')
-            return report()
-    except OSError as exc:
-        warnings_list.append(f'{target}: 检查文件失败: {exc}')
-        return report()
-    dacl_warnings, dacl_explicit = _config_mod._inspect_path_dacl(target, check_read=False)
-    warnings_list.extend(dacl_warnings)
-    explicit.update(dacl_explicit)
-    return report()
-
-
 def check_startup_pythonw_acl(pyw_path: Path) -> dict:
     """Check write-only ACLs on both pythonw.exe's parent directory and pythonw.exe itself."""
     pyw = _resolve_norm(pyw_path)
@@ -128,94 +97,6 @@ def check_startup_pythonw_acl(pyw_path: Path) -> dict:
         'warnings': warnings_list,
         'remediation': '\n'.join(remediations),
     }
-
-
-class _VS_FIXEDFILEINFO(ctypes.Structure):
-    _fields_ = [(name, wintypes.DWORD) for name in (
-        'dwSignature', 'dwStrucVersion', 'dwFileVersionMS', 'dwFileVersionLS',
-        'dwProductVersionMS', 'dwProductVersionLS', 'dwFileFlagsMask', 'dwFileFlags',
-        'dwFileOS', 'dwFileType', 'dwFileSubtype', 'dwFileDateMS', 'dwFileDateLS',
-    )]
-
-
-_VERSION_DLL = None
-_VERSION_DLL_LOCK = threading.Lock()
-
-
-def _version_dll():
-    global _VERSION_DLL
-    if _VERSION_DLL is not None or os.name != 'nt' or not hasattr(ctypes, 'WinDLL'):
-        return _VERSION_DLL
-    with _VERSION_DLL_LOCK:
-        if _VERSION_DLL is not None:
-            return _VERSION_DLL
-        dll = ctypes.WinDLL('version', use_last_error=True)
-        dll.GetFileVersionInfoSizeW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD))
-        dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
-        dll.GetFileVersionInfoW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p)
-        dll.GetFileVersionInfoW.restype = wintypes.BOOL
-        dll.VerQueryValueW.argtypes = (
-            ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
-        )
-        dll.VerQueryValueW.restype = wintypes.BOOL
-        _VERSION_DLL = dll
-    return _VERSION_DLL
-
-
-def _is_pythonw_pe_311_plus(path: Path) -> bool:
-    """Passively verify CPython 3.11+ pythonw PE version resources without executing the binary."""
-    dll = _version_dll()
-    if dll is None:
-        return False
-    dummy = wintypes.DWORD(0)
-    size = dll.GetFileVersionInfoSizeW(str(path), ctypes.byref(dummy))
-    if not size:
-        return False
-    buf = ctypes.create_string_buffer(size)
-    if not dll.GetFileVersionInfoW(str(path), 0, size, buf):
-        return False
-    ptr = ctypes.c_void_p()
-    length = wintypes.UINT(0)
-    if not dll.VerQueryValueW(buf, '\\', ctypes.byref(ptr), ctypes.byref(length)):
-        return False
-    if not ptr.value or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
-        return False
-    fixed = ctypes.cast(ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
-    if fixed.dwSignature != 0xFEEF04BD:
-        return False
-    ver_ms = fixed.dwProductVersionMS or fixed.dwFileVersionMS
-    major = (ver_ms >> 16) & 0xFFFF
-    minor = ver_ms & 0xFFFF
-    if (major, minor) < (3, 11):
-        return False
-
-    translations: list[tuple[int, int]] = []
-    t_ptr = ctypes.c_void_p()
-    t_len = wintypes.UINT(0)
-    if dll.VerQueryValueW(buf, '\\VarFileInfo\\Translation', ctypes.byref(t_ptr), ctypes.byref(t_len)) and t_ptr.value:
-        pair_count = t_len.value // 4
-        if pair_count > 0:
-            words = ctypes.cast(t_ptr, ctypes.POINTER(wintypes.WORD * (pair_count * 2))).contents
-            for idx in range(pair_count):
-                translations.append((int(words[idx * 2]), int(words[idx * 2 + 1])))
-    if not translations:
-        translations.extend(((0x0409, 0x04B0), (0x0000, 0x04B0)))
-
-    def query_str(lang: int, cp: int, key: str) -> str:
-        sp = ctypes.c_void_p()
-        sl = wintypes.UINT(0)
-        if dll.VerQueryValueW(buf, f'\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}', ctypes.byref(sp), ctypes.byref(sl)):
-            if sp.value and sl.value:
-                return ctypes.wstring_at(sp.value, sl.value).rstrip('\0').strip()
-        return ''
-
-    for lang, cp in translations:
-        product = query_str(lang, cp, 'ProductName')
-        orig_name = query_str(lang, cp, 'OriginalFilename')
-        if 'python' in product.casefold():
-            if not orig_name or _PYTHONW_EXE_RE.fullmatch(orig_name):
-                return True
-    return False
 
 
 def _resolve_norm(path: Path | str) -> Path:
@@ -347,10 +228,9 @@ def install_startup(force: bool = False) -> str:
     if not _is_valid_regular_file(run_py):
         raise RuntimeError(f'未找到启动入口 {run_py}，无法安装开机自启')
     pyw = discover_pythonw()
-    if pyw is None or not _is_valid_pythonw(pyw, execute_probe=True):
+    pyw_clean = _validate_pythonw_path(pyw) if pyw is not None else None
+    if pyw_clean is None:
         raise RuntimeError('未找到可用的 pythonw.exe（需为 Python 3.11+ 非链接普通文件），无法安装静默开机自启')
-    pyw_clean = _resolve_norm(pyw)
-    run_clean = _resolve_norm(run_py)
     acl_app = check_startup_app_root_acl(APP_ROOT)
     acl_pyw = check_startup_pythonw_acl(pyw_clean)
     if not acl_app.get('ok') or not acl_pyw.get('ok'):
@@ -378,6 +258,9 @@ def install_startup(force: bool = False) -> str:
             raise PermissionError(f'{msg} 如确认为单用户环境需强制覆盖，请显式传入 --force / force=True。')
         warnings.warn(msg, stacklevel=2)
 
+    if not _is_valid_pythonw(pyw_clean, execute_probe=True):
+        raise RuntimeError('自启目标 pythonw.exe 需为可用的 Python 3.11+')
+    run_clean = _resolve_norm(run_py)
     if '"' in str(pyw_clean) or '"' in str(run_clean):
         raise ValueError('自启路径不能包含双引号')
     command = f'"{pyw_clean}" -I -B -X utf8 "{run_clean}" start'
@@ -404,6 +287,8 @@ def validate_startup_entry(app_root: Path | None = None) -> tuple[bool, str]:
             return False, warning
         if _resolve_norm(run_py) != _resolve_norm(expected_entry):
             return False, warning
+        if not check_startup_app_root_acl(target_root).get('ok'):
+            return False, f'登录自启入口 {expected_entry} 或其目录写权限过宽或无法验证，{warning}'
         pyw = Path(argv[0])
         expanded_pyw = _validate_pythonw_path(pyw)
         if expanded_pyw is None:

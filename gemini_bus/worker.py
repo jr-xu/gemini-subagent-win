@@ -118,7 +118,8 @@ class BusWorker:
         self._channels: list[Path] = []
         self._synced_channels: set[str] = set()
         self._pending_bad: dict[str, tuple[int, int, float]] = {}
-        self._unconsumable: dict[str, tuple[int, float, int]] = {}
+        # Path key -> (mtime_ns, retry_at, attempts, rejected_emitted).
+        self._unconsumable: dict[str, tuple[int, float, int, bool]] = {}
         self._pending_bad_grace: float = 1.2
         self._cfg_signature: tuple[int, int, int, int] | None = None
         self._last_scan_signature: tuple[int, int, int, int] | None = None
@@ -542,13 +543,15 @@ class BusWorker:
                 'worker_pid': os.getpid() if alive else None,
                 'heartbeat_at': utc_now(),
                 'env_refreshed_at': env_refreshed_at,
-                'enabled': cfg['enabled'],
+                'enabled': cfg['enabled'] and not cfg.get('_config_error'),
                 'max_workers': cfg['max_workers'],
                 'default_timeout': cfg['default_timeout'],
                 'notify': cfg['notify'],
                 'notify_min_seconds': cfg['notify_min_seconds'],
                 'tools': tools,
             }
+            if cfg.get('_config_error'):
+                metadata['config_error'] = str(cfg['_config_error'])
             for ch in channels:
                 with suppress(OSError, ValueError):
                     project = self._is_project_channel(ch)
@@ -747,7 +750,7 @@ class BusWorker:
             return cand, existing['id']
         return f'err-{secrets.token_hex(6)}', existing['id']
 
-    def _write_rejection(self, channel: Path, reply_id: str, code: str, message: str, extra: dict | None = None) -> None:
+    def _write_rejection(self, channel: Path, reply_id: str, code: str, message: str, extra: dict | None = None) -> bool:
         suffix = 'conflict' if code == 'request_id_conflict' else 'error'
         reply_id, existing_id = self._safe_receipt_id(reply_id, suffix=suffix)
         payload = {
@@ -761,7 +764,7 @@ class BusWorker:
             payload.update(extra)
         if existing_id is not None:
             payload.setdefault('existing_id', existing_id)
-        self._write_channel_out(channel, f'{reply_id}.json', payload)
+        return self._write_channel_out(channel, f'{reply_id}.json', payload)
 
     def _consume(self, path: Path) -> bool:
         try:
@@ -786,16 +789,11 @@ class BusWorker:
         except OSError:
             return False
 
-    def _mark_unconsumable(self, path: Path) -> None:
-        try:
-            mtime = path.lstat().st_mtime_ns
-        except OSError:
-            return
-        key = str(path).casefold()
+    def _mark_unconsumable(self, key: str, mtime: int, *, rejected_emitted: bool = False) -> None:
         previous = self._unconsumable.get(key)
         attempts = previous[2] if previous and previous[0] == mtime else 0
         delay = min(5.0 * (2 ** min(attempts, 3)), 30.0)
-        self._unconsumable[key] = (mtime, time.monotonic() + delay, attempts + 1)
+        self._unconsumable[key] = (mtime, time.monotonic() + delay, attempts + 1, rejected_emitted)
 
     def _cancel_active_locked(self, task_id: str, reason: str) -> None:
         info = self._active.get(task_id)
@@ -805,25 +803,23 @@ class BusWorker:
         info['cancel_reason'] = reason
         terminate_tree(info.get('job'), info.get('proc'))
 
-    def _handle_cancel(self, channel: Path, req: dict, req_file: Path) -> None:
+    def _handle_cancel(self, channel: Path, req: dict, req_file: Path) -> bool:
+        """Handle cancellation and report whether a rejection receipt was written."""
         target_id = req.get('target_id') or req.get('id')
         reply_id = req_file.stem
         if not is_valid_task_id(target_id):
-            self._write_rejection(channel, reply_id, 'invalid_parameters', 'cancel 缺少合法的任务 id')
-            return
+            return self._write_rejection(channel, reply_id, 'invalid_parameters', 'cancel 缺少合法的任务 id')
         row = self.db.get(target_id)
         if row is None:
-            self._write_rejection(channel, reply_id, 'task_not_found', f'找不到任务 {target_id}', {'target_id': target_id})
-            return
+            return self._write_rejection(channel, reply_id, 'task_not_found', f'找不到任务 {target_id}', {'target_id': target_id})
         target_id = row['id']
         if self._is_project_channel(channel) and self._norm_path_key(Path(row['channel_dir'])) != self._norm_path_key(channel):
             if reply_id.casefold() == target_id.casefold():
                 reply_id = f'cancel-{secrets.token_hex(6)}'
-            self._write_rejection(
+            return self._write_rejection(
                 channel, reply_id, 'channel_not_allowed', '当前项目通道无权取消其他通道的任务',
                 {'target_id': target_id},
             )
-            return
         with self._lock:
             is_active = target_id in self._active
             if is_active:
@@ -849,7 +845,7 @@ class BusWorker:
                     self._cancel_active_locked(target_id, reason='已按取消请求终止进程树')
                 out_status = 'cancelling'
         if reply_id.casefold() == target_id.casefold():
-            return
+            return False
         if not is_valid_task_id(reply_id) or self.db.get(reply_id) is not None:
             reply_id = f'cancel-{secrets.token_hex(6)}'
         reply = {
@@ -860,13 +856,14 @@ class BusWorker:
             'updated_at': utc_now(),
         }
         self._write_channel_out(channel, f'{reply_id}.json', reply)
+        return False
 
     def _ingest_request(self, channel: Path, path: Path) -> bool:
         key = str(path).casefold()
 
-        def consume() -> bool:
+        def consume(rejected_emitted: bool) -> bool:
             if not self._consume(path):
-                self._mark_unconsumable(path)
+                self._mark_unconsumable(key, mtime, rejected_emitted=rejected_emitted)
                 return False
             self._unconsumable.pop(key, None)
             return True
@@ -879,6 +876,10 @@ class BusWorker:
                         return False
                 except OSError:
                     return False
+                mtime = path.lstat().st_mtime_ns
+                blocked = self._unconsumable.get(key)
+                if blocked and blocked[0] == mtime and blocked[3]:
+                    return consume(True)
                 raw = read_small_file(path, MAX_REQUEST_BYTES)
             code = 'invalid_json'
             req = loads_unique(raw)
@@ -898,6 +899,7 @@ class BusWorker:
                 except OSError:
                     return False
                 now = time.monotonic()
+                mtime = st.st_mtime_ns
                 previous = self._pending_bad.get(key)
                 if previous is None or previous[:2] != (st.st_size, st.st_mtime_ns):
                     self._pending_bad[key] = (st.st_size, st.st_mtime_ns, now)
@@ -907,68 +909,59 @@ class BusWorker:
             self._pending_bad.pop(key, None)
             self._record_error(path.name, code, str(exc), channel=channel)
             message = f'JSON 解析失败: {exc}' if code == 'invalid_json' else str(exc)
-            self._write_rejection(channel, path.stem, code, message)
-            return consume()
+            return consume(self._write_rejection(channel, path.stem, code, message))
         except OSError:
             return False
         self._pending_bad.pop(key, None)
 
         if not isinstance(req, dict):
-            self._write_rejection(channel, path.stem, 'invalid_parameters', '请求必须为 JSON 对象')
-            return consume()
+            return consume(self._write_rejection(channel, path.stem, 'invalid_parameters', '请求必须为 JSON 对象'))
 
         action = req.get('action', 'run')
         if not isinstance(action, str) or action not in ('run', 'cancel'):
-            self._write_rejection(channel, path.stem, 'invalid_parameters', 'action 仅支持 run 或 cancel')
-            return consume()
+            return consume(self._write_rejection(channel, path.stem, 'invalid_parameters', 'action 仅支持 run 或 cancel'))
         if action == 'cancel':
-            self._handle_cancel(channel, req, path)
-            return consume()
+            return consume(self._handle_cancel(channel, req, path))
 
-        queued = self._queue_request(channel, path, req)
-        consumed = consume()
+        queued, rejected_emitted = self._queue_request(channel, path, req)
+        consumed = consume(rejected_emitted)
         return queued or consumed
 
-    def _queue_request(self, channel: Path, path: Path, req: dict) -> bool:
+    def _queue_request(self, channel: Path, path: Path, req: dict) -> tuple[bool, bool]:
+        """Return (queued, rejected_emitted) for this request."""
         task_id = req.get('id', path.stem)
         reply_id = path.stem if is_valid_task_id(path.stem) else task_id
         if not is_valid_task_id(task_id):
-            self._write_rejection(channel, path.stem, 'invalid_parameters', '任务 id 格式无效')
-            return False
+            return False, self._write_rejection(channel, path.stem, 'invalid_parameters', '任务 id 格式无效')
 
         with self._lock:
             cfg = self.cfg
         config_error = cfg.get('_config_error')
         if config_error:
-            self._write_rejection(channel, reply_id, 'config_error', str(config_error))
-            return False
+            return False, self._write_rejection(channel, reply_id, 'config_error', str(config_error))
 
         if not cfg['enabled']:
-            self._write_rejection(channel, reply_id, 'bus_disabled', 'state/config.json 已禁用命令总线')
-            return False
+            return False, self._write_rejection(channel, reply_id, 'bus_disabled', 'state/config.json 已禁用命令总线')
 
         cwd_path, cwd_err = validate_cwd(req.get('cwd', ''), cfg)
         if cwd_path is None:
-            self._write_rejection(channel, reply_id, 'cwd_not_allowed', cwd_err)
-            return False
+            return False, self._write_rejection(channel, reply_id, 'cwd_not_allowed', cwd_err)
 
         proj_root = None
         if self._is_project_channel(channel):
             try:
                 proj_root = Path(_strip_extended_prefix(channel.parent.resolve(strict=True)))
             except OSError:
-                self._write_rejection(channel, reply_id, 'cwd_not_allowed', '无法解析项目通道所属目录')
-                return False
+                return False, self._write_rejection(channel, reply_id, 'cwd_not_allowed', '无法解析项目通道所属目录')
             if not cwd_path.is_relative_to(proj_root):
-                self._write_rejection(
+                return False, self._write_rejection(
                     channel, reply_id, 'cwd_not_allowed', '项目 .gemini-bus 通道仅接受本项目目录及其子目录内的 cwd',
                 )
-                return False
 
         ws_key = detect_workspace_key(cwd_path)
         quarantined = self._find_quarantine(ws_key)
         if quarantined is not None:
-            self._write_rejection(
+            return False, self._write_rejection(
                 channel,
                 reply_id,
                 'workspace_quarantined',
@@ -976,21 +969,17 @@ class BusWorker:
                 f"请确认无残留进程后运行 gemini-bus.cmd unlock \"{quarantined['cwd']}\" 解锁。",
                 {'quarantined_workspace': quarantined['cwd'], 'quarantined_task': quarantined['task_id']},
             )
-            return False
 
         try:
             fields = self._task_parameters(req, cfg, cwd_path)
         except UnicodeEncodeError:
-            self._write_rejection(channel, reply_id, 'invalid_parameters', '命令、脚本和环境变量必须是有效的 UTF-8 文本')
-            return False
+            return False, self._write_rejection(channel, reply_id, 'invalid_parameters', '命令、脚本和环境变量必须是有效的 UTF-8 文本')
         except ValueError as exc:
-            self._write_rejection(channel, reply_id, 'invalid_parameters', str(exc))
-            return False
+            return False, self._write_rejection(channel, reply_id, 'invalid_parameters', str(exc))
 
         existing = self.db.get(task_id)
         if existing is not None:
-            self._handle_replay(channel, path, reply_id, proj_root, existing, fields['payload_sha'])
-            return False
+            return False, self._handle_replay(channel, path, reply_id, proj_root, existing, fields['payload_sha'])
 
         now = utc_now()
         log_path = channel / 'logs' / f'{task_id}.log'
@@ -1021,7 +1010,7 @@ class BusWorker:
         self.db.insert(row)
         with self._lock:
             self._has_pending_hint = True
-        return True
+        return True, False
 
     @staticmethod
     def _command_fields(req: dict) -> dict:
@@ -1072,7 +1061,8 @@ class BusWorker:
 
     def _handle_replay(
         self, channel: Path, path: Path, reply_id: str, proj_root: Path | None, existing: dict, payload_sha: str,
-    ) -> None:
+    ) -> bool:
+        """Handle a replay and report whether a rejection receipt was written."""
         task_id = existing['id']
         if existing['payload_sha'] == payload_sha:
             channel_key = self._norm_path_key(channel)
@@ -1082,8 +1072,7 @@ class BusWorker:
                 self._is_central_channel(owner)
                 and Path(_strip_extended_prefix(Path(_strip_extended_prefix(existing['cwd'])).resolve(strict=False))).is_relative_to(proj_root)
             ):
-                self._write_rejection(channel, reply_id, 'channel_not_allowed', '当前项目通道无权重放其他通道的任务')
-                return
+                return self._write_rejection(channel, reply_id, 'channel_not_allowed', '当前项目通道无权重放其他通道的任务')
             if existing['status'] in TERMINAL_STATUSES:
                 self._publish_task(task_id, extra_channel=channel)
             elif not same_channel:
@@ -1100,13 +1089,14 @@ class BusWorker:
             if not is_valid_task_id(conflict_id) or self.db.get(conflict_id) is not None:
                 # Let _safe_receipt_id derive a free conflict receipt from the canonical id.
                 conflict_id = task_id
-            self._write_rejection(
+            return self._write_rejection(
                 channel,
                 conflict_id,
                 'request_id_conflict',
                 f"任务 id '{task_id}' 已被用于不同命令或目录，请换一个新 id",
                 {'existing_id': task_id},
             )
+        return False
 
     def _quarantine_workspace(self, workspace_key: str, cwd: str, task_id: str, reason: str) -> None:
         last_exc: Exception | None = None
@@ -1447,8 +1437,10 @@ class BusWorker:
                 self._cancel_pending(tid, 'queue_ttl_expired', '任务排队超时，已自动取消。')
                 continue
             with self._lock:
-                if self.is_stopping() or len(self._active) >= self.cfg['max_workers']:
+                if self.is_stopping():
                     break
+                if len(self._active) >= self.cfg['max_workers']:
+                    continue
                 if any(workspaces_conflict(row['workspace_key'], info['workspace_key']) for info in self._active.values()):
                     continue
                 # The previous owner may have quarantined this workspace before leaving _active.
@@ -1538,7 +1530,7 @@ class BusWorker:
                     entries.append((st.st_mtime_ns, p))
             except OSError:
                 continue
-            for _, p in sorted(entries, key=lambda entry: entry[0]):
+            for mtime, p in sorted(entries, key=lambda entry: entry[0]):
                 if self.is_stopping():
                     break
                 if not (_is_real_dir(ch) and _is_real_dir(in_dir)):
@@ -1549,7 +1541,7 @@ class BusWorker:
                 except Exception as exc:
                     log_worker_error(f'ingest:{p.name}', exc)
                     self._record_error(p.name, type(exc).__name__, str(exc)[:300], channel=ch)
-                    self._mark_unconsumable(p)
+                    self._mark_unconsumable(str(p).casefold(), mtime)
         if not self.is_stopping():
             for key in self._pending_bad.keys() - seen:
                 self._pending_bad.pop(key)

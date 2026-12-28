@@ -132,6 +132,15 @@ def _win_dll(name: str) -> ctypes.WinDLL:
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             )
             dll.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        elif name == 'version':
+            dll.GetFileVersionInfoSizeW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD))
+            dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+            dll.GetFileVersionInfoW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p)
+            dll.GetFileVersionInfoW.restype = wintypes.BOOL
+            dll.VerQueryValueW.argtypes = (
+                ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
+            )
+            dll.VerQueryValueW.restype = wintypes.BOOL
         elif name == 'secur32':
             dll.GetUserNameExW.argtypes = (wintypes.ULONG, wintypes.LPWSTR, wintypes.PULONG)
             dll.GetUserNameExW.restype = wintypes.BOOLEAN
@@ -1124,9 +1133,73 @@ def _which_trusted(
 
 _PYTHON_EXE_RE = re.compile(r'^python(?:\d+(?:\.\d+)*)?\.exe$', re.I)
 _PYTHONW_EXE_RE = re.compile(r'^pythonw(?:\d+(?:\.\d+)*)?\.exe$', re.I)
-_UV_PY_DIR_RE = re.compile(r'^cpython-(\d+)\.(\d+)\.(\d+)([A-Za-z0-9._+-]*)-windows-.+$', re.I)
+_UV_PY_DIR_RE = re.compile(r'^cpython-(\d+)\.(\d+)\.(\d+)([A-Za-z0-9._+-]*)-windows-([^-]+)(?:-.*)?$', re.I)
 _py_version_cache_lock = threading.Lock()
 _py_version_cache: dict[tuple[str, int, int], bool] = {}
+
+
+class _VS_FIXEDFILEINFO(ctypes.Structure):
+    _fields_ = [(name, wintypes.DWORD) for name in (
+        'dwSignature', 'dwStrucVersion', 'dwFileVersionMS', 'dwFileVersionLS',
+        'dwProductVersionMS', 'dwProductVersionLS', 'dwFileFlagsMask', 'dwFileFlags',
+        'dwFileOS', 'dwFileType', 'dwFileSubtype', 'dwFileDateMS', 'dwFileDateLS',
+    )]
+
+
+def _is_pythonw_pe_311_plus(path: Path) -> bool:
+    """Passively verify CPython 3.11+ pythonw PE version resources without executing the binary."""
+    if os.name != 'nt':
+        return False
+    dll = _win_dll('version')
+    dummy = wintypes.DWORD(0)
+    size = dll.GetFileVersionInfoSizeW(str(path), ctypes.byref(dummy))
+    if not size:
+        return False
+    buf = ctypes.create_string_buffer(size)
+    if not dll.GetFileVersionInfoW(str(path), 0, size, buf):
+        return False
+    ptr = ctypes.c_void_p()
+    length = wintypes.UINT(0)
+    if not dll.VerQueryValueW(buf, '\\', ctypes.byref(ptr), ctypes.byref(length)):
+        return False
+    if not ptr.value or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+        return False
+    fixed = ctypes.cast(ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
+    if fixed.dwSignature != 0xFEEF04BD:
+        return False
+    ver_ms = fixed.dwProductVersionMS or fixed.dwFileVersionMS
+    major = (ver_ms >> 16) & 0xFFFF
+    minor = ver_ms & 0xFFFF
+    if (major, minor) < (3, 11):
+        return False
+
+    translations: list[tuple[int, int]] = []
+    t_ptr = ctypes.c_void_p()
+    t_len = wintypes.UINT(0)
+    if dll.VerQueryValueW(buf, '\\VarFileInfo\\Translation', ctypes.byref(t_ptr), ctypes.byref(t_len)) and t_ptr.value:
+        pair_count = t_len.value // 4
+        if pair_count > 0:
+            words = ctypes.cast(t_ptr, ctypes.POINTER(wintypes.WORD * (pair_count * 2))).contents
+            for idx in range(pair_count):
+                translations.append((int(words[idx * 2]), int(words[idx * 2 + 1])))
+    if not translations:
+        translations.extend(((0x0409, 0x04B0), (0x0000, 0x04B0)))
+
+    def query_str(lang: int, cp: int, key: str) -> str:
+        sp = ctypes.c_void_p()
+        sl = wintypes.UINT(0)
+        if dll.VerQueryValueW(buf, f'\\StringFileInfo\\{lang:04x}{cp:04x}\\{key}', ctypes.byref(sp), ctypes.byref(sl)):
+            if sp.value and sl.value:
+                return ctypes.wstring_at(sp.value, sl.value).rstrip('\0').strip()
+        return ''
+
+    for lang, cp in translations:
+        product = query_str(lang, cp, 'ProductName')
+        orig_name = query_str(lang, cp, 'OriginalFilename')
+        if 'python' in product.casefold():
+            if not orig_name or _PYTHONW_EXE_RE.fullmatch(orig_name):
+                return True
+    return False
 
 
 def _is_real_regular_file(path: Path) -> bool:
@@ -1200,10 +1273,10 @@ def _is_python_311_plus(exe: Path) -> bool:
     return ok
 
 
-def _discover_uv_python(uv_root: Path) -> Path | None:
-    if not _is_real_dir(uv_root):
-        return None
-    candidates: list[tuple[tuple[int, int, int, int, str], Path]] = []
+def _uv_python_candidates(uv_root: Path, exe_name: str) -> Iterable[Path]:
+    if not _check_reparse_targets_safe(uv_root)[0] or not _is_real_dir(uv_root):
+        return
+    candidates: list[tuple[int, int, int, bool, bool, Path]] = []
     with suppress(OSError):
         with os.scandir(uv_root) as entries:
             for entry in entries:
@@ -1213,28 +1286,20 @@ def _discover_uv_python(uv_root: Path) -> Path | None:
                 major, minor, patch = int(m[1]), int(m[2]), int(m[3])
                 if (major, minor) < (3, 11):
                     continue
-                entry_path = Path(entry.path)
+                directory = Path(entry.path)
+                if not _is_real_dir(directory):
+                    continue
+                exe = directory / exe_name
                 try:
-                    st = entry_path.lstat()
+                    st = exe.lstat()
                 except OSError:
                     continue
-                if is_name_surrogate_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or _is_store_stub(exe):
                     continue
-                py = entry_path / 'python.exe'
-                try:
-                    py_st = py.lstat()
-                except OSError:
-                    continue
-                if is_name_surrogate_reparse(py_st) or not stat.S_ISREG(py_st.st_mode) or _is_store_stub(py):
-                    continue
-                is_final = 1 if not m[4] else 0
-                candidates.append(((major, minor, patch, is_final, str(py)), py))
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    for _, py in candidates:
-        real = _resolve_trusted_python_exe(py)
-        if real is not None and _is_python_311_plus(real):
-            return real
-    return None
+                is_64 = m[5].casefold() in ('x86_64', 'aarch64')
+                candidates.append((major, minor, patch, not m[4], is_64, exe))
+    for *_, exe in sorted(candidates, reverse=True):
+        yield exe
 
 
 def read_registry_path() -> list[str]:
@@ -1258,6 +1323,15 @@ def read_registry_path() -> list[str]:
     return entries
 
 
+def _installed_python_candidates(exe_name: str) -> Iterable[Path]:
+    appdata = Path(os.environ.get('APPDATA') or Path.home() / 'AppData/Roaming')
+    if _is_local_drive_path(appdata):
+        yield from _uv_python_candidates(appdata / 'uv' / 'python', exe_name)
+    for entry in _host_path_entries(trusted_host_path().split(os.pathsep)):
+        if not _is_project_bin(entry) and not _is_store_stub(entry / exe_name):
+            yield entry / exe_name
+
+
 def discover_python() -> Path | None:
     """Dynamically find real Python 3.11+ (avoiding Windows Store stubs and reparse ancestors)."""
     cur = Path(sys.executable)
@@ -1271,15 +1345,8 @@ def discover_python() -> Path | None:
         resolved_cur = _resolve_trusted_python_exe(cur)
         if resolved_cur is not None and _PYTHON_EXE_RE.fullmatch(resolved_cur.name):
             return resolved_cur
-    appdata = Path(os.environ.get('APPDATA') or Path.home() / 'AppData/Roaming')
-    if _is_local_drive_path(appdata):
-        uv_py = _discover_uv_python(appdata / 'uv' / 'python')
-        if uv_py is not None:
-            return uv_py
-    for entry in _host_path_entries(trusted_host_path().split(os.pathsep)):
-        if _is_project_bin(entry):
-            continue
-        cand = _resolve_trusted_python_exe(entry / 'python.exe')
+    for path in _installed_python_candidates('python.exe'):
+        cand = _resolve_trusted_python_exe(path)
         if cand is not None and _PYTHON_EXE_RE.fullmatch(cand.name) and _is_python_311_plus(cand):
             return cand
     return None
@@ -1296,6 +1363,11 @@ def discover_pythonw() -> Path | None:
             pw = _resolve_trusted_python_exe(py.with_name(name))
             if pw is not None and _PYTHONW_EXE_RE.fullmatch(pw.name):
                 return pw
+    # Discovery can run before startup ACL checks. Never execute a pythonw candidate here.
+    for path in _installed_python_candidates('pythonw.exe'):
+        pw = _resolve_trusted_python_exe(path)
+        if pw is not None and _PYTHONW_EXE_RE.fullmatch(pw.name) and _is_pythonw_pe_311_plus(pw):
+            return pw
     return py
 
 
@@ -1800,18 +1872,50 @@ def check_dir_acl(target_dir: Path, *, check_read: bool | None = None) -> dict:
     return acl
 
 
+def _check_file_write_acl(target_file: Path) -> dict:
+    """Verify no non-privileged local principal has write/modify/delete ACEs on *target_file*."""
+    target = Path(target_file)
+    warnings_list: list[str] = []
+    explicit: dict[str, str] = {}
+
+    def report() -> dict:
+        return {
+            'ok': not warnings_list,
+            'path': str(target),
+            'warnings': warnings_list,
+            'remediation': _build_acl_remediation(target, explicit.values(), is_file=True),
+        }
+
+    try:
+        st = target.lstat()
+        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+            warnings_list.append(f'目标文件不能是符号链接或非普通文件: {target}')
+            return report()
+    except OSError as exc:
+        warnings_list.append(f'{target}: 检查文件失败: {exc}')
+        return report()
+    dacl_warnings, dacl_explicit = _inspect_path_dacl(target, check_read=False)
+    warnings_list.extend(dacl_warnings)
+    explicit.update(dacl_explicit)
+    return report()
+
+
 def check_app_root_acl(app_root: Path | None = None) -> dict:
     root = Path(app_root) if app_root is not None else APP_ROOT
     acl = check_dir_acl(root, check_read=False)
     pkg = root / 'gemini_bus'
-    if os.path.lexists(pkg):
-        pkg_acl, _ = _inspect_dir_acl(pkg, check_read=False)
-        if not pkg_acl['ok']:
-            remediations = [] if acl['ok'] else [acl['remediation']]
-            acl['warnings'].extend(pkg_acl['warnings'])
-            remediations.append(pkg_acl['remediation'])
+    if not _is_real_dir(root) or not os.path.lexists(pkg):
+        return acl
+    pkg_acl, _ = _inspect_dir_acl(pkg, check_read=False)
+    checks = [pkg_acl]
+    entry = pkg / 'run.py'
+    if _is_real_dir(pkg) and os.path.lexists(entry):
+        checks.append(_check_file_write_acl(entry))
+    for check in checks:
+        if not check['ok']:
+            acl['warnings'].extend(check['warnings'])
+            acl['remediation'] = check['remediation'] if acl['ok'] else acl['remediation'] + '\n' + check['remediation']
             acl['ok'] = False
-            acl['remediation'] = '\n'.join(remediations)
     return acl
 
 
@@ -1876,6 +1980,9 @@ def _tighten_dir_acl(target: Path, explicit: list[str], icacls: Path) -> str:
             break
         output = getattr(res, 'stderr', None) or getattr(res, 'stdout', None) or b''
         failure = _decode_icacls(output).strip() or f'退出码 {res.returncode}'
+    if failure and re.fullmatch(r'S-\d+(?:-\d+)+', sid, re.I):
+        fallback = _set_private_dir_dacl_win32(target, sid)
+        return f'icacls: {failure}；Win32 SDDL: {fallback}' if fallback else ''
     return failure
 
 

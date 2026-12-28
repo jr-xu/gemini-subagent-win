@@ -696,6 +696,76 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         bw._publish_state(alive=True)
         self.assertFalse(cfg_mod.load_json(state)['worker_alive'])
 
+    def test_config_error_disables_published_state_until_recovery(self):
+        bw = self._new_worker()
+        cfg_mod.CONFIG_FILE.write_bytes(b'{')
+        bw._poll_once()
+        state = cfg_mod.load_json(self.bus / 'state.json')
+        self.assertIs(state['enabled'], False)
+        self.assertTrue(state['config_error'])
+        self.assertEqual(state['config_error'], bw.cfg['_config_error'])
+        cfg_mod.save_config({'enabled': True})
+        bw._poll_once()
+        state = cfg_mod.load_json(self.bus / 'state.json')
+        self.assertIs(state['enabled'], True)
+        self.assertNotIn('config_error', state)
+
+    def test_locked_invalid_filename_retries_only_unlink_until_mtime_changes(self):
+        bw = self._new_worker()
+        bw._reload_channels()
+        path = self.bus / 'in/bad name.json'
+        path.write_bytes(b'{"duplicate":1,"duplicate":2}')
+        real_consume = bw._consume
+        now = time.monotonic()
+        with (
+            mock.patch.object(worker_mod, 'time', wraps=time) as clock,
+            mock.patch.object(bw, '_consume', return_value=False) as consume,
+            mock.patch.object(worker_mod, 'read_small_file', wraps=worker_mod.read_small_file) as read,
+        ):
+            clock.monotonic.return_value = now
+            bw._poll_once()
+            receipt, = (self.bus / 'out').glob('err-*.json')
+            self.assertEqual(cfg_mod.load_json(receipt)['error'], 'invalid_json')
+            self.assertEqual(len(bw._recent_errors), 1)
+            for delta in (5, 10, 20, 30, 30):
+                bw._poll_once()
+                now += delta
+                clock.monotonic.return_value = now
+                bw._poll_once()
+            self.assertEqual(consume.call_count, 6)
+            read.assert_called_once_with(path, worker_mod.MAX_REQUEST_BYTES)
+            self.assertEqual(list((self.bus / 'out').glob('err-*.json')), [receipt])
+            self.assertEqual(len(bw._recent_errors), 1)
+            path.write_bytes(b'{}')
+            os.utime(path, (1_600_000_000, 1_600_000_000))
+            bw._poll_once()
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(len(list((self.bus / 'out').glob('err-*.json'))), 2)
+            clock.monotonic.return_value += 5
+            consume.side_effect = real_consume
+            bw._poll_once()
+            self.assertFalse(path.exists())
+            self.assertNotIn(str(path).casefold(), bw._unconsumable)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(len(list((self.bus / 'out').glob('err-*.json'))), 2)
+
+    def test_failed_rejection_write_is_retried_for_locked_input(self):
+        bw = self._new_worker()
+        bw._reload_channels()
+        path = self.bus / 'in/bad name.json'
+        path.write_bytes(b'[]')
+        with (
+            mock.patch.object(worker_mod, 'time', wraps=time) as clock,
+            mock.patch.object(bw, '_consume', return_value=False),
+        ):
+            clock.monotonic.return_value = time.monotonic()
+            with mock.patch.object(bw, '_write_channel_out', return_value=False):
+                bw._poll_once()
+            clock.monotonic.return_value += 5
+            bw._poll_once()
+            receipt, = (self.bus / 'out').glob('err-*.json')
+            self.assertEqual(cfg_mod.load_json(receipt)['error'], 'invalid_parameters')
+
     def test_f31_readonly_request_and_unlink_backoff(self):
         bw = self._new_worker()
         bw._reload_channels()
