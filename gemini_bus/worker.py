@@ -85,6 +85,16 @@ def log_worker_error(stage: str, exc: BaseException) -> None:
         pass
 
 
+def _config_signature() -> tuple[int, int, int, int] | None:
+    try:
+        st = CONFIG_FILE.lstat()
+    except OSError:
+        return None
+    if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev
+
+
 class BusWorker:
     """Watches all channels with adaptive 50ms polling, hot config/env reload, and quarantine."""
 
@@ -110,8 +120,9 @@ class BusWorker:
         self._pending_bad: dict[str, tuple[int, int, float]] = {}
         self._unconsumable: dict[str, tuple[int, float, int]] = {}
         self._pending_bad_grace: float = 1.2
-        self._cfg_mtime_ns = 0
-        self._last_scan_mtime_ns: int | None = None
+        self._cfg_signature: tuple[int, int, int, int] | None = None
+        self._last_scan_signature: tuple[int, int, int, int] | None = None
+        self._refresh_retry_at = 0.0
         self._last_scan = 0.0
         self._has_pending_hint = True
         self._last_pending_check = 0.0
@@ -183,35 +194,72 @@ class BusWorker:
             self._env_refreshed_at = utc_now()
 
     def _check_refresh_request(self) -> bool:
-        if not REFRESH_ENV_FILE.exists():
+        if time.monotonic() < self._refresh_retry_at:
             return False
-        self.refresh_environment()
-        self._publish_state(alive=True)
-        with suppress(OSError):
-            retry_fs(REFRESH_ENV_FILE.unlink, missing_ok=True)
+        try:
+            try:
+                st = REFRESH_ENV_FILE.lstat()
+            except FileNotFoundError:
+                return False
+            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                raise ValueError('刷新请求必须是普通文件')
+            # Deleting the request acknowledges that the refreshed state is visible.
+            self.refresh_environment()
+            self._publish_state(alive=True)
+            if not safe_unlink_real_file(REFRESH_ENV_FILE, expected_dir=_config_mod.STATE_DIR):
+                raise OSError('无法安全移除刷新请求')
+        except (OSError, ValueError) as exc:
+            self._refresh_retry_at = time.monotonic() + 5.0
+            log_worker_error('refresh_env', exc)
+            return False
         return True
 
+    @property
+    def _cfg_mtime_ns(self) -> int:
+        """Timestamp of the last successfully loaded configuration."""
+        return self._cfg_signature[0] if self._cfg_signature else 0
+
     def _reload_channels(self, force: bool = False) -> bool:
-        try:
-            mtime = CONFIG_FILE.stat().st_mtime_ns
-        except OSError:
-            mtime = -1
+        signature = _config_signature()
         now = time.monotonic()
         with self._lock:
             cfg = self._cfg
             force = force or cfg is None
-            # A failed load must throttle retries without advancing the last good mtime.
-            if not force and mtime == self._last_scan_mtime_ns and now - self._last_scan < 1.5:
+            if not force and signature == self._last_scan_signature and now - self._last_scan < 1.5:
                 return False
-            self._last_scan_mtime_ns = mtime
+            self._last_scan_signature = signature
             self._last_scan = now
-            cfg_changed = force or bool(cfg.get('_config_error')) or mtime != self._cfg_mtime_ns or not self._channels
-        if cfg_changed:
+            previous_error = cfg.get('_config_error') if cfg else None
+            cfg_changed = force or signature != self._cfg_signature or not self._channels
+        if cfg_changed or previous_error:
             cfg = load_config()
-            if not cfg.get('_config_error'):
-                with suppress(OSError):
-                    mtime = CONFIG_FILE.stat().st_mtime_ns
-            self.refresh_environment()
+            # First use can create config.json. Bind the read to a pre-read signature
+            # so a replacement during load will still trigger the next scan.
+            if signature is None and not cfg.get('_config_error'):
+                signature = _config_signature()
+                if signature is not None:
+                    cfg = load_config()
+            error = cfg.get('_config_error')
+            if error or previous_error:
+                cfg_changed = force or error != previous_error
+            if cfg_changed:
+                self.refresh_environment()
+        valid_channels = self._sync_channels(cfg, cfg_changed)
+        current_keys = {str(c).casefold() for c in valid_channels}
+        self._synced_channels.intersection_update(current_keys)
+        with self._lock:
+            changed = cfg_changed or current_keys != {str(c).casefold() for c in self._channels}
+            self._channels = valid_channels
+            if changed:
+                self._has_pending_hint = True
+            if cfg_changed:
+                self.cfg = cfg
+                if not cfg.get('_config_error'):
+                    self._cfg_signature = signature
+                    self._last_scan_signature = signature
+        return changed
+
+    def _sync_channels(self, cfg: dict, cfg_changed: bool) -> list[Path]:
         fresh = all_channels(cfg)
         valid_channels: list[Path] = []
         for ch in fresh:
@@ -231,19 +279,7 @@ class BusWorker:
                 self._synced_channels.discard(key)
                 continue
             valid_channels.append(ch)
-        current_keys = {str(c).casefold() for c in valid_channels}
-        self._synced_channels.intersection_update(current_keys)
-        with self._lock:
-            changed = cfg_changed or current_keys != {str(c).casefold() for c in self._channels}
-            self._channels = valid_channels
-            if changed:
-                self._has_pending_hint = True
-            if cfg_changed:
-                self.cfg = cfg
-                if not cfg.get('_config_error') and mtime >= 0:
-                    self._cfg_mtime_ns = mtime
-                    self._last_scan_mtime_ns = mtime
-        return changed
+        return valid_channels
 
     def _write_pid_file(self) -> None:
         if not self._started_at_utc:
@@ -403,6 +439,80 @@ class BusWorker:
                 log_worker_error(f'retry_publish:{tid}', exc)
         return did_work
 
+    def _merge_quarantines(self, quarantined: list[dict], mem_q: list[dict]) -> None:
+        if mem_q:
+            known_q = {
+                self._norm_path_key(Path(_strip_extended_prefix(q['workspace_key'])))
+                for q in quarantined if q.get('workspace_key')
+            }
+            for q in mem_q:
+                qk = self._norm_path_key(Path(_strip_extended_prefix(q['workspace_key'])))
+                if qk not in known_q:
+                    quarantined.append(dict(q))
+                    known_q.add(qk)
+
+    def _current_channel_keys(self, cfg_signature: tuple[int, int, int, int] | None) -> set[str] | None:
+        if _config_signature() != cfg_signature:
+            with suppress(OSError):
+                fresh_cfg = load_config(read_only=True)
+                if not fresh_cfg.get('_config_error'):
+                    return {self._norm_path_key(c) for c in all_channels(fresh_cfg)}
+        return None
+
+    @staticmethod
+    def _project_allowed_roots(cfg: dict, proj_root: Path) -> list[str]:
+        allowed_for_proj: list[str] = []
+        for root in cfg['allowed_roots']:
+            with suppress(OSError, RuntimeError, ValueError):
+                root_path = Path(_strip_extended_prefix(root))
+                if _check_reparse_targets_safe(root_path)[0] and proj_root.is_relative_to(
+                    Path(_strip_extended_prefix(root_path.resolve(strict=False)))
+                ):
+                    allowed_for_proj.append(root)
+        return allowed_for_proj
+
+    @staticmethod
+    def _project_quarantines(proj_root: Path, quarantined: list[dict]) -> list[dict]:
+        proj_ws_key = detect_workspace_key(proj_root)
+        return [
+            q for q in quarantined
+            if workspaces_conflict(proj_ws_key, q['workspace_key'])
+            or Path(_strip_extended_prefix(Path(q['cwd']).resolve(strict=False))).is_relative_to(proj_root)
+        ]
+
+    @staticmethod
+    def _task_summary(r: dict, target_channel_key: str, owner_keys: dict[str, str]) -> dict:
+        item = {
+            'id': r['id'],
+            'status': r['status'],
+            'cwd': r['cwd'],
+            'exit_code': r['exit_code'],
+            'elapsed_seconds': round(float(r['elapsed_seconds'] or 0.0), 3),
+            'created_at': r['created_at'],
+            'updated_at': r['updated_at'],
+        }
+        if r['log_path']:
+            if owner_keys.get(r['channel_dir']) == target_channel_key:
+                item['log_file'] = f"logs/{r['id']}.log"
+            else:
+                item['log_file'] = r['log_path']
+        if r['error_code']:
+            item['error'] = r['error_code']
+        return item
+
+    @staticmethod
+    def _add_state_details(state: dict, workspaces: list[dict], visible_errors: list[dict]) -> None:
+        if workspaces:
+            state['quarantined_workspaces'] = workspaces
+        if visible_errors:
+            state['recent_errors'] = [
+                {k: v for k, v in e.items() if k != 'channel_key'} for e in visible_errors[-5:]
+            ]
+
+    def _state_owner_keys(self, all_recent_rows: list[dict], active: dict) -> dict[str, str]:
+        owners = {r['channel_dir'] for r in all_recent_rows} | set(active.values())
+        return {owner: self._norm_path_key(Path(owner)) for owner in owners if owner}
+
     def _publish_state(self, alive: bool = True) -> None:
         if alive:
             self._ensure_pid_file()
@@ -412,54 +522,20 @@ class BusWorker:
             if not alive and self._stop_event.is_set():
                 self._stopped_published = True
 
-            def task_summary(r: dict, target_channel_key: str) -> dict:
-                item = {
-                    'id': r['id'],
-                    'status': r['status'],
-                    'cwd': r['cwd'],
-                    'exit_code': r['exit_code'],
-                    'elapsed_seconds': round(float(r['elapsed_seconds'] or 0.0), 3),
-                    'created_at': r['created_at'],
-                    'updated_at': r['updated_at'],
-                }
-                if r['log_path']:
-                    if owner_keys.get(r['channel_dir']) == target_channel_key:
-                        item['log_file'] = f"logs/{r['id']}.log"
-                    else:
-                        item['log_file'] = r['log_path']
-                if r['error_code']:
-                    item['error'] = r['error_code']
-                return item
-
             all_recent_rows = self.db.recent(200)
             quarantined = self.db.list_quarantined()
             with self._lock:
                 active = {tid: info.get('channel_dir') for tid, info in self._active.items()}
                 errors = list(self._recent_errors)
                 cfg = self.cfg.copy()
-                cfg_mtime_ns = self._cfg_mtime_ns
+                cfg_signature = self._cfg_signature
                 channels = list(self._channels)
                 tools = self._tools.copy()
                 env_refreshed_at = self._env_refreshed_at
                 mem_q = list(self._mem_quarantined.values())
-            if mem_q:
-                known_q = {
-                    self._norm_path_key(Path(_strip_extended_prefix(q['workspace_key'])))
-                    for q in quarantined if q.get('workspace_key')
-                }
-                for q in mem_q:
-                    qk = self._norm_path_key(Path(_strip_extended_prefix(q['workspace_key'])))
-                    if qk not in known_q:
-                        quarantined.append(dict(q))
-                        known_q.add(qk)
-            attached_channel_keys = None
-            with suppress(OSError):
-                if CONFIG_FILE.stat().st_mtime_ns != cfg_mtime_ns:
-                    fresh_cfg = load_config(read_only=True)
-                    if not fresh_cfg.get('_config_error'):
-                        attached_channel_keys = {self._norm_path_key(c) for c in all_channels(fresh_cfg)}
-            owners = {r['channel_dir'] for r in all_recent_rows} | set(active.values())
-            owner_keys = {owner: self._norm_path_key(Path(owner)) for owner in owners if owner}
+            self._merge_quarantines(quarantined, mem_q)
+            attached_channel_keys = self._current_channel_keys(cfg_signature)
+            owner_keys = self._state_owner_keys(all_recent_rows, active)
             metadata = {
                 'version': __version__,
                 'worker_alive': alive,
@@ -494,34 +570,15 @@ class BusWorker:
                         state['allowed_roots'] = cfg['allowed_roots']
                         state['attached_projects'] = cfg['attached_projects']
                     else:
-                        key = ch_key
                         proj_root = Path(_strip_extended_prefix(ch.parent.resolve(strict=True)))
-                        rows = [r for r in all_recent_rows if owner_keys.get(r['channel_dir']) == key]
-                        active_ids = sorted(tid for tid, owner in active.items() if owner_keys.get(owner) == key)
-                        visible_errors = [e for e in errors if e.get('channel_key') == key]
-                        allowed_for_proj: list[str] = []
-                        for root in cfg['allowed_roots']:
-                            with suppress(OSError, RuntimeError, ValueError):
-                                root_path = Path(_strip_extended_prefix(root))
-                                if _check_reparse_targets_safe(root_path)[0] and proj_root.is_relative_to(
-                                    Path(_strip_extended_prefix(root_path.resolve(strict=False)))
-                                ):
-                                    allowed_for_proj.append(root)
-                        state['allowed_roots'] = allowed_for_proj
-                        proj_ws_key = detect_workspace_key(proj_root)
-                        workspaces = [
-                            q for q in quarantined
-                            if workspaces_conflict(proj_ws_key, q['workspace_key'])
-                            or Path(_strip_extended_prefix(Path(q['cwd']).resolve(strict=False))).is_relative_to(proj_root)
-                        ]
-                    state['recent_tasks'] = [task_summary(r, ch_key) for r in rows[:25]]
+                        rows = [r for r in all_recent_rows if owner_keys.get(r['channel_dir']) == ch_key]
+                        active_ids = sorted(tid for tid, owner in active.items() if owner_keys.get(owner) == ch_key)
+                        visible_errors = [e for e in errors if e.get('channel_key') == ch_key]
+                        state['allowed_roots'] = self._project_allowed_roots(cfg, proj_root)
+                        workspaces = self._project_quarantines(proj_root, quarantined)
+                    state['recent_tasks'] = [self._task_summary(r, ch_key, owner_keys) for r in rows[:25]]
                     state['active_tasks'] = active_ids
-                    if workspaces:
-                        state['quarantined_workspaces'] = workspaces
-                    if visible_errors:
-                        state['recent_errors'] = [
-                            {k: v for k, v in e.items() if k != 'channel_key'} for e in visible_errors[-5:]
-                        ]
+                    self._add_state_details(state, workspaces, visible_errors)
                     with ExitStack() as pins:
                         # Pin existing project channels before the writer can create a missing parent.
                         if project and not pin_dir_handles((real_ch,), pins):
@@ -594,23 +651,28 @@ class BusWorker:
                 self.db.close()
             raise
 
+    def _discard_stale_stop(self, start_wall_ns: int) -> None:
+        with suppress(OSError):
+            st = STOP_FILE.lstat()
+            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                return
+            # A fresh untargeted request can predate startup by one coarse NTFS tick.
+            stale = st.st_mtime_ns < start_wall_ns - 50_000_000
+            with suppress(ValueError, RecursionError):
+                data = load_json(STOP_FILE, 16384)
+                token = data.get('target_token') if isinstance(data, dict) else None
+                if isinstance(token, str) and token:
+                    stale = token != self._instance_token
+            if stale and os.path.samestat(st, STOP_FILE.lstat()):
+                safe_unlink_real_file(STOP_FILE, expected_dir=_config_mod.STATE_DIR)
+
     def run_forever(self) -> None:
         """Run as the single-instance foreground daemon (holds worker.lock)."""
         start_wall_ns = time.time_ns()
         try:
             with single_instance_lock(retry_timeout=0.5):
                 self._ensure_private_dirs_acl()
-                with suppress(OSError):
-                    if os.path.lexists(STOP_FILE):
-                        st = STOP_FILE.lstat()
-                        stale = st.st_mtime_ns < start_wall_ns
-                        with suppress(Exception):
-                            data = load_json(STOP_FILE, 16384)
-                            token = data.get('target_token') if isinstance(data, dict) else None
-                            if isinstance(token, str) and token and token != self._instance_token:
-                                stale = True
-                        if stale and os.path.samestat(st, STOP_FILE.lstat()):
-                            retry_fs(STOP_FILE.unlink, missing_ok=True)
+                self._discard_stale_stop(start_wall_ns)
                 self._started_at_utc = utc_now()
                 self._write_pid_file()
                 self._holding_worker_lock = True
@@ -624,11 +686,9 @@ class BusWorker:
                     try:
                         self.stop(timeout=15.0)
                     finally:
-                        with suppress(OSError):
-                            if self._stop_file_targets_me():
-                                retry_fs(STOP_FILE.unlink, missing_ok=True)
-                        with suppress(OSError):
-                            retry_fs(PID_FILE.unlink, missing_ok=True)
+                        if self._stop_file_targets_me():
+                            safe_unlink_real_file(STOP_FILE, expected_dir=_config_mod.STATE_DIR)
+                        safe_unlink_real_file(PID_FILE, expected_dir=_config_mod.STATE_DIR)
         finally:
             if not self._has_live_threads():
                 self.db.close()
@@ -652,14 +712,13 @@ class BusWorker:
             if self._main_thread is not None and self._main_thread.is_alive():
                 self._main_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             with self._lock:
-                alive_threads = any(t.is_alive() for t in threads)
-                if alive_threads:
-                    for tid, info in self._active.items():
-                        with suppress(Exception):
-                            self.db.quarantine(
-                                info['workspace_key'], info['cwd'], tid,
-                                f'后台停止超时，任务 {tid} 未能确认退出，已隔离该工作区。',
-                            )
+                remaining = [
+                    (tid, info['workspace_key'], info['cwd']) for tid, info in self._active.items()
+                ] if any(t.is_alive() for t in threads) else []
+            for tid, workspace_key, cwd in remaining:
+                self._quarantine_workspace(
+                    workspace_key, cwd, tid, f'后台停止超时，任务 {tid} 未能确认退出，已隔离该工作区。',
+                )
             self._publish_state(alive=False)
         finally:
             if not self._has_live_threads():
@@ -866,27 +925,32 @@ class BusWorker:
             self._handle_cancel(channel, req, path)
             return consume()
 
+        queued = self._queue_request(channel, path, req)
+        consumed = consume()
+        return queued or consumed
+
+    def _queue_request(self, channel: Path, path: Path, req: dict) -> bool:
         task_id = req.get('id', path.stem)
         reply_id = path.stem if is_valid_task_id(path.stem) else task_id
         if not is_valid_task_id(task_id):
             self._write_rejection(channel, path.stem, 'invalid_parameters', '任务 id 格式无效')
-            return consume()
+            return False
 
         with self._lock:
             cfg = self.cfg
         config_error = cfg.get('_config_error')
         if config_error:
             self._write_rejection(channel, reply_id, 'config_error', str(config_error))
-            return consume()
+            return False
 
         if not cfg['enabled']:
             self._write_rejection(channel, reply_id, 'bus_disabled', 'state/config.json 已禁用命令总线')
-            return consume()
+            return False
 
         cwd_path, cwd_err = validate_cwd(req.get('cwd', ''), cfg)
         if cwd_path is None:
             self._write_rejection(channel, reply_id, 'cwd_not_allowed', cwd_err)
-            return consume()
+            return False
 
         proj_root = None
         if self._is_project_channel(channel):
@@ -894,12 +958,12 @@ class BusWorker:
                 proj_root = Path(_strip_extended_prefix(channel.parent.resolve(strict=True)))
             except OSError:
                 self._write_rejection(channel, reply_id, 'cwd_not_allowed', '无法解析项目通道所属目录')
-                return consume()
+                return False
             if not cwd_path.is_relative_to(proj_root):
                 self._write_rejection(
                     channel, reply_id, 'cwd_not_allowed', '项目 .gemini-bus 通道仅接受本项目目录及其子目录内的 cwd',
                 )
-                return consume()
+                return False
 
         ws_key = detect_workspace_key(cwd_path)
         quarantined = self._find_quarantine(ws_key)
@@ -912,137 +976,31 @@ class BusWorker:
                 f"请确认无残留进程后运行 gemini-bus.cmd unlock \"{quarantined['cwd']}\" 解锁。",
                 {'quarantined_workspace': quarantined['cwd'], 'quarantined_task': quarantined['task_id']},
             )
-            return consume()
+            return False
 
-        raw_cmd = req.get('cmd')
-        raw_script = req.get('script')
-        raw_engine = req.get('engine')
-        raw_shell = req.get('shell', 'pwsh')
-        timeout = req.get('timeout', cfg['default_timeout'])
-        extra_env = req.get('env', {})
-
-        has_cmd = raw_cmd is not None and raw_cmd != ''
-        has_script = raw_script is not None and raw_script != ''
-        if has_cmd == has_script:
-            self._write_rejection(channel, reply_id, 'invalid_parameters', 'cmd 与 script 必须二选一且非空')
-            return consume()
-        if has_cmd:
-            if raw_engine not in (None, ''):
-                self._write_rejection(channel, reply_id, 'invalid_parameters', 'cmd 请求不能同时指定 engine')
-                return consume()
-            cmd = raw_cmd
-            script = ''
-            engine = ''
-            shell = raw_shell
-            if not isinstance(cmd, str) or not cmd.strip() or '\0' in cmd or shell not in ('pwsh', 'cmd'):
-                self._write_rejection(channel, reply_id, 'invalid_parameters', 'cmd 或 shell 参数无效')
-                return consume()
-            if shell == 'cmd':
-                try:
-                    validate_cmd_line(cmd)
-                except ValueError as exc:
-                    self._write_rejection(channel, reply_id, 'invalid_parameters', str(exc))
-                    return consume()
-            elif len(cmd) > MAX_CMD_CHARS:
-                self._write_rejection(
-                    channel, reply_id, 'invalid_parameters',
-                    f'cmd 长度不能超过 {MAX_CMD_CHARS} 字符，请改用 script',
-                )
-                return consume()
-            kind = 'cmd'
-        else:
-            cmd = ''
-            script = raw_script
-            engine = raw_engine
-            shell = ''
-            if not isinstance(script, str) or not script.strip() or '\0' in script or len(script.encode('utf-8')) > MAX_SCRIPT_BYTES:
-                self._write_rejection(channel, reply_id, 'invalid_parameters', 'script 须为 <= 128 KiB 的非空 UTF-8 文本')
-                return consume()
-            if not isinstance(engine, str) or engine not in ('python', 'node', 'powershell'):
-                self._write_rejection(channel, reply_id, 'invalid_parameters', 'engine 仅支持 python / node / powershell')
-                return consume()
-            kind = 'script'
-
-        if type(timeout) is not int or not (1 <= timeout <= cfg['max_timeout']):
-            self._write_rejection(channel, reply_id, 'invalid_parameters', f'timeout 须为 1..{cfg["max_timeout"]} 的整数秒')
-            return consume()
-        if not isinstance(extra_env, dict) or not all(is_valid_env_entry(k, v) for k, v in extra_env.items()):
-            self._write_rejection(
-                channel, reply_id, 'invalid_parameters',
-                'env 必须为字符串键值字典，键不能为空或包含等号，键和值均不能包含空字符。',
-            )
-            return consume()
-
-        canonical = json.dumps(
-            {
-                'kind': kind,
-                'cwd': str(cwd_path).casefold(),
-                'cmd': cmd,
-                'engine': engine,
-                'script': script,
-                'shell': shell if kind == 'cmd' else '',
-                'timeout': timeout,
-                'env': dict(sorted(extra_env.items())),
-            },
-            sort_keys=True,
-            ensure_ascii=False,
-        ).encode('utf-8')
-        payload_sha = hashlib.sha256(canonical).hexdigest()
+        try:
+            fields = self._task_parameters(req, cfg, cwd_path)
+        except UnicodeEncodeError:
+            self._write_rejection(channel, reply_id, 'invalid_parameters', '命令、脚本和环境变量必须是有效的 UTF-8 文本')
+            return False
+        except ValueError as exc:
+            self._write_rejection(channel, reply_id, 'invalid_parameters', str(exc))
+            return False
 
         existing = self.db.get(task_id)
         if existing is not None:
-            task_id = existing['id']
-            if existing['payload_sha'] == payload_sha:
-                channel_key = self._norm_path_key(channel)
-                owner = Path(existing['channel_dir'])
-                same_channel = self._norm_path_key(owner) == channel_key
-                if proj_root is not None and not same_channel and not (
-                    self._is_central_channel(owner)
-                    and Path(_strip_extended_prefix(Path(_strip_extended_prefix(existing['cwd'])).resolve(strict=False))).is_relative_to(proj_root)
-                ):
-                    self._write_rejection(channel, reply_id, 'channel_not_allowed', '当前项目通道无权重放其他通道的任务')
-                    return consume()
-                if existing['status'] in TERMINAL_STATUSES:
-                    self._publish_task(task_id, extra_channel=channel)
-                elif not same_channel:
-                    with self._lock:
-                        extras = self._extra_channels.setdefault(task_id, set())
-                        if all(self._norm_path_key(p) != channel_key for p in extras):
-                            extras.add(channel)
-                    # Completion may have published before this channel was registered.
-                    latest = self.db.get(task_id)
-                    if latest is not None and latest['status'] in TERMINAL_STATUSES:
-                        self._publish_task(task_id, extra_channel=channel)
-            else:
-                conflict_id = path.stem
-                if not is_valid_task_id(conflict_id) or self.db.get(conflict_id) is not None:
-                    # Let _safe_receipt_id derive a free conflict receipt from the canonical id.
-                    conflict_id = task_id
-                self._write_rejection(
-                    channel,
-                    conflict_id,
-                    'request_id_conflict',
-                    f"任务 id '{task_id}' 已被用于不同命令或目录，请换一个新 id",
-                    {'existing_id': task_id},
-                )
-            return consume()
+            self._handle_replay(channel, path, reply_id, proj_root, existing, fields['payload_sha'])
+            return False
 
         now = utc_now()
         log_path = channel / 'logs' / f'{task_id}.log'
         row = {
             'id': task_id,
-            'payload_sha': payload_sha,
+            **fields,
             'channel_dir': str(channel),
             'status': 'pending',
-            'kind': kind,
             'cwd': str(cwd_path),
             'workspace_key': ws_key,
-            'cmd': cmd,
-            'engine': engine,
-            'script': script,
-            'shell': shell if kind == 'cmd' else '',
-            'env_json': json.dumps(extra_env, ensure_ascii=False),
-            'timeout_seconds': timeout,
             'created_at': now,
             'started_at': '',
             'updated_at': now,
@@ -1063,8 +1021,92 @@ class BusWorker:
         self.db.insert(row)
         with self._lock:
             self._has_pending_hint = True
-        consume()
         return True
+
+    @staticmethod
+    def _command_fields(req: dict) -> dict:
+        cmd, script = req.get('cmd'), req.get('script')
+        engine = req.get('engine')
+        has_cmd = cmd not in (None, '')
+        has_script = script not in (None, '')
+        if has_cmd == has_script:
+            raise ValueError('cmd 与 script 必须二选一且非空')
+        if has_cmd:
+            if engine not in (None, ''):
+                raise ValueError('cmd 请求不能同时指定 engine')
+            shell = req.get('shell', 'pwsh')
+            if not isinstance(cmd, str) or not cmd.strip() or '\0' in cmd or shell not in ('pwsh', 'cmd'):
+                raise ValueError('cmd 或 shell 参数无效')
+            if shell == 'cmd':
+                validate_cmd_line(cmd)
+            elif len(cmd) > MAX_CMD_CHARS:
+                raise ValueError(f'cmd 长度不能超过 {MAX_CMD_CHARS} 字符，请改用 script')
+            return dict(kind='cmd', cmd=cmd, shell=shell, engine='', script='')
+        if (
+            not isinstance(script, str) or not script.strip() or '\0' in script
+            or len(script.encode('utf-8')) > MAX_SCRIPT_BYTES
+        ):
+            raise ValueError('script 须为 <= 128 KiB 的非空 UTF-8 文本')
+        if engine not in ('python', 'node', 'powershell'):
+            raise ValueError('engine 仅支持 python / node / powershell')
+        return dict(kind='script', cmd='', shell='', engine=engine, script=script)
+
+    def _task_parameters(self, req: dict, cfg: dict, cwd_path: Path) -> dict:
+        command = self._command_fields(req)
+        timeout = req.get('timeout', cfg['default_timeout'])
+        extra_env = req.get('env', {})
+        if type(timeout) is not int or not (1 <= timeout <= cfg['max_timeout']):
+            raise ValueError(f'timeout 须为 1..{cfg["max_timeout"]} 的整数秒')
+        if not isinstance(extra_env, dict) or not all(is_valid_env_entry(k, v) for k, v in extra_env.items()):
+            raise ValueError('env 必须为字符串键值字典，键不能为空或包含等号，键和值均不能包含空字符。')
+        canonical = json.dumps(
+            {**command, 'cwd': str(cwd_path).casefold(), 'timeout': timeout, 'env': extra_env},
+            sort_keys=True, ensure_ascii=False,
+        ).encode('utf-8')
+        return {
+            **command,
+            'payload_sha': hashlib.sha256(canonical).hexdigest(),
+            'env_json': json.dumps(extra_env, ensure_ascii=False),
+            'timeout_seconds': timeout,
+        }
+
+    def _handle_replay(
+        self, channel: Path, path: Path, reply_id: str, proj_root: Path | None, existing: dict, payload_sha: str,
+    ) -> None:
+        task_id = existing['id']
+        if existing['payload_sha'] == payload_sha:
+            channel_key = self._norm_path_key(channel)
+            owner = Path(existing['channel_dir'])
+            same_channel = self._norm_path_key(owner) == channel_key
+            if proj_root is not None and not same_channel and not (
+                self._is_central_channel(owner)
+                and Path(_strip_extended_prefix(Path(_strip_extended_prefix(existing['cwd'])).resolve(strict=False))).is_relative_to(proj_root)
+            ):
+                self._write_rejection(channel, reply_id, 'channel_not_allowed', '当前项目通道无权重放其他通道的任务')
+                return
+            if existing['status'] in TERMINAL_STATUSES:
+                self._publish_task(task_id, extra_channel=channel)
+            elif not same_channel:
+                with self._lock:
+                    extras = self._extra_channels.setdefault(task_id, set())
+                    if all(self._norm_path_key(p) != channel_key for p in extras):
+                        extras.add(channel)
+                # Completion may have published before this channel was registered.
+                latest = self.db.get(task_id)
+                if latest is not None and latest['status'] in TERMINAL_STATUSES:
+                    self._publish_task(task_id, extra_channel=channel)
+        else:
+            conflict_id = path.stem
+            if not is_valid_task_id(conflict_id) or self.db.get(conflict_id) is not None:
+                # Let _safe_receipt_id derive a free conflict receipt from the canonical id.
+                conflict_id = task_id
+            self._write_rejection(
+                channel,
+                conflict_id,
+                'request_id_conflict',
+                f"任务 id '{task_id}' 已被用于不同命令或目录，请换一个新 id",
+                {'existing_id': task_id},
+            )
 
     def _quarantine_workspace(self, workspace_key: str, cwd: str, task_id: str, reason: str) -> None:
         last_exc: Exception | None = None
@@ -1338,6 +1380,41 @@ class BusWorker:
             except Exception as state_exc:
                 log_worker_error(f'publish_state:{tid}', state_exc)
 
+    def _cancel_pending(self, tid: str, code: str, msg: str) -> None:
+        if self.db.update(
+            tid, expected_status='pending', status='cancelled', finished_at=utc_now(),
+            exit_code=-15, summary=msg, error_code=code, error_message=msg,
+        ):
+            self._publish_task(tid)
+
+    def _cancel_quarantined(self, tid: str, quarantined: dict) -> None:
+        msg = f"工作区已被隔离 ({quarantined['reason']})，已取消排队任务。"
+        self._cancel_pending(tid, 'workspace_quarantined', msg)
+
+    def _start_pending_locked(self, row: dict) -> bool:
+        tid = row['id']
+        self._active[tid] = {
+            'workspace_key': row['workspace_key'], 'cwd': row['cwd'], 'channel_dir': row['channel_dir'],
+            'cancelled': False, 'proc': None, 'job': None,
+        }
+        marked_running = False
+        try:
+            marked_running = self.db.update(tid, expected_status='pending', status='running', started_at=utc_now())
+            if not marked_running:
+                self._active.pop(tid, None)
+                return False
+            t = threading.Thread(target=self._execute_task, args=(row,), name=f'gemini-exec-{tid}', daemon=True)
+            self._threads[tid] = t
+            t.start()
+        except Exception:
+            self._active.pop(tid, None)
+            self._threads.pop(tid, None)
+            if marked_running:
+                with suppress(Exception):
+                    self.db.update(tid, expected_status='running', status='pending', started_at='')
+            raise
+        return True
+
     def _schedule_pending(self) -> bool:
         with self._lock:
             self._last_pending_check = time.monotonic()
@@ -1354,82 +1431,33 @@ class BusWorker:
             tid = row['id']
             launch_err = self._validate_task_launch(row, cfg_snap)
             if launch_err is not None:
-                err_code, msg = launch_err
-                if self.db.update(
-                    tid,
-                    expected_status='pending',
-                    status='cancelled',
-                    finished_at=utc_now(),
-                    exit_code=-15,
-                    summary=msg,
-                    error_code=err_code,
-                    error_message=msg,
-                ):
-                    self._publish_task(tid)
+                self._cancel_pending(tid, *launch_err)
                 continue
             quarantined = self._find_quarantine(row['workspace_key'])
             if quarantined is not None:
-                msg = f"工作区已被隔离 ({quarantined['reason']})，已取消排队任务。"
-                if self.db.update(
-                    tid,
-                    expected_status='pending',
-                    status='cancelled',
-                    finished_at=utc_now(),
-                    exit_code=-15,
-                    summary=msg,
-                    error_code='workspace_quarantined',
-                    error_message=msg,
-                ):
-                    self._publish_task(tid)
+                self._cancel_quarantined(tid, quarantined)
                 continue
             try:
                 created = dt.datetime.fromisoformat(row['created_at'])
                 if created.tzinfo is None:
                     created = created.replace(tzinfo=dt.timezone.utc)
-                if (now_utc - created).total_seconds() > queue_ttl:
-                    msg = '任务排队超时，已自动取消。'
-                    if self.db.update(
-                        tid,
-                        expected_status='pending',
-                        status='cancelled',
-                        finished_at=utc_now(),
-                        exit_code=-15,
-                        summary=msg,
-                        error_code='queue_ttl_expired',
-                        error_message=msg,
-                    ):
-                        self._publish_task(tid)
-                    continue
             except (ValueError, TypeError):
-                pass
+                created = now_utc
+            if (now_utc - created).total_seconds() > queue_ttl:
+                self._cancel_pending(tid, 'queue_ttl_expired', '任务排队超时，已自动取消。')
+                continue
             with self._lock:
-                if self.is_stopping():
-                    break
-                if len(self._active) >= self.cfg['max_workers']:
+                if self.is_stopping() or len(self._active) >= self.cfg['max_workers']:
                     break
                 if any(workspaces_conflict(row['workspace_key'], info['workspace_key']) for info in self._active.values()):
                     continue
-                self._active[tid] = {
-                    'workspace_key': row['workspace_key'], 'cwd': row['cwd'], 'channel_dir': row['channel_dir'],
-                    'cancelled': False, 'proc': None, 'job': None,
-                }
-                marked_running = False
-                try:
-                    marked_running = self.db.update(tid, expected_status='pending', status='running', started_at=utc_now())
-                    if not marked_running:
-                        self._active.pop(tid, None)
-                        continue
-                    t = threading.Thread(target=self._execute_task, args=(row,), name=f'gemini-exec-{tid}', daemon=True)
-                    self._threads[tid] = t
-                    t.start()
-                except Exception:
-                    self._active.pop(tid, None)
-                    self._threads.pop(tid, None)
-                    if marked_running:
-                        with suppress(Exception):
-                            self.db.update(tid, expected_status='running', status='pending', started_at='')
-                    raise
-                launched = True
+                # The previous owner may have quarantined this workspace before leaving _active.
+                quarantined = self._find_quarantine(row['workspace_key'])
+                if quarantined is None:
+                    if self._start_pending_locked(row):
+                        launched = True
+                    continue
+            self._cancel_quarantined(tid, quarantined)
         return launched
 
     def _prune_old(self) -> None:

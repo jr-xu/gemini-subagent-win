@@ -1047,8 +1047,235 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                     self.assertEqual(Path(data['executable']), expected / 'python.exe')
                     self.assertEqual(data['argv'], ['probe'])
 
+    def test_worker_rechecks_quarantine_after_previous_owner_exits(self):
+        bw = self._new_worker()
+        row = make_task_row(self.bus, self.proj_a, 'queued')
+        bw.db.insert(row)
+        bw._active['previous'] = {'workspace_key': row['workspace_key']}
+        find = bw._find_quarantine
+
+        def finish_previous(key):
+            result = find(key)
+            if 'previous' in bw._active:
+                bw._quarantine_workspace(key, row['cwd'], 'previous', 'exit unconfirmed')
+                with bw._lock:
+                    bw._active.pop('previous')
+            return result
+
+        with (
+            mock.patch.object(bw, '_find_quarantine', side_effect=finish_previous),
+            mock.patch.object(worker_mod.threading, 'Thread') as thread,
+        ):
+            self.assertFalse(bw._schedule_pending())
+            thread.assert_not_called()
+        self.assertEqual(bw.db.get('queued')['error_code'], 'workspace_quarantined')
+
+    def test_worker_same_tick_config_replacement_filters_state_and_reloads(self):
+        bw = self._new_worker()
+        config = cfg_mod.CONFIG_FILE
+        cfg_mod.save_config({'attached_projects': [str(self.proj_a)]})
+        bw._reload_channels()
+        before = config.lstat()
+        other = config.with_suffix('.new')
+        other.write_bytes(config.read_bytes().replace(b'proj_a', b'proj_b'))
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        other.replace(config)
+        after = config.lstat()
+        self.assertEqual((before.st_mtime_ns, before.st_size), (after.st_mtime_ns, after.st_size))
+        self.assertNotEqual(before.st_ino, after.st_ino)
+        old_state = self.proj_a / cfg_mod.CHANNEL_SUBDIR / 'state.json'
+        old_state.unlink(missing_ok=True)
+        bw._publish_state()
+        self.assertFalse(old_state.exists())
+        self.assertTrue(bw._reload_channels())
+        self.assertEqual(bw.cfg['attached_projects'], [str(self.proj_b)])
+
+    def test_worker_corrupt_config_does_not_trigger_repeated_refresh_or_publish(self):
+        bw = self._new_worker()
+        bw._poll_once()
+        cfg_mod.CONFIG_FILE.write_bytes(b'{')
+        with (
+            mock.patch.object(bw, 'refresh_environment') as refresh,
+            mock.patch.object(bw, '_publish_state') as publish,
+        ):
+            self.assertTrue(bw._poll_once())
+            self.assertTrue(bw.cfg.get('_config_error'))
+            bw._last_scan -= 2
+            bw._last_heartbeat = time.monotonic()
+            self.assertFalse(bw._poll_once())
+            refresh.assert_called_once()
+            publish.assert_called_once()
+            cfg_mod.save_config({'max_workers': 3})
+            self.assertTrue(bw._poll_once())
+            self.assertNotIn('_config_error', bw.cfg)
+            self.assertEqual((refresh.call_count, publish.call_count), (2, 2))
+
+    def test_worker_consumes_lone_surrogates_with_rejection(self):
+        bw = self._new_worker()
+        bw._reload_channels()
+        for i, payload in enumerate((
+            {'cmd': 'echo \ud800'}, {'engine': 'python', 'script': '\udfff'},
+            {'cmd': 'echo ok', 'env': {'KEY': '\ud800'}}, {'cmd': 'echo ok', 'env': {'\udfff': 'value'}},
+        )):
+            with self.subTest(i=i):
+                path = self.bus / 'in' / f'poison-{i}.json'
+                path.write_text(json.dumps({'cwd': str(self.proj_a), **payload}), encoding='ascii')
+                self.assertTrue(bw._ingest_request(self.bus, path))
+                self.assertFalse(path.exists())
+                self.assertIsNone(bw.db.get(path.stem))
+                self.assertEqual(cfg_mod.load_json(self.bus / 'out' / path.name)['error'], 'invalid_parameters')
+
+    def test_worker_refresh_ignores_junction_and_backs_off_on_unlink_failure(self):
+        bw = self._new_worker()
+        request = cfg_mod.REFRESH_ENV_FILE
+        self._mk_junction(request, self.proj_a)
+        with (
+            mock.patch.object(bw, 'refresh_environment') as refresh,
+            mock.patch.object(bw, '_publish_state'),
+            mock.patch.object(worker_mod, 'log_worker_error') as log,
+            mock.patch.object(worker_mod, 'safe_unlink_real_file', return_value=False) as unlink,
+        ):
+            self.assertFalse(bw._check_refresh_request())
+            refresh.assert_not_called()
+            unlink.assert_not_called()
+            request.rmdir()
+            request.touch()
+            bw._refresh_retry_at = 0
+            self.assertFalse(bw._check_refresh_request())
+            self.assertFalse(bw._check_refresh_request())
+            unlink.assert_called_once_with(request, expected_dir=self.state)
+            self.assertEqual(log.call_count, 2)
+
+    def test_worker_start_honors_coarse_stop_timestamp_and_token(self):
+        start = time.time_ns()
+        for age, target, keep in ((16, '', True), (100, '', False), (100, 'self', True), (0, 'old', False)):
+            with self.subTest(age=age, target=target):
+                bw = self._new_worker()
+                token = bw._instance_token if target == 'self' else target
+                cfg_mod.atomic_write(cfg_mod.STOP_FILE, {'target_token': token})
+                stamp = start - age * 1_000_000
+                os.utime(cfg_mod.STOP_FILE, ns=(stamp, stamp))
+                with (
+                    mock.patch.object(worker_mod.time, 'time_ns', return_value=start),
+                    mock.patch.object(bw, '_ensure_private_dirs_acl'),
+                    mock.patch.object(bw, '_loop', side_effect=lambda: self.assertEqual(bw.is_stopping(), keep)),
+                    mock.patch.object(worker_mod, 'safe_unlink_real_file', wraps=cfg_mod.safe_unlink_real_file) as unlink,
+                ):
+                    bw.run_forever()
+                for path in (cfg_mod.STOP_FILE, cfg_mod.PID_FILE):
+                    unlink.assert_any_call(path, expected_dir=self.state)
+                    self.assertFalse(path.exists())
+
+    def test_worker_stop_quarantines_outside_lock_with_memory_fallback(self):
+        bw = self._new_worker()
+        row = make_task_row(self.bus, self.proj_a, 'stuck')
+        bw._active['stuck'] = row
+        bw._threads['stuck'] = mock.Mock()
+        bw._threads['stuck'].is_alive.return_value = True
+
+        def db_failure(*args):
+            lock_free.append(not bw._lock.locked())
+            raise sqlite3.OperationalError('unavailable')
+
+        lock_free = []
+        bw._lock = threading.Lock()
+        with (
+            mock.patch.object(bw.db, 'quarantine', side_effect=db_failure),
+            mock.patch.object(bw, '_publish_state'),
+            mock.patch.object(worker_mod, 'log_worker_error'),
+            mock.patch.object(worker_mod, 'terminate_tree'),
+            mock.patch.object(worker_mod.time, 'sleep'),
+        ):
+            bw.stop(timeout=0)
+        self.assertTrue(lock_free and all(lock_free))
+        self.assertEqual(bw._find_quarantine(row['workspace_key'])['task_id'], 'stuck')
+
+    def test_cmd_start_reclaims_transient_lock_and_reaps_real_child(self):
+        child = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c', 'import sys; sys.stdin.read()'],
+            stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.addCleanup(child.wait, timeout=5)
+        self.addCleanup(child.stdin.close)
+        with (
+            mock.patch.object(cli, 'single_instance_lock', side_effect=[cli.BusBusy(), contextlib.nullcontext()]) as lock,
+            mock.patch.object(cli, 'worker_is_alive', side_effect=[
+                (False, {}), (True, {}), (False, {}), (True, {'pid': child.pid}),
+            ]),
+            mock.patch.object(cli, 'discover_pythonw', return_value=Path(sys.executable)),
+            mock.patch.object(cli.subprocess, 'Popen', return_value=child) as spawn,
+            mock.patch.object(cli, 'time', wraps=time) as clock,
+        ):
+            clock.sleep.return_value = None
+            rc, out, err = self._cli('start')
+        self.assertEqual(rc, 0, err)
+        self.assertIn(str(child.pid), out)
+        self.assertEqual(lock.call_count, 2)
+        spawn.assert_called_once()
+        child.stdin.close()
+        deadline = time.monotonic() + 5
+        while child.returncode is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(child.returncode, 0)
+
+    def test_detach_waits_for_state_and_checks_running_tasks_read_only(self):
+        channel = self.proj_a / cfg_mod.CHANNEL_SUBDIR
+        channel.mkdir()
+        state = self.bus / 'state.json'
+        args = ('detach', str(self.proj_a), '--remove-files')
+        cfg_mod.save_config({'attached_projects': [str(self.proj_a)]})
+        with (
+            mock.patch.object(cli, 'worker_is_alive', return_value=(True, {'pid': 123})),
+            mock.patch.object(cli, 'time') as clock,
+        ):
+            clock.monotonic.side_effect = [0.0, 3.0]
+            rc, _, err = self._cli(*args)
+        self.assertEqual(rc, 1)
+        self.assertIn('2.5 秒', err)
+        self.assertTrue(channel.is_dir())
+        with db_mod.BusDB(cfg_mod.DB_FILE) as db:
+            db.insert(make_task_row(channel, self.proj_a, 'active', status='running'))
+        cfg_mod.save_config({'attached_projects': [str(self.proj_a)]})
+        with (
+            mock.patch.object(cli, 'worker_is_alive', return_value=(True, {'pid': 123})),
+            mock.patch.object(cli, 'time', wraps=time) as clock,
+            mock.patch.object(cli, 'BusDB', wraps=db_mod.BusDB) as opened,
+        ):
+            clock.sleep.side_effect = lambda _: cfg_mod.atomic_write(state, {'attached_projects': []})
+            rc, _, err = self._cli(*args)
+            clock.sleep.assert_called_once()
+            opened.assert_called_once_with(cfg_mod.DB_FILE, read_only=True)
+        self.assertEqual(rc, 1)
+        self.assertIn('正在运行', err)
+        self.assertTrue(channel.is_dir())
+        cfg_mod.save_config({'attached_projects': [str(self.proj_b)]})
+        other = self.proj_b / cfg_mod.CHANNEL_SUBDIR
+        other.mkdir()
+        self.assertEqual(self._cli('detach', str(self.proj_b), '--remove-files')[0], 0)
+        self.assertFalse(other.exists())
+
+    def test_clean_dry_run_refuses_service_log_below_junction(self):
+        link = self.tmp / 'alias'
+        self._mk_junction(link, self.proj_a)
+        logs = self.proj_a / 'logs'
+        logs.mkdir()
+        (logs / 'worker.log').write_bytes(b'keep')
+        with mock.patch.object(cli, 'WORKER_LOG', link / 'logs' / 'worker.log'):
+            rc, out, err = self._cli('clean', '--dry-run', '--service-logs')
+        self.assertEqual(rc, 1)
+        self.assertIn('祖先', err)
+        self.assertNotIn('worker.log', out)
+
+    def test_dock_status_borrow_hint_takes_priority(self):
+        svc = mock.Mock()
+        svc.dock_info.return_value = dict(alive=True, iconic=True, has_doc=False, borrow_in_progress=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli._run_dock_action(svc, None, 'status', False), 0)
+        self.assertIn('借用', out.getvalue())
+        self.assertNotIn('最小化或加载中', out.getvalue())
+
     def test_cmd_start_job_breakaway(self):
-        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         first = flags | subprocess.CREATE_BREAKAWAY_FROM_JOB
         denied = PermissionError('breakaway denied')
         denied.winerror = 5

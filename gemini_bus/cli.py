@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 from . import __version__
@@ -138,6 +139,34 @@ def _cleanup_stopped_state_files() -> None:
         pass
 
 
+_POPEN_TYPE = subprocess.Popen
+_START_HINT = '请查看 state/worker.log 或运行 gemini-bus.cmd doctor。'
+
+
+def _claim_worker_start(stale_pid: int | None, stale_token: str | None) -> int | None:
+    """Clear a stale PID under lock, or return the PID of a concurrent worker."""
+    deadline = None
+    while True:
+        try:
+            with single_instance_lock(exclusive=True, retry_timeout=0.0):
+                safe_unlink_real_file(PID_FILE, expected_dir=STATE_DIR)
+                return None
+        except BusBusy:
+            if deadline is None:
+                deadline = time.monotonic() + 5.0
+        while True:
+            alive, meta, lock_err = _probe_worker_alive()
+            if lock_err:
+                raise OSError(lock_err)
+            if alive and _has_valid_pid(meta) and (meta['pid'], meta.get('token')) != (stale_pid, stale_token):
+                return meta['pid']
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'后台启动超时，5 秒内未就绪。{_START_HINT}')
+            time.sleep(0.05)
+            if not alive:
+                break
+
+
 def cmd_start(args) -> int:
     alive, meta, lock_err = _probe_worker_alive()
     if lock_err:
@@ -159,44 +188,22 @@ def cmd_start(args) -> int:
         return 0
     stale_pid = meta.get('pid') if _has_valid_pid(meta) else None
     stale_token = meta.get('token') if isinstance(meta, dict) else None
-    concurrent_started = False
     try:
         ensure_real_dir(STATE_DIR)
         sync_channel(CENTRAL_BUS_DIR)
-        try:
-            with single_instance_lock(exclusive=True, retry_timeout=0.0):
-                safe_unlink_real_file(PID_FILE, expected_dir=STATE_DIR)
-        except BusBusy:
-            concurrent_started = True
+        concurrent_pid = _claim_worker_start(stale_pid, stale_token)
     except (OSError, ValueError) as exc:
         print(f'后台启动失败：{exc}', file=sys.stderr)
         return 1
-    hint = '请查看 state/worker.log 或运行 gemini-bus.cmd doctor。'
-    if concurrent_started:
-        deadline = time.monotonic() + 5.0
-        while True:
-            alive, meta, lock_err = _probe_worker_alive()
-            if lock_err:
-                print(f'后台启动失败：{lock_err}', file=sys.stderr)
-                return 1
-            if alive and _has_valid_pid(meta) and not (
-                stale_pid is not None and meta.get('pid') == stale_pid and meta.get('token') == stale_token
-            ):
-                print(f"后台已在运行 (PID={meta.get('pid', '?')})。")
-                return 0
-            if not alive:
-                print(f'后台启动失败，并发启动实例已退出。{hint}', file=sys.stderr)
-                return 1
-            if time.monotonic() >= deadline:
-                print(f'后台启动超时，5 秒内未就绪。{hint}', file=sys.stderr)
-                return 1
-            time.sleep(0.05)
+    if concurrent_pid is not None:
+        print(f'后台已在运行 (PID={concurrent_pid})。')
+        return 0
     pyw = discover_pythonw()
     if pyw is None:
         print('错误：未找到可用的 Python 运行时。', file=sys.stderr)
         return 1
     entry = APP_ROOT / 'gemini_bus' / 'run.py'
-    flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | subprocess.CREATE_NO_WINDOW
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
     for creationflags in (flags | breakaway, flags):
         try:
@@ -213,9 +220,17 @@ def cmd_start(args) -> int:
         except OSError as exc:
             if getattr(exc, 'winerror', None) == 5 and creationflags != flags:
                 continue
-            print(f'后台启动失败：{exc}。{hint}', file=sys.stderr)
+            print(f'后台启动失败：{exc}。{_START_HINT}', file=sys.stderr)
             return 1
 
+    try:
+        return _await_worker_start(proc, stale_pid, stale_token)
+    finally:
+        if isinstance(proc, _POPEN_TYPE) and proc.returncode is None:
+            threading.Thread(target=proc.wait, name='gemini-worker-wait', daemon=True).start()
+
+
+def _await_worker_start(proc: subprocess.Popen, stale_pid: int | None, stale_token: str | None) -> int:
     child_pid = getattr(proc, 'pid', None)
 
     def _is_fresh_meta(cand: dict, *, child_exited: bool) -> bool:
@@ -249,10 +264,10 @@ def cmd_start(args) -> int:
             if alive and _is_fresh_meta(meta, child_exited=True):
                 break
             if not alive:
-                print(f'后台启动失败，子进程已退出（退出码 {rc}）。{hint}', file=sys.stderr)
+                print(f'后台启动失败，子进程已退出（退出码 {rc}）。{_START_HINT}', file=sys.stderr)
                 return 1
         if time.monotonic() >= deadline:
-            print(f'后台启动超时，5 秒内未就绪。{hint}', file=sys.stderr)
+            print(f'后台启动超时，5 秒内未就绪。{_START_HINT}', file=sys.stderr)
             return 1
         time.sleep(0.1)
     print(f"gemini-subagent-win 后台已启动 (PID={meta.get('pid', '?')})。")
@@ -379,6 +394,40 @@ def _safe_remove_channel_dir(project_dir: Path, channel_dir: Path) -> bool:
     return safe_remove_real_dir(channel_dir)
 
 
+def _removal_path(raw: str) -> Path:
+    # Keep junctions visible to the component-by-component lstat checks.
+    return Path(os.path.abspath(_strip_extended_prefix(raw)))
+
+
+def _wait_for_detach(project_dir: Path) -> bool:
+    deadline = time.monotonic() + 2.5
+    while True:
+        alive, _, lock_err = _probe_worker_alive()
+        if lock_err:
+            raise OSError(f'取消挂载已生效，但检查后台状态失败，已拒绝清理目录: {lock_err}')
+        if not alive:
+            return True
+        with suppress(OSError, ValueError, TypeError, RecursionError):
+            state = load_json(CENTRAL_BUS_DIR / 'state.json')
+            projects = state.get('attached_projects') if isinstance(state, dict) else None
+            if isinstance(projects, list) and not any(
+                not isinstance(p, str) or _removal_path(p) == project_dir for p in projects
+            ):
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _channel_has_running_task(channel: Path) -> bool:
+    try:
+        DB_FILE.lstat()
+    except FileNotFoundError:
+        return False
+    with BusDB(DB_FILE, read_only=True) as db:
+        return any(_removal_path(row['channel_dir']) == channel for row in db.by_status('running'))
+
+
 def cmd_detach(args) -> int:
     remove_files = getattr(args, 'remove_files', False)
     if not os.path.lexists(CONFIG_FILE):
@@ -387,8 +436,7 @@ def cmd_detach(args) -> int:
 
     def project_path(raw: str) -> Path:
         if remove_files:
-            # Keep junctions visible to the component-by-component lstat checks.
-            return Path(os.path.abspath(_strip_extended_prefix(raw)))
+            return _removal_path(raw)
         return Path(_strip_extended_prefix(Path(raw).resolve(strict=False)))
 
     try:
@@ -420,29 +468,7 @@ def cmd_detach(args) -> int:
             print(f'已从监听列表移除: {args.dir}')
         if remove_files:
             ch = project_dir / CHANNEL_SUBDIR
-            worker_detached = False
-            deadline = time.monotonic() + 2.5
-            while True:
-                alive, _, lock_err = _probe_worker_alive()
-                if lock_err:
-                    print(f'取消挂载已生效，但检查后台状态失败，已拒绝清理目录: {lock_err}', file=sys.stderr)
-                    return 1
-                if not alive:
-                    worker_detached = True
-                    break
-                state_file = CENTRAL_BUS_DIR / 'state.json'
-                if not os.path.lexists(state_file):
-                    worker_detached = True
-                    break
-                with suppress(Exception):
-                    state = load_json(state_file)
-                    if not any(project_path(p) == project_dir for p in state.get('attached_projects') or []):
-                        worker_detached = True
-                        break
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.05)
-            if not worker_detached:
+            if not _wait_for_detach(project_dir):
                 print(
                     f'后台在 2.5 秒内尚未确认摘除通道，已拒绝清理目录 {ch}（请稍后重试或先停止后台）。',
                     file=sys.stderr,
@@ -456,9 +482,12 @@ def cmd_detach(args) -> int:
                 if any(project_path(p) == project_dir for p in latest_cfg.get('attached_projects') or []):
                     print(f'检测到目录已被并发重新挂载，已拒绝清理目录: {ch}', file=sys.stderr)
                     return 1
+                if _channel_has_running_task(ch):
+                    print(f'通道仍有正在运行的任务，已拒绝清理目录: {ch}', file=sys.stderr)
+                    return 1
                 if _safe_remove_channel_dir(project_dir, ch):
                     print(f'已清理目录: {ch}')
-    except (BusBusy, OSError, ValueError) as exc:
+    except (BusBusy, OSError, ValueError, sqlite3.Error) as exc:
         print(f'取消挂载失败：{exc}', file=sys.stderr)
         return 1
     return 0
@@ -1064,29 +1093,35 @@ def cmd_clean(args) -> int:
         print(f'已清理 {records}，已删除 {removed_dirs}/{len(handoff_dirs)} 个 Dock 交接目录。')
 
     if service_logs:
-        try:
-            with nullcontext() if dry else single_instance_lock(retry_timeout=0.0):
-                for log_p in (WORKER_LOG, WORKER_LOG.with_name(WORKER_LOG.name + '.1')):
-                    if not _is_real_dir(log_p.parent) or not os.path.lexists(log_p):
-                        continue
-                    st = log_p.lstat()
-                    if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
-                        continue
-                    sz = st.st_size
-                    if dry:
-                        print(f'[dry-run] 服务日志 {log_p.name}: 当前 {sz} B -> 保留上限 {max_b} B')
-                    elif log_p.name.endswith('.1') and max_b == 0:
-                        if safe_unlink_real_file(log_p, expected_dir=WORKER_LOG.parent):
-                            print(f'已删除轮转日志 {log_p.name} ({sz} B)。')
-                    else:
-                        before, after = _truncate_log_in_place(log_p, max_b, expected_st=st)
-                        print(f'已截断服务日志 {log_p.name}: {before} B -> {after} B。')
-        except BusBusy:
-            print('后台正在运行，请先执行 gemini-bus.cmd stop 后再清理服务日志。', file=sys.stderr)
-            return 1
-        except (OSError, ValueError) as exc:
-            print(f'清理服务日志失败：{exc}', file=sys.stderr)
-            return 1
+        return _clean_service_logs(dry, max_b)
+    return 0
+
+
+def _clean_service_logs(dry: bool, max_b: int) -> int:
+    try:
+        with nullcontext() if dry else single_instance_lock(retry_timeout=0.0):
+            assert_real_dir_ancestors(WORKER_LOG.parent)
+            for log_p in (WORKER_LOG, WORKER_LOG.with_name(WORKER_LOG.name + '.1')):
+                if not _is_real_dir(log_p.parent) or not os.path.lexists(log_p):
+                    continue
+                st = log_p.lstat()
+                if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                    continue
+                sz = st.st_size
+                if dry:
+                    print(f'[dry-run] 服务日志 {log_p.name}: 当前 {sz} B -> 保留上限 {max_b} B')
+                elif log_p.name.endswith('.1') and max_b == 0:
+                    if safe_unlink_real_file(log_p, expected_dir=WORKER_LOG.parent):
+                        print(f'已删除轮转日志 {log_p.name} ({sz} B)。')
+                else:
+                    before, after = _truncate_log_in_place(log_p, max_b, expected_st=st)
+                    print(f'已截断服务日志 {log_p.name}: {before} B -> {after} B。')
+    except BusBusy:
+        print('后台正在运行，请先执行 gemini-bus.cmd stop 后再清理服务日志。', file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(f'清理服务日志失败：{exc}', file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1204,116 +1239,161 @@ def cmd_dock(args) -> int:
         return _emit_dock_error(as_json, 'dock_error', 'Dock 执行失败', exc)
 
 
-def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
-    if action == 'status':
-        res = svc.dock_info()
-        if as_json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif not res.get('ok', True):
-            print(f"读取 Gemini Dock 状态失败: {res.get('error_message') or res.get('error_code') or 'unknown'}", file=sys.stderr)
-            return 1
-        else:
-            print(
-                f"alive={res.get('alive', False)} pid={res.get('pid') or '-'} logged_in={res.get('logged_in', False)} "
-                f"needs_login={res.get('needs_login', False)} needs_approval={res.get('needs_approval', False)} "
-                f"busy={res.get('busy', False)}"
-            )
-            print(f"  gemini_exe      : {res.get('gemini_exe') or '未检测到'}")
-            print(f"  bus_worker_alive: {res.get('bus_worker_alive', False)}")
-            _print_mounted_folders(res.get('mounted_folders') or [])
-            print(f"  ui_mode         : {res.get('ui_mode') or '-'}")
-            print(f"  active_task_ids : {', '.join(res.get('active_task_ids') or []) or '-'}")
-            print(f"  current_model   : {res.get('current_model') or '-'}")
-            print(f"  default_model   : {res.get('default_model') or 'neon'}")
-            if res.get('default_task_timeout') is not None:
-                print(f"  default_task_timeout: {res.get('default_task_timeout')}")
-            if res.get('url'):
-                print(f"  url             : {res.get('url')}")
-            if res.get('conversation_id'):
-                print(f"  conversation_id : {res.get('conversation_id')}")
-            if res.get('alive') and (res.get('iconic') or res.get('has_doc') is False):
-                print('  提示：Gemini 窗口当前处于最小化或加载中，暂未读取登录态，请展开窗口后再检查。')
-            if res.get('needs_login'):
-                print(f"  login_hint      : {_login_hint(res)}")
-        return 0 if res.get('ok', True) else 1
+def _dock_window_unavailable(res: dict) -> bool:
+    return bool(
+        res.get('alive') and not res.get('borrow_in_progress')
+        and (res.get('iconic') or res.get('has_doc') is False)
+    )
 
-    if action == 'diagnose-uia':
-        res = svc.diagnose_uia()
-        if as_json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif not res.get('ok'):
+
+def _dock_status(res: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif not res.get('ok', True):
+        print(f"读取 Gemini Dock 状态失败: {res.get('error_message') or res.get('error_code') or 'unknown'}", file=sys.stderr)
+        return 1
+    else:
+        print(
+            f"alive={res.get('alive', False)} pid={res.get('pid') or '-'} logged_in={res.get('logged_in', False)} "
+            f"needs_login={res.get('needs_login', False)} needs_approval={res.get('needs_approval', False)} "
+            f"busy={res.get('busy', False)}"
+        )
+        print(f"  gemini_exe      : {res.get('gemini_exe') or '未检测到'}")
+        print(f"  bus_worker_alive: {res.get('bus_worker_alive', False)}")
+        _print_mounted_folders(res.get('mounted_folders') or [])
+        print(f"  ui_mode         : {res.get('ui_mode') or '-'}")
+        print(f"  active_task_ids : {', '.join(res.get('active_task_ids') or []) or '-'}")
+        print(f"  current_model   : {res.get('current_model') or '-'}")
+        print(f"  default_model   : {res.get('default_model') or 'neon'}")
+        if res.get('default_task_timeout') is not None:
+            print(f"  default_task_timeout: {res.get('default_task_timeout')}")
+        if res.get('url'):
+            print(f"  url             : {res.get('url')}")
+        if res.get('conversation_id'):
+            print(f"  conversation_id : {res.get('conversation_id')}")
+        if res.get('borrow_in_progress'):
+            print('  提示：Gemini 窗口正被其他任务借用，请待借用结束后再检查登录态。')
+        elif _dock_window_unavailable(res):
+            print('  提示：Gemini 窗口当前处于最小化或加载中，暂未读取登录态，请展开窗口后再检查。')
+        if res.get('needs_login'):
+            print(f"  login_hint      : {_login_hint(res)}")
+    return 0 if res.get('ok', True) else 1
+
+
+def _dock_diagnosis(res: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif not res.get('ok'):
+        print(
+            f"Gemini UIA 诊断失败: {res.get('error_message') or res.get('error_code') or 'unknown'}",
+            file=sys.stderr,
+        )
+        return 1
+    else:
+        print(
+            f"alive={res.get('alive', False)} pid={res.get('pid') or '-'} has_doc={res.get('has_doc', False)} "
+            f"logged_in={res.get('logged_in', False)} needs_login={res.get('needs_login', False)} "
+            f"needs_approval={res.get('needs_approval', False)}"
+        )
+        if res.get('borrow_in_progress'):
+            print(f"  borrow_in_progress: True ({res.get('message') or '窗口正被其他任务借用'})")
+        print(f"  window_visible  : {res.get('window_visible', False)}  iconic={res.get('iconic', False)}")
+        print(f"  ui_mode         : {res.get('ui_mode') or '-'}  model_label={res.get('model_label') or '-'}")
+        if res.get('url'):
+            print(f"  url             : {res.get('url')}")
+        docs = res.get('doc_candidates') or []
+        print(f'  doc_candidates  : {len(docs)}')
+        for item in docs:
+            if isinstance(item, dict):
+                print(
+                    f"    - score={item.get('score')} offscreen={item.get('offscreen')} "
+                    f"bounds={item.get('has_valid_bounds')} kind={item.get('url_kind') or '-'}"
+                )
+        landmarks = res.get('landmarks') or {}
+        if isinstance(landmarks, dict) and landmarks:
+            print('  landmarks:')
+            for name, info in landmarks.items():
+                if isinstance(info, dict):
+                    print(f"    - {name:18s}: found={bool(info.get('found'))} count={info.get('count', 0)}")
+        if _dock_window_unavailable(res):
+            print('  提示：Gemini 窗口当前处于最小化或加载中，暂未读取文档地标，请展开窗口后再诊断。')
+        if res.get('needs_login'):
+            print(f"  login_hint      : {_login_hint(res)}")
+    return 0 if res.get('ok') else 1
+
+
+def _dock_smoke(res: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"ok={res.get('ok', False)} alive={res.get('alive', False)} pid={res.get('pid') or '-'} "
+            f"logged_in={res.get('logged_in', False)} has_doc={res.get('has_doc', False)} "
+            f"borrow_in_progress={res.get('borrow_in_progress', False)} elapsed_ms={res.get('elapsed_ms', 0)}"
+        )
+        print(
+            f"  bus_worker_alive: {res.get('bus_worker_alive', False)}  "
+            f"ui_mode={res.get('ui_mode') or '-'}  current_model={res.get('current_model') or '-'}"
+        )
+        checks = res.get('checks') or {}
+        if isinstance(checks, dict):
+            for name, item in checks.items():
+                if not isinstance(item, dict):
+                    continue
+                if item.get('skipped'):
+                    status = f"SKIP ({item.get('reason') or 'skipped'})"
+                elif item.get('ok'):
+                    status = 'OK'
+                else:
+                    status = f"FAIL ({item.get('error_code') or 'failed'})"
+                print(f'  check[{name:15s}]: {status}')
+        for warning in res.get('warnings') or []:
+            print(f'  ! {warning}')
+        if not res.get('ok') and (res.get('error_message') or res.get('error_code')):
             print(
-                f"Gemini UIA 诊断失败: {res.get('error_message') or res.get('error_code') or 'unknown'}",
+                f"Gemini Dock 冒烟检查失败: {res.get('error_message') or res.get('error_code')}",
                 file=sys.stderr,
             )
-            return 1
-        else:
-            print(
-                f"alive={res.get('alive', False)} pid={res.get('pid') or '-'} has_doc={res.get('has_doc', False)} "
-                f"logged_in={res.get('logged_in', False)} needs_login={res.get('needs_login', False)} "
-                f"needs_approval={res.get('needs_approval', False)}"
-            )
-            if res.get('borrow_in_progress'):
-                print(f"  borrow_in_progress: True ({res.get('message') or '窗口正被其他任务借用'})")
-            print(f"  window_visible  : {res.get('window_visible', False)}  iconic={res.get('iconic', False)}")
-            print(f"  ui_mode         : {res.get('ui_mode') or '-'}  model_label={res.get('model_label') or '-'}")
-            if res.get('url'):
-                print(f"  url             : {res.get('url')}")
-            docs = res.get('doc_candidates') or []
-            print(f'  doc_candidates  : {len(docs)}')
-            for item in docs:
-                if isinstance(item, dict):
-                    print(
-                        f"    - score={item.get('score')} offscreen={item.get('offscreen')} "
-                        f"bounds={item.get('has_valid_bounds')} kind={item.get('url_kind') or '-'}"
-                    )
-            landmarks = res.get('landmarks') or {}
-            if isinstance(landmarks, dict) and landmarks:
-                print('  landmarks:')
-                for name, info in landmarks.items():
-                    if isinstance(info, dict):
-                        print(f"    - {name:18s}: found={bool(info.get('found'))} count={info.get('count', 0)}")
-            if res.get('alive') and not res.get('borrow_in_progress') and (res.get('iconic') or res.get('has_doc') is False):
-                print('  提示：Gemini 窗口当前处于最小化或加载中，暂未读取文档地标，请展开窗口后再诊断。')
-            if res.get('needs_login'):
-                print(f"  login_hint      : {_login_hint(res)}")
-        return 0 if res.get('ok') else 1
+    return 0 if res.get('ok') else 1
 
-    if action == 'smoke':
-        res = svc.smoke_check(test_cloak=bool(getattr(args, 'test_cloak', False)))
+
+def _dock_cancel(svc, args, as_json: bool) -> int:
+    task_id = args.task_id.strip()
+    if not task_id:
+        active = svc.db.list_active_dock_tasks(include_unconfirmed_cancelled=True)
+        ids = [row['task_id'] for row in active]
+        message = ('请指定任务 ID，执行 gemini-bus.cmd dock cancel <task_id>。' if ids
+                   else '当前没有活动的 Dock 任务。')
         if as_json:
+            res = {'ok': not ids, 'cancelled': False, 'active_task_ids': ids,
+                   'status': 'task_id_required' if ids else 'idle'}
+            if ids:
+                res.update(error_code='task_id_required', error_message=message)
+            else:
+                res['message'] = message
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
-            print(
-                f"ok={res.get('ok', False)} alive={res.get('alive', False)} pid={res.get('pid') or '-'} "
-                f"logged_in={res.get('logged_in', False)} has_doc={res.get('has_doc', False)} "
-                f"borrow_in_progress={res.get('borrow_in_progress', False)} elapsed_ms={res.get('elapsed_ms', 0)}"
-            )
-            print(
-                f"  bus_worker_alive: {res.get('bus_worker_alive', False)}  "
-                f"ui_mode={res.get('ui_mode') or '-'}  current_model={res.get('current_model') or '-'}"
-            )
-            checks = res.get('checks') or {}
-            if isinstance(checks, dict):
-                for name, item in checks.items():
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get('skipped'):
-                        status = f"SKIP ({item.get('reason') or 'skipped'})"
-                    elif item.get('ok'):
-                        status = 'OK'
-                    else:
-                        status = f"FAIL ({item.get('error_code') or 'failed'})"
-                    print(f'  check[{name:15s}]: {status}')
-            for warning in res.get('warnings') or []:
-                print(f'  ! {warning}')
-            if not res.get('ok') and (res.get('error_message') or res.get('error_code')):
-                print(
-                    f"Gemini Dock 冒烟检查失败: {res.get('error_message') or res.get('error_code')}",
-                    file=sys.stderr,
-                )
-        return 0 if res.get('ok') else 1
+            for row in active:
+                print(f"  {row['task_id']}  {row['status']}  {row['cwd']}")
+            print(message)
+        return int(bool(ids))
+    res = svc.cancel_task(task_id)
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"cancelled={res.get('cancelled')} status={res.get('status')} task_id={res.get('task_id') or '-'}")
+        if res.get('error_message'):
+            print(res['error_message'], file=sys.stderr)
+    return 0 if res.get('ok') else 1
 
+
+def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
+    if action == 'status':
+        return _dock_status(svc.dock_info(), as_json)
+    if action == 'diagnose-uia':
+        return _dock_diagnosis(svc.diagnose_uia(), as_json)
+    if action == 'smoke':
+        return _dock_smoke(svc.smoke_check(test_cloak=bool(getattr(args, 'test_cloak', False))), as_json)
     if action in ('run', 'followup', 'task-status'):
         if action == 'run':
             res = svc.run_task(
@@ -1365,34 +1445,7 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
         return 0
 
     if action == 'cancel':
-        task_id = args.task_id.strip()
-        if not task_id:
-            active = svc.db.list_active_dock_tasks(include_unconfirmed_cancelled=True)
-            ids = [row['task_id'] for row in active]
-            message = ('请指定任务 ID，执行 gemini-bus.cmd dock cancel <task_id>。' if ids
-                       else '当前没有活动的 Dock 任务。')
-            if as_json:
-                res = {'ok': not ids, 'cancelled': False, 'active_task_ids': ids,
-                       'status': 'task_id_required' if ids else 'idle'}
-                if ids:
-                    res.update(error_code='task_id_required', error_message=message)
-                else:
-                    res['message'] = message
-                print(json.dumps(res, ensure_ascii=False, indent=2))
-            else:
-                for row in active:
-                    print(f"  {row['task_id']}  {row['status']}  {row['cwd']}")
-                print(message)
-            return int(bool(ids))
-        res = svc.cancel_task(task_id)
-        if as_json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        else:
-            print(f"cancelled={res.get('cancelled')} status={res.get('status')} task_id={res.get('task_id') or '-'}")
-            if res.get('error_message'):
-                print(res['error_message'], file=sys.stderr)
-        return 0 if res.get('ok') else 1
-
+        return _dock_cancel(svc, args, as_json)
     print(f'未知 dock 子命令: {action}', file=sys.stderr)
     return 1
 
