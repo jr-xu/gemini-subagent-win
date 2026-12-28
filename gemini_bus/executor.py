@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -21,7 +20,6 @@ from .config import (
     _check_reparse_targets_safe,
     _is_local_drive_path,
     _is_project_bin,
-    _is_real_dir,
     _is_store_stub,
     _is_unsafe_reparse_target,
     _strip_extended_prefix,
@@ -473,7 +471,11 @@ def _is_trusted_exe(path: Path, cwd_real: Path | None, *, python: bool = False) 
         return False
     if 'plugin_cli_shims' in str(target).casefold() or _is_project_bin(target.parent):
         return False
-    if python and (_is_store_stub(norm) or _is_store_stub(target)):
+    if python and (
+        not _config_mod._PYTHON_EXE_RE.fullmatch(norm.name)
+        or not _config_mod._PYTHON_EXE_RE.fullmatch(target.name)
+        or _is_store_stub(norm) or _is_store_stub(target)
+    ):
         return False
     return not _is_inside_cwd(target, cwd_real)
 
@@ -532,7 +534,7 @@ def _project_python(cwd: Path, cwd_real: Path | None) -> Path | None:
                 if (
                     stat.S_ISREG(info.st_mode)
                     and not is_name_surrogate_reparse(info)
-                    and py.resolve(strict=True).is_relative_to(cwd_real)
+                    and Path(_strip_extended_prefix(py.resolve(strict=True))).is_relative_to(cwd_real)
                 ):
                     return py
     return None
@@ -582,7 +584,9 @@ def build_argv(
         if py is None:
             py = discover_python()
             if not py or not _is_trusted_exe(py, cwd_real, python=True):
-                py = _find_trusted_exe('python.exe', trusted_dirs, cwd_real) or Path(sys.executable)
+                py = _find_trusted_exe('python.exe', trusted_dirs, cwd_real)
+        if py is None:
+            raise ValueError('未找到受信任的 python.exe 解释器')
         return [str(py), '-B', '-X', 'utf8', str(temp_script)], env
     if engine == 'node':
         return [_resolve_trusted_node(trusted_dirs, cwd_real), str(temp_script)], env
@@ -615,8 +619,16 @@ def _open_safe_log_file(log_path: Path, *, require_existing_channel: bool = Fals
     channel_dir = log_path.parent.parent
     with ExitStack() as pins:
         if require_existing_channel:
-            if not _is_real_dir(channel_dir) or not pin_dir_handles((channel_dir,), pins):
-                raise ChannelRemovedError(f'项目通道目录已移除: {channel_dir}')
+            try:
+                info = channel_dir.lstat()
+                if (
+                    is_name_surrogate_reparse(info)
+                    or not stat.S_ISDIR(info.st_mode)
+                    or not pin_dir_handles((channel_dir,), pins)
+                ):
+                    raise ValueError(f'拒绝写入重解析点或非目录: {channel_dir}')
+            except FileNotFoundError as exc:
+                raise ChannelRemovedError(f'项目通道目录已移除: {channel_dir}') from exc
             ensure_real_dir(log_path.parent)
             if not pin_dir_handles((log_path.parent,), pins):
                 raise ValueError(f'拒绝写入重解析点或非目录: {log_path.parent}')

@@ -1511,6 +1511,38 @@ class TestPersistenceAndExecution(IsolatedBusTestCase):
                 self.assertIsNotNone(get('live'))
                 self.assertIsNotNone(get('last'))
 
+    def test_reap_avoids_write_transactions_for_idle_live_and_read_only(self):
+        with db.BusDB(cfg.DB_FILE) as database:
+            statements = []
+            database._conn.set_trace_callback(statements.append)
+            self.assertEqual(database.reap_stale_dock_tasks(), [])
+            database.create_dock_task({'task_id': 'active'}, owner_pid=123)
+            self.assertEqual(database.reap_stale_dock_tasks(is_pid_alive=lambda pid: True), [])
+            self.assertNotIn('BEGIN IMMEDIATE', statements)
+            self.assertTrue(any(sql.startswith('SELECT') for sql in statements))
+            with db.BusDB(cfg.DB_FILE, read_only=True) as reader, mock.patch.object(reader, '_tx') as tx:
+                self.assertEqual(reader.reap_stale_dock_tasks(is_pid_alive=lambda pid: False), [])
+                tx.assert_not_called()
+            self.assertEqual(database.get_dock_task('active')['status'], 'running')
+
+    def test_reap_rechecks_status_and_heartbeat_after_pid_probe(self):
+        with db.BusDB(cfg.DB_FILE) as database, db.BusDB(cfg.DB_FILE) as writer:
+            for pid, task in enumerate(('renewed', 'transition', 'expired'), start=1):
+                database.create_dock_task({'task_id': task}, owner_pid=pid, heartbeat_at='2000-01-01T00:00:00Z')
+
+            def probe(pid):
+                self.assertFalse(database._conn.in_transaction)
+                if pid == 1:
+                    self.assertTrue(writer.touch_dock_task_heartbeat('renewed'))
+                elif pid == 2:
+                    self.assertTrue(writer.update_dock_task('transition', status='cancelled'))
+                return True
+
+            row, = database.reap_stale_dock_tasks(is_pid_alive=probe)
+            self.assertEqual((row['task_id'], row['error_code']), ('expired', 'stale_lease_expired'))
+            self.assertEqual(database.get_dock_task('renewed')['status'], 'running')
+            self.assertEqual(database.get_dock_task('transition')['status'], 'cancelled')
+
     def test_reap_unfinished_cancelled_only_when_owner_exited(self):
         with db.BusDB(cfg.DB_FILE) as database:
             for tid, pid, finished in [('zombie', 1, ''), ('live', 2, ''), ('done', 1, cfg.utc_now())]:

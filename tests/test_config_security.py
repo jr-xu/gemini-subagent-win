@@ -103,6 +103,58 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertEqual(explicit, ['BUILTIN\\Users', 'SPOOF\\Users', 'Users'])
         self.assertTrue(cfg_mod._localized_privileged_names())
 
+    def test_trusted_installer_only_privileged_for_write_checks(self):
+        sid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        pyw = self.proj_a / 'pythonw.exe'
+        pyw.touch()
+        names = [r'NT SERVICE\TrustedInstaller', sid, r'Dienst\Installateur']
+
+        def lookup(system, ptr, name, size, domain, domain_size, use):
+            name.value, domain.value = 'Installateur', 'Dienst'
+            return True
+
+        def inspect(argv, **kwargs):
+            aces = '\n  '.join(f'{name}:(F)' for name in names)
+            return subprocess.CompletedProcess(argv, 0, f'{argv[1]} {aces}')
+
+        api = mock.Mock()
+        api.ConvertStringSidToSidW.side_effect = lambda value, ptr: value == sid
+        api.LookupAccountSidW.side_effect = lookup
+        with (
+            mock.patch.object(cfg_mod, '_win_dll', return_value=api),
+            mock.patch.object(cfg_mod, '_system32_exe', return_value=Path('icacls.exe')),
+            mock.patch.object(cfg_mod, '_win32_user_identity', return_value=('DOMAIN\\Me', 'S-1-5-21-1')),
+            mock.patch.object(subprocess, 'run', side_effect=inspect),
+        ):
+            self.assertTrue(self.real_check_startup_pythonw_acl(pyw)['ok'])
+            self.assertTrue(cfg_mod.check_app_root_acl(self.app)['ok'])
+            for directory in (self.state, self.bus):
+                self.assertEqual(cfg_mod._inspect_dir_acl(directory)[1], names)
+            names.append('Everyone')
+            self.assertFalse(self.real_check_startup_pythonw_acl(pyw)['ok'])
+
+    def test_version_dll_initialized_once_across_threads(self):
+        barrier = threading.Barrier(8)
+
+        def load():
+            barrier.wait(timeout=5)
+            return startup_mod._version_dll()
+
+        def make_dll(*args, **kwargs):
+            time.sleep(0.02)
+            return mock.Mock()
+
+        with (
+            mock.patch.object(startup_mod, '_VERSION_DLL', None),
+            mock.patch.object(ctypes, 'WinDLL', side_effect=make_dll) as loader,
+            ThreadPoolExecutor(max_workers=8) as pool,
+        ):
+            futures = [pool.submit(load) for _ in range(8)]
+            results = [f.result(timeout=5) for f in futures]
+            loader.assert_called_once_with('version', use_last_error=True)
+            self.assertTrue(all(dll is results[0] for dll in results))
+            self.assertIs(results[0].VerQueryValueW.restype, wintypes.BOOL)
+
     def test_f02_acl_flags_broad_writes(self):
         for ace in ('CodexSandboxUsers:(I)(OI)(CI)(M)', 'Everyone:(OI)(CI)(F)', 'BUILTIN\\Users:(W)'):
             with self.subTest(ace=ace), mock.patch.object(
@@ -147,6 +199,63 @@ class TestConfigSecurity(IsolatedBusTestCase):
             self.assertIn('/grant:r', tighten)
             self.assertEqual(result['ok'], recheck is clean)
             self.assertEqual(result['tightened'], recheck is clean)
+
+    def test_acl_directory_pinned_during_check_and_update(self):
+        moved = self.tmp / 'moved'
+        unsafe = subprocess.CompletedProcess([], 0, f'{self.state} Everyone:(M)')
+        clean = subprocess.CompletedProcess([], 0, f'{self.state} SYSTEM:(F)')
+
+        def tighten(directory, explicit, icacls):
+            with self.assertRaises(PermissionError):
+                directory.rename(moved)
+            return ''
+
+        with (
+            mock.patch.object(subprocess, 'run', side_effect=[unsafe, clean]),
+            mock.patch.object(cfg_mod, '_tighten_dir_acl', side_effect=tighten) as update,
+        ):
+            self.assertTrue(cfg_mod.ensure_private_dir_acl(self.state)['tightened'])
+            update.assert_called_once()
+        self.state.rename(moved)
+        moved.rename(self.state)
+        self._mk_junction(self.state / 'tmp', self.proj_b)
+        with (
+            mock.patch.object(subprocess, 'run', return_value=clean),
+            mock.patch.object(cfg_mod, '_tighten_dir_acl') as update,
+        ):
+            self.assertFalse(cfg_mod.ensure_private_dir_acl(self.state)['ok'])
+            update.assert_not_called()
+
+    def test_host_path_checks_both_project_components_and_resolved_location(self):
+        scripts = self.proj_a / '.venv/Scripts'
+        other = self.proj_a / 'venv/Scripts'
+        node = self.proj_a / 'node_modules/.bin'
+        for directory in (scripts, other, node):
+            directory.mkdir(parents=True)
+
+        def paths():
+            return cfg_mod.build_host_env(self.proj_a, registry_path=[])['PATH'].split(os.pathsep)
+
+        self.assertEqual(paths()[:3], list(map(str, (scripts, other, node))))
+        original = scripts.parent.with_name('original')
+        scripts.parent.rename(original)
+        self._mk_junction(scripts.parent, original)
+        node.rmdir()
+        self._mk_junction(node, self.proj_b)
+        entries = paths()
+        self.assertNotIn(str(scripts), entries)
+        self.assertNotIn(str(node), entries)
+        self.assertEqual(entries[0], str(other))
+        resolve = Path.resolve
+
+        def redirected(path, *, strict=False):
+            return self.proj_b if path == other else resolve(path, strict=strict)
+
+        with mock.patch.object(Path, 'resolve', redirected):
+            self.assertNotIn(str(other), paths())
+        other.rmdir()
+        other.touch()
+        self.assertNotIn(str(other), paths())
 
     def test_f06_tool_resolution_ignores_project_and_request_decoys(self):
         bins = [self.proj_a, self.proj_a / 'node_modules/.bin', self.proj_a / '.venv/Scripts']
@@ -648,6 +757,35 @@ class TestConfigSecurity(IsolatedBusTestCase):
         with contextlib.ExitStack() as stack:
             self.assertFalse(cfg_mod.pin_real_dir(self.tmp / 'redirect' / 'subdir', stack))
 
+    def test_pin_real_dir_retries_only_transient_sharing_errors(self):
+        kernel = cfg_mod._win_dll('kernel32')
+        create = kernel.CreateFileW
+        errors = [32, 33]
+
+        def locked(*args):
+            if errors:
+                ctypes.set_last_error(errors.pop(0))
+                return wintypes.HANDLE(-1).value
+            return create(*args)
+
+        with (
+            mock.patch.object(kernel, 'CreateFileW', side_effect=locked) as opened,
+            mock.patch.object(time, 'sleep') as sleep,
+            contextlib.ExitStack() as stack,
+        ):
+            self.assertTrue(cfg_mod.pin_real_dir(self.proj_a, stack))
+            self.assertEqual(opened.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            for err, attempts in ((32, 5), (2, 1), (5, 1)):
+                errors[:] = [err] * attempts
+                opened.reset_mock()
+                sleep.reset_mock()
+                with self.assertRaises(OSError) as failed:
+                    cfg_mod.pin_real_dir(self.proj_b, stack)
+                self.assertEqual(failed.exception.winerror, err)
+                self.assertEqual(opened.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+
     def test_pin_real_dir_and_handle_set_reject_junctions_and_release(self):
         real = self.tmp / 'real'
         real.mkdir()
@@ -692,7 +830,22 @@ class TestConfigSecurity(IsolatedBusTestCase):
                 self.assertEqual(path.exists(), path.name.startswith('link'))
             self.assertEqual(marker.read_text(encoding='ascii'), 'safe')
 
-    def test_f22_acl_remediation_includes_explicit_remove_g_sids_and_subdirs(self):
+    def test_startup_file_acl_distinguishes_orphan_sid_from_s_prefixed_account(self):
+        pyw = self.proj_a / 'pythonw.exe'
+        pyw.touch()
+        acl = f'{pyw} S-Operators:(M)\n  S-1-5-21-123:(W)'
+        with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, acl)):
+            report = startup_mod._check_file_write_acl(pyw)
+        self.assertFalse(report['ok'])
+        hint = report['remediation']
+        self.assertIn('/remove:g "S-Operators"', hint)
+        self.assertNotIn('/remove:g "*S-', hint)
+        self.assertIn('Set-Acl', hint)
+        self.assertIn('S-1-5-21-123', hint)
+        self.assertIn('/grant:r "*S-1-5-18:F"', hint)
+        self.assertNotIn('(OI)', hint)
+
+    def test_f22_acl_remediation_handles_orphan_sids_and_subdirs(self):
         acl_out = (
             f'{self.app} S-1-5-21-111-222-333:(OI)(CI)(M)\n'
             '  DESKTOP\\SandboxUser:(OI)(CI)(W)\n'
@@ -704,7 +857,9 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertFalse(report['ok'])
         self.assertEqual(explicit, ['S-1-5-21-111-222-333', 'DESKTOP\\SandboxUser'])
         rem = report['remediation']
-        self.assertIn('/remove:g "*S-1-5-21-111-222-333"', rem)
+        self.assertNotIn('/remove:g "*S-', rem)
+        self.assertIn('Set-Acl', rem)
+        self.assertIn('S-1-5-21-111-222-333', rem)
         self.assertIn('/remove:g "DESKTOP\\SandboxUser"', rem)
         self.assertNotIn('/remove:g "Everyone"', rem)
         _, current_sid = cfg_mod._win32_user_identity()
@@ -1361,7 +1516,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertIn(rm_root.absolute(), pinned_dirs)
         self.assertIn(rm_sub.absolute(), pinned_dirs)
 
-    def test_tighten_dir_acl_falls_back_to_win32_sddl_on_orphan_sid(self):
+    def test_tighten_dir_acl_uses_win32_sddl_on_orphan_sid(self):
         target = self.tmp / 'orphan_sid_dir'
         target.mkdir()
         _, sid = cfg_mod._win32_user_identity()
@@ -1370,16 +1525,15 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertEqual(cfg_mod._set_private_dir_dacl_win32(target, sid), '')
         self.assertTrue(cfg_mod.check_dir_acl(target, check_read=True)['ok'])
 
-        # When icacls /remove:g fails (e.g. Win32 1332 ERROR_NONE_MAPPED on an orphan SID),
-        # _tighten_dir_acl falls back to _set_private_dir_dacl_win32 and succeeds.
+        # Avoid icacls /remove:g altogether for unmapped SIDs (Win32 1332).
         icacls = cfg_mod._system32_exe('icacls.exe')
         self.assertIsNotNone(icacls)
-        fail_res = subprocess.CompletedProcess([], 1332, b'', b'No mapping between account names and security IDs')
         with (
-            mock.patch.object(cfg_mod.subprocess, 'run', return_value=fail_res),
+            mock.patch.object(cfg_mod.subprocess, 'run') as run,
             mock.patch.object(cfg_mod, '_set_private_dir_dacl_win32', wraps=cfg_mod._set_private_dir_dacl_win32) as sddl,
         ):
             err = cfg_mod._tighten_dir_acl(target, ['S-1-5-21-111-222-333-9999'], icacls)
+        run.assert_not_called()
         self.assertEqual(err, '')
         sddl.assert_called_once_with(target, sid)
         self.assertTrue(cfg_mod.check_dir_acl(target, check_read=True)['ok'])

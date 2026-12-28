@@ -6,6 +6,7 @@ from ctypes import wintypes
 import os
 from pathlib import Path
 import stat
+import threading
 import warnings
 
 try:
@@ -89,22 +90,11 @@ def _check_file_write_acl(target_file: Path) -> dict:
     explicit: dict[str, str] = {}
 
     def report() -> dict:
-        _, sid = _config_mod._win32_user_identity()
-        user_principal = f'*{sid}' if sid else '%USERNAME%'
-        parts = [f'icacls "{target}"', '/inheritance:r']
-        for name in explicit.values():
-            account = '*' + name if name.upper().startswith('S-') else name
-            parts.append(f'/remove:g "{account}"')
-        parts.extend((
-            f'/grant:r "{user_principal}:F"',
-            '/grant:r "*S-1-5-18:F"',
-            '/grant:r "*S-1-5-32-544:F"',
-        ))
         return {
             'ok': not warnings_list,
             'path': str(target),
             'warnings': warnings_list,
-            'remediation': ' '.join(parts),
+            'remediation': _config_mod._build_acl_remediation(target, explicit.values(), is_file=True),
         }
 
     try:
@@ -149,11 +139,16 @@ class _VS_FIXEDFILEINFO(ctypes.Structure):
 
 
 _VERSION_DLL = None
+_VERSION_DLL_LOCK = threading.Lock()
 
 
 def _version_dll():
     global _VERSION_DLL
-    if _VERSION_DLL is None and os.name == 'nt' and hasattr(ctypes, 'WinDLL'):
+    if _VERSION_DLL is not None or os.name != 'nt' or not hasattr(ctypes, 'WinDLL'):
+        return _VERSION_DLL
+    with _VERSION_DLL_LOCK:
+        if _VERSION_DLL is not None:
+            return _VERSION_DLL
         dll = ctypes.WinDLL('version', use_last_error=True)
         dll.GetFileVersionInfoSizeW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD))
         dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
