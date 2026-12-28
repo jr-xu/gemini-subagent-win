@@ -858,7 +858,10 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         self.assertEqual(res['exit_code'], 0)
         self.assertIn('你好-cmd 42', res['summary'])
 
-        info = self._wait_json(self.bus / 'state.json', lambda s: len(s['recent_tasks']) == 3)
+        info = self._wait_json(
+            self.bus / 'state.json',
+            lambda s: len(s['recent_tasks']) == 3 and all(r['status'] == 'completed' for r in s['recent_tasks']),
+        )
         self.assertEqual({r['id'] for r in info['recent_tasks']}, {'cmd-utf8', 'write-utf8', 'calc'})
         self.assertTrue(all(r['status'] == 'completed' for r in info['recent_tasks']))
         age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(info['heartbeat_at'])

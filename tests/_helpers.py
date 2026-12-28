@@ -340,6 +340,7 @@ class IsolatedBusTestCase(unittest.TestCase):
         self.real_read_startup_reg = startup._read_startup_reg
         self.real_write_startup_reg = startup._write_startup_reg
         self.real_delete_startup_reg = startup._delete_startup_reg
+        self.real_check_startup_pythonw_acl = startup.check_startup_pythonw_acl
         self.fake_startup_reg: dict[str, tuple[object, int]] = {}
         self.addCleanup(self.fake_startup_reg.clear)
         self.real_dock_readiness = cli._gemini_dock_readiness
@@ -413,6 +414,11 @@ class IsolatedBusTestCase(unittest.TestCase):
         _patch_attr(db.BusDB, '__init__', checked_init)
         _patch_attr(dock.GeminiDockService, '_DISK_POLL_INTERVAL', 0.002)
         _patch_attr(worker, 'send_completion_notification', mock.MagicMock())
+        _patch_attr(
+            startup,
+            'check_startup_pythonw_acl',
+            lambda path: {'ok': True, 'path': str(path), 'warnings': [], 'remediation': ''},
+        )
         _patch_attr(cli, '_gemini_dock_readiness', mock.MagicMock(return_value={
             'gemini_exe': '', 'primary_running': False, 'mounted_folders': [],
             'mcp_registered': False, 'mcp_config_file': str(self.tmp / 'mcp_config.json'),

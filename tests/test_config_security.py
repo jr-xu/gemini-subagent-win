@@ -1361,5 +1361,29 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertIn(rm_root.absolute(), pinned_dirs)
         self.assertIn(rm_sub.absolute(), pinned_dirs)
 
+    def test_tighten_dir_acl_falls_back_to_win32_sddl_on_orphan_sid(self):
+        target = self.tmp / 'orphan_sid_dir'
+        target.mkdir()
+        _, sid = cfg_mod._win32_user_identity()
+        self.assertTrue(sid.upper().startswith('S-1-'))
+        # Real Win32 protected DACL application succeeds and passes check_dir_acl(check_read=True).
+        self.assertEqual(cfg_mod._set_private_dir_dacl_win32(target, sid), '')
+        self.assertTrue(cfg_mod.check_dir_acl(target, check_read=True)['ok'])
+
+        # When icacls /remove:g fails (e.g. Win32 1332 ERROR_NONE_MAPPED on an orphan SID),
+        # _tighten_dir_acl falls back to _set_private_dir_dacl_win32 and succeeds.
+        icacls = cfg_mod._system32_exe('icacls.exe')
+        self.assertIsNotNone(icacls)
+        fail_res = subprocess.CompletedProcess([], 1332, b'', b'No mapping between account names and security IDs')
+        with (
+            mock.patch.object(cfg_mod.subprocess, 'run', return_value=fail_res),
+            mock.patch.object(cfg_mod, '_set_private_dir_dacl_win32', wraps=cfg_mod._set_private_dir_dacl_win32) as sddl,
+        ):
+            err = cfg_mod._tighten_dir_acl(target, ['S-1-5-21-111-222-333-9999'], icacls)
+        self.assertEqual(err, '')
+        sddl.assert_called_once_with(target, sid)
+        self.assertTrue(cfg_mod.check_dir_acl(target, check_read=True)['ok'])
+
+
 if __name__ == '__main__':
     unittest.main()

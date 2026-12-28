@@ -436,7 +436,10 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             self.assertIn('写权限过宽', warn_msg)
 
         # A1-03: check_startup_pythonw_acl checks write-only ACL on both parent dir and pythonw.exe file.
-        with mock.patch.object(cfg.subprocess, 'run') as run:
+        with (
+            mock.patch.object(startup, 'check_startup_pythonw_acl', self.real_check_startup_pythonw_acl),
+            mock.patch.object(cfg.subprocess, 'run') as run,
+        ):
             run.side_effect = lambda argv, **kw: subprocess.CompletedProcess(
                 argv, 0, f'{argv[1]} BUILTIN\\Users:(I)(RX)\n'.encode('utf-8'),
             )

@@ -118,6 +118,20 @@ def _win_dll(name: str) -> ctypes.WinDLL:
                 ctypes.POINTER(ctypes.c_void_p),
             )
             dll.GetNamedSecurityInfoW.restype = wintypes.DWORD
+            dll.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+                wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG),
+            )
+            dll.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+            dll.GetSecurityDescriptorDacl.argtypes = (
+                ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+            )
+            dll.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+            dll.SetNamedSecurityInfoW.argtypes = (
+                wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            )
+            dll.SetNamedSecurityInfoW.restype = wintypes.DWORD
         elif name == 'secur32':
             dll.GetUserNameExW.argtypes = (wintypes.ULONG, wintypes.LPWSTR, wintypes.PULONG)
             dll.GetUserNameExW.restype = wintypes.BOOLEAN
@@ -1763,6 +1777,33 @@ def check_app_root_acl(app_root: Path | None = None) -> dict:
     return acl
 
 
+def _set_private_dir_dacl_win32(target: Path, user_sid: str) -> str:
+    """Atomically replace a directory DACL via Win32 SDDL (cleans unmapped orphan SIDs)."""
+    if os.name != 'nt' or not re.fullmatch(r'S-\d+(?:-\d+)+', user_sid, re.I):
+        return '无效的用户 SID，无法通过 Win32 API 收紧 DACL'
+    advapi = _win_dll('advapi32')
+    kernel = _win_dll('kernel32')
+    sddl = f'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})'
+    p_sd = ctypes.c_void_p()
+    # SDDL_REVISION_1 = 1
+    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(p_sd), None):
+        return f'ConvertStringSecurityDescriptorToSecurityDescriptorW 失败 (error={ctypes.get_last_error()})'
+    try:
+        present = wintypes.BOOL()
+        defaulted = wintypes.BOOL()
+        p_dacl = ctypes.c_void_p()
+        if not advapi.GetSecurityDescriptorDacl(p_sd, ctypes.byref(present), ctypes.byref(p_dacl), ctypes.byref(defaulted)):
+            return f'GetSecurityDescriptorDacl 失败 (error={ctypes.get_last_error()})'
+        if not present.value or not p_dacl.value:
+            return '生成的 SDDL 未包含有效 DACL'
+        # SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION (0x4) | PROTECTED_DACL_SECURITY_INFORMATION (0x80000000)
+        err = advapi.SetNamedSecurityInfoW(str(target), 1, 0x80000004, None, None, p_dacl, None)
+        return '' if err == 0 else f'SetNamedSecurityInfoW 失败 (error={err})'
+    finally:
+        if p_sd.value:
+            kernel.LocalFree(p_sd)
+
+
 def _tighten_dir_acl(target: Path, explicit: list[str], icacls: Path) -> str:
     sam, sid = _win32_user_identity()
     current_user = sam
@@ -1796,6 +1837,11 @@ def _tighten_dir_acl(target: Path, explicit: list[str], icacls: Path) -> str:
             break
         output = getattr(res, 'stderr', None) or getattr(res, 'stdout', None) or b''
         failure = _decode_icacls(output).strip() or f'退出码 {res.returncode}'
+    if failure and sid and any(re.match(r'^S-\d-', p, re.I) for p in explicit):
+        # icacls /remove:g fails with ERROR_NONE_MAPPED (1332) on deleted/orphan SIDs;
+        # fall back to an atomic Win32 protected DACL replacement.
+        if not _set_private_dir_dacl_win32(target, sid):
+            return ''
     return failure
 
 

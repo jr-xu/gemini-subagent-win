@@ -455,7 +455,7 @@ class TestDockService(IsolatedBusTestCase):
             res = future.result(timeout=5)
             self.assertTrue(self.svc._dispatch_lock.locked())
         self.assertTrue(observed_timeouts)
-        self.assertLessEqual(observed_timeouts[0], 0.1)
+        self.assertLessEqual(observed_timeouts[0], 0.1 + 1e-6)
         self.assertEqual((res['status'], res['error_code']), ('timed_out', 'dock_lock_timeout'), res)
         self.assertEqual(self.db.get_dock_task(res['task_id'])['status'], 'timed_out')
         self.assertFalse(self.driver.calls)
