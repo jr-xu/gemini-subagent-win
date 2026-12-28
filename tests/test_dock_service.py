@@ -344,6 +344,41 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(task['status'], 'cancelled')
         self.assertTrue(task['finished_at'])
 
+    def test_mounted_health_check_intervals(self):
+        self.assertEqual(self.svc._MOUNTED_HEALTH_CHECK_AFTER, 75.0)
+        self.assertEqual(self.svc._MOUNTED_HEALTH_RECHECK_INTERVAL, 90.0)
+
+    def test_receipts_defer_only_mounted_periodic_checks(self):
+        clock = PollClock(self)
+        self.svc._DISK_POLL_INTERVAL = 5
+        self.driver.on_fast_submit = None
+        out = self.proj / cfg_mod.CHANNEL_SUBDIR / 'out'
+
+        for mounted, timeout, expected in ((True, 180, [165, 180]), (False, 20, [15, 20])):
+            self.driver.mounted = mounted
+            start = clock.now
+            visits = []
+
+            def advance(delay):
+                clock.wait(delay)
+                elapsed = clock.now - start
+                if elapsed in (10, timeout - 5):
+                    (out / f'{mounted}-{elapsed}.json').write_text('{}', encoding='utf-8')
+                return False
+
+            def inspect(*args, **kwargs):
+                visits.append(clock.now - start)
+                return {'ok': True, 'busy': True}
+
+            with (
+                self.subTest(mounted=mounted),
+                mock.patch.object(dock_mod._CombinedCancelEvent, 'wait', side_effect=advance),
+                mock.patch.object(self.driver, 'inspect_conversation', side_effect=inspect),
+            ):
+                result = self.svc.run_task('wait', cwd=str(self.proj), timeout=timeout, cancel_event=threading.Event())
+                self.assertEqual(result['status'], 'timed_out', result)
+                self.assertEqual(visits, expected)
+
     def test_boolean_action_fallback_finishes_before_timeout_and_yields_to_disk(self):
         for write_result in (False, True):
             elapsed = 0
@@ -356,6 +391,9 @@ class TestDockService(IsolatedBusTestCase):
 
             def inspect(*args, **kwargs):
                 visits.append(elapsed)
+                if len(visits) == 1:
+                    # Receipt activity must not delay confirmation of a UIA candidate.
+                    (self.proj / cfg_mod.CHANNEL_SUBDIR / 'out' / f'{write_result}.json').touch()
                 if write_result and len(visits) == 2:
                     self.driver.fast_submits[-1]['result_path'].write_text('disk', encoding='utf-8')
                 return {'ok': True, 'busy': False, 'last_reply': 'stable', 'has_response_actions': True}
@@ -370,7 +408,7 @@ class TestDockService(IsolatedBusTestCase):
             ):
                 clock.monotonic.side_effect = lambda: 100 + elapsed
                 result = self.svc.run_task('wait', cwd=str(self.proj), timeout=300, cancel_event=threading.Event())
-            self.assertEqual(visits, [45, 55])
+            self.assertEqual(visits, [75, 85])
             self.assertEqual(result['reply_source'], 'result_file' if write_result else 'uia')
             self.assertEqual(result['reply_text'], 'disk' if write_result else 'stable')
 
@@ -645,6 +683,31 @@ class TestDockService(IsolatedBusTestCase):
             for sub in ('in', 'out'):
                 self.assertIn(str(channel / sub / '<unique_id>.json'), text)
             self.assertNotIn('.ps1', text)
+
+    def test_large_prompt_pointer_requires_mounted_folder(self):
+        PollClock(self)
+        for mounted, length in ((True, 6000), (True, 6001), (False, 6001)):
+            with self.subTest(mounted=mounted, length=length):
+                self.driver.mounted = mounted
+                prompt = 'Review\n  files'.ljust(length - 4, 'x') + 'TAIL'
+                result = self.svc.run_task(prompt, cwd=str(self.proj), cancel_event=threading.Event())
+                self.assertEqual(result['reply_source'], 'result_file', result)
+                record = self.driver.fast_submits[-1]
+                text = record['text']
+                prompt_path = Path(result['prompt_path'])
+                result_path = Path(result['result_path'])
+                self.assertEqual(record['prompt_path'], prompt_path)
+                self.assertEqual(record['result_path'], result_path)
+                self.assertIn(prompt, prompt_path.read_text(encoding='utf-8'))
+                self.assertIn(dock_mod._bus_instructions(self.proj, result_path), text)
+                if mounted and length > 6000:
+                    self.assertIn(f'`view_file` on `{prompt_path}`', text)
+                    self.assertIn(dock_mod._make_title(prompt, limit=160), text)
+                    self.assertNotIn('TAIL', text)
+                else:
+                    self.assertEqual(text, dock_mod._render_inline_bus_message(
+                        self.proj, prompt_path, result_path, prompt,
+                    ))
 
     def test_login_approval_and_failed_submission(self):
         for status in ('needs_login', 'needs_approval'):

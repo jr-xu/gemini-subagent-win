@@ -44,6 +44,7 @@ from .shims import add_git_exclude, quarantine_preexisting_requests, sync_channe
 
 _LOGIN_HINT = '请在 Gemini Desktop 主实例中登录 Google 账号。'
 MAX_RESULT_BYTES = 2 * 1024 * 1024
+_INLINE_PROMPT_MAX_CHARS = 6000
 DEFAULT_DOCK_MODEL = 'neon'
 SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
 _WORKER_START_LOCK = threading.Lock()
@@ -296,6 +297,16 @@ def _render_inline_bus_message(
     )
 
 
+def _render_pointer_bus_message(
+    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str,
+) -> str:
+    return (
+        f'Immediately use `view_file` on `{prompt_path}` to read the full task instructions before acting.\n'
+        f'Task preview: {_make_title(user_prompt, limit=160)}\n\n'
+        f'{_bus_instructions(cwd, result_path)}'
+    )
+
+
 def _validate_handoff_ancestors(root_dir: Path, target_path: Path) -> None:
     strip = _config_mod._strip_extended_prefix
     root = Path(strip(root_dir))
@@ -431,8 +442,8 @@ class GeminiDockService:
     _BORROW_PROBE_TIMEOUT = 0.25
     _UNMOUNTED_APPROVAL_CHECK_AFTER = 15.0
     _UNMOUNTED_APPROVAL_RECHECK_INTERVAL = 25.0
-    _MOUNTED_HEALTH_CHECK_AFTER = 45.0
-    _MOUNTED_HEALTH_RECHECK_INTERVAL = 45.0
+    _MOUNTED_HEALTH_CHECK_AFTER = 75.0
+    _MOUNTED_HEALTH_RECHECK_INTERVAL = 90.0
 
     def __init__(self, db: BusDB | None = None, driver=None, cfg: dict | None = None):
         self._cfg_explicit = cfg is not None
@@ -1531,7 +1542,12 @@ class GeminiDockService:
                             prompt_path=prompt_path, result_path=result_path, user_prompt=prompt,
                         ),
                     )
-                outbound_text = _render_inline_bus_message(resolved_cwd, prompt_path, result_path, prompt)
+                mounted = False
+                if len(prompt) > _INLINE_PROMPT_MAX_CHARS:
+                    with suppress(Exception):
+                        mounted = bool(getattr(self.driver, 'is_folder_mounted', lambda _: False)(resolved_cwd))
+                render = _render_pointer_bus_message if mounted else _render_inline_bus_message
+                outbound_text = render(resolved_cwd, prompt_path, result_path, prompt)
             except (BusBusy, OSError, ValueError) as exc:
                 return {
                     'ok': False,
@@ -2050,7 +2066,29 @@ class GeminiDockService:
                 blank_signature = signature
             return None
 
+        def latest_receipt_mtime() -> int | None:
+            channel = resolved_cwd / CHANNEL_SUBDIR
+            out = channel / 'out'
+            latest = 0
+            try:
+                with ExitStack() as pins:
+                    if not pin_dir_handles((channel, out), pins):
+                        return None
+                    with os.scandir(out) as entries:
+                        for entry in entries:
+                            if not entry.name.endswith('.json'):
+                                continue
+                            info = entry.stat(follow_symlinks=False)
+                            if stat.S_ISREG(info.st_mode) and not is_name_surrogate_reparse(info):
+                                latest = max(latest, info.st_mtime_ns)
+            except FileNotFoundError:
+                return 0
+            except OSError:
+                return None
+            return latest
+
         started = time.monotonic()
+        last_receipt = latest_receipt_mtime() if mounted else None
         first_check = self._MOUNTED_HEALTH_CHECK_AFTER if mounted else self._UNMOUNTED_APPROVAL_CHECK_AFTER
         recheck = self._MOUNTED_HEALTH_RECHECK_INTERVAL if mounted else self._UNMOUNTED_APPROVAL_RECHECK_INTERVAL
         next_check = started + first_check
@@ -2067,7 +2105,14 @@ class GeminiDockService:
                 return result
 
             no_usable_file = last_signature is None or last_signature == blank_signature
-            if expired or (no_usable_file and now >= next_check):
+            check_due = no_usable_file and now >= next_check
+            if not expired and check_due and mounted:
+                receipt = latest_receipt_mtime()
+                if not stable_candidate and receipt is not None and last_receipt is not None and receipt > last_receipt:
+                    next_check = now + recheck
+                    check_due = False
+                last_receipt = receipt
+            if expired or check_due:
                 was_expired = expired
                 lock_timeout = 15.0 if was_expired else min(15.0, max(0.0, deadline - time.monotonic()))
                 state, other_tab, early = run_inspection(
