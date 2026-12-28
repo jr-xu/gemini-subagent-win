@@ -660,41 +660,54 @@ class BusDB:
             return cur.rowcount == 1
 
     def reap_stale_dock_tasks(self, is_pid_alive=None, stale_seconds: float = 900.0) -> list[dict]:
+        if self.read_only:
+            return []
+        with self.lock:
+            rows = self._ensure_conn().execute(
+                """SELECT task_id, status, finished_at, owner_pid, owner_token, heartbeat_at, created_at
+                   FROM dock_tasks
+                   WHERE status IN ('queued', 'running') OR (status = 'cancelled' AND finished_at = '')"""
+            ).fetchall()
+        now = utc_now()
+        now_utc = dt.datetime.fromisoformat(now)
+        stale = []
+        for row in rows:
+            pid = row['owner_pid']
+            if isinstance(pid, int) and pid > 0 and not (
+                is_pid_alive(pid) if is_pid_alive is not None else _is_pid_alive_win32(pid, row['owner_token'])
+            ):
+                code = 'owner_exited'
+                message = f'Dock 任务所属进程 {pid} 已退出，任务中断。'
+            elif stale_seconds is not None and stale_seconds > 0:
+                try:
+                    ref_dt = dt.datetime.fromisoformat(row['heartbeat_at'] or row['created_at'])
+                except (ValueError, TypeError):
+                    continue
+                if ref_dt.tzinfo is None:
+                    ref_dt = ref_dt.replace(tzinfo=dt.timezone.utc)
+                if (now_utc - ref_dt).total_seconds() <= stale_seconds:
+                    continue
+                code = 'stale_lease_expired'
+                message = 'Dock 任务心跳超时，任务中断。'
+            else:
+                continue
+            stale.append((row, code, message))
+        if not stale:
+            return []
+
+        # A heartbeat, ownership or status change since the SELECT invalidates the decision.
         reaped = []
         with self.lock:
             conn = self._ensure_conn()
             with self._tx(conn):
-                now = utc_now()
-                now_utc = dt.datetime.fromisoformat(now)
-                rows = conn.execute(
-                    """SELECT task_id, owner_pid, owner_token, heartbeat_at, created_at FROM dock_tasks
-                       WHERE status IN ('queued', 'running') OR (status = 'cancelled' AND finished_at = '')"""
-                ).fetchall()
-                for row in rows:
-                    pid = row['owner_pid']
-                    if isinstance(pid, int) and pid > 0 and not (
-                        is_pid_alive(pid) if is_pid_alive is not None else _is_pid_alive_win32(pid, row['owner_token'])
-                    ):
-                        code = 'owner_exited'
-                        message = f'Dock 任务所属进程 {pid} 已退出，任务中断。'
-                    elif stale_seconds is not None and stale_seconds > 0:
-                        try:
-                            ref_dt = dt.datetime.fromisoformat(row['heartbeat_at'] or row['created_at'])
-                        except (ValueError, TypeError):
-                            continue
-                        if ref_dt.tzinfo is None:
-                            ref_dt = ref_dt.replace(tzinfo=dt.timezone.utc)
-                        if (now_utc - ref_dt).total_seconds() <= stale_seconds:
-                            continue
-                        code = 'stale_lease_expired'
-                        message = 'Dock 任务心跳超时，任务中断。'
-                    else:
-                        continue
+                for row, code, message in stale:
                     updated = conn.execute(
-                        """UPDATE dock_tasks SET status = 'interrupted', finished_at = ?, error_code = ?, error_message = ?
-                           WHERE task_id = ? AND (status IN ('queued', 'running')
-                               OR (status = 'cancelled' AND finished_at = '')) RETURNING *""",
-                        (now, code, message, row['task_id']),
+                        """UPDATE dock_tasks SET status = 'interrupted', finished_at = :now,
+                               error_code = :code, error_message = :message
+                           WHERE task_id = :task_id AND status = :status AND finished_at = :finished_at
+                             AND owner_pid IS :owner_pid AND owner_token = :owner_token
+                             AND heartbeat_at = :heartbeat_at AND created_at = :created_at RETURNING *""",
+                        dict(row, now=now, code=code, message=message),
                     ).fetchone()
                     if updated:
                         reaped.append(dict(updated))

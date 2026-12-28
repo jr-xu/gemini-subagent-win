@@ -445,6 +445,52 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
                 finally:
                     _winapi.CloseHandle(handle)
 
+    def test_python_script_fails_closed_without_trusted_console_python(self):
+        row = dict(kind='script', engine='python', cwd=str(self.proj_a))
+        script = self.proj_a / 'task.py'
+        for candidate in (self.proj_a / 'python.exe', self.proj_b / 'pythonw.exe'):
+            candidate.touch()
+            with (
+                self.subTest(candidate=candidate),
+                mock.patch.object(sys, 'executable', str(candidate)),
+                mock.patch.object(exec_mod, 'discover_python', return_value=candidate),
+                mock.patch.object(exec_mod, '_trusted_search_dirs', return_value=[]),
+                self.assertRaisesRegex(ValueError, r'python\.exe'),
+            ):
+                exec_mod.build_argv(row, script, registry_path=[])
+
+    def test_project_python_normalizes_extended_resolved_path(self):
+        py = self.proj_a / '.venv/Scripts/python.exe'
+        py.parent.mkdir(parents=True)
+        py.touch()
+        with mock.patch.object(Path, 'resolve', return_value=Path('\\\\?\\' + str(py))) as resolve:
+            self.assertEqual(exec_mod._project_python(self.proj_a, self.proj_a), py)
+            resolve.assert_called_once_with(strict=True)
+            resolve.return_value = Path('\\\\?\\' + str(self.proj_b / 'python.exe'))
+            self.assertIsNone(exec_mod._project_python(self.proj_a, self.proj_a))
+
+    def test_required_log_channel_replacement_and_pin_race(self):
+        channel = self.proj_a / 'channel'
+        log = channel / 'logs/task.log'
+        channel.touch()
+        with self.assertRaises(ValueError):
+            exec_mod._open_safe_log_file(log, require_existing_channel=True)
+        channel.unlink()
+        self._mk_junction(channel, self.proj_b)
+        with self.assertRaises(ValueError):
+            exec_mod._open_safe_log_file(log, require_existing_channel=True)
+        self.assertFalse((self.proj_b / 'logs').exists())
+        channel.rmdir()
+        channel.mkdir()
+        with mock.patch.object(exec_mod, 'pin_dir_handles', return_value=False), self.assertRaises(ValueError):
+            exec_mod._open_safe_log_file(log, require_existing_channel=True)
+        with (
+            mock.patch.object(exec_mod, 'pin_dir_handles', side_effect=FileNotFoundError),
+            self.assertRaises(exec_mod.ChannelRemovedError),
+        ):
+            exec_mod._open_safe_log_file(log, require_existing_channel=True)
+        self.assertFalse(log.parent.exists())
+
     def test_f56_node_execution_or_trusted_stub_argv(self):
         row = dict(id='node', kind='script', engine='node', cwd=str(self.proj_a),
                    script='console.log("NODE_OK")', timeout_seconds=10)

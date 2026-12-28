@@ -798,6 +798,18 @@ class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
     ]
 
 
+def _open_directory_handle(kernel, path: Path) -> int:
+    # FILE_LIST_DIRECTORY, share read/write, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    for attempt in range(5):
+        handle = kernel.CreateFileW(str(path), 0x01, 0x01 | 0x02, None, 3, 0x02000000 | 0x00200000, None)
+        if handle != wintypes.HANDLE(-1).value:
+            return handle
+        err = ctypes.get_last_error()
+        if err not in (32, 33) or attempt == 4:
+            raise ctypes.WinError(err)
+        time.sleep(0.02 + 0.01 * attempt)
+
+
 def pin_real_dir(path: Path, stack: ExitStack) -> bool:
     """Hold a real directory without FILE_SHARE_DELETE until the caller exits."""
     path = Path(os.path.abspath(_strip_extended_prefix(path)))
@@ -811,18 +823,14 @@ def pin_real_dir(path: Path, stack: ExitStack) -> bool:
         try:
             st = cur.lstat()
         except FileNotFoundError:
-            break
+            raise
         except OSError:
             return False
         if is_name_surrogate_reparse(st) or not stat.S_ISDIR(st.st_mode):
             return False
 
     kernel = _win_dll('kernel32')
-
-    # FILE_LIST_DIRECTORY, share read/write, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
-    handle = kernel.CreateFileW(str(path), 0x01, 0x01 | 0x02, None, 3, 0x02000000 | 0x00200000, None)
-    if handle == wintypes.HANDLE(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+    handle = _open_directory_handle(kernel, path)
     registered = False
     try:
         tag_info = _FILE_ATTRIBUTE_TAG_INFO()
@@ -1335,6 +1343,22 @@ def is_valid_env_entry(key: object, value: object) -> bool:
     )
 
 
+def _project_path_entries(cwd: Path) -> list[str]:
+    try:
+        cwd_real = Path(_strip_extended_prefix(cwd.resolve(strict=True)))
+    except (OSError, RuntimeError, ValueError):
+        return []
+    entries = []
+    for rel in ('.venv/Scripts', 'venv/Scripts', 'node_modules/.bin'):
+        directory = cwd / rel
+        if not _is_real_dir(directory.parent) or not _is_real_dir(directory):
+            continue
+        with suppress(OSError, RuntimeError, ValueError):
+            if Path(_strip_extended_prefix(directory.resolve(strict=True))).is_relative_to(cwd_real):
+                entries.append(str(directory))
+    return entries
+
+
 def build_host_env(
     cwd: Path | None = None,
     extra: dict[str, str] | None = None,
@@ -1347,12 +1371,7 @@ def build_host_env(
     orig = env.get('PATH') or env.get('Path') or ''
     base_search = os.pathsep.join(reg_entries + orig.split(os.pathsep))
 
-    prefix: list[str] = []
-    if cwd is not None:
-        for rel in ('.venv/Scripts', 'venv/Scripts', 'node_modules/.bin'):
-            d = cwd / rel
-            if d.is_dir():
-                prefix.append(str(d))
+    prefix = _project_path_entries(cwd) if cwd is not None else []
     for exe in (discover_python(), discover_node(base_search), discover_pwsh(base_search)):
         if exe and exe.is_file():
             prefix.append(str(exe.parent))
@@ -1462,13 +1481,19 @@ def _decode_icacls(output: str | bytes) -> str:
         return output.decode(locale.getencoding(), errors='replace')
 
 
-def _localized_privileged_names() -> set[str]:
+_TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+
+
+def _localized_privileged_names(*, check_read: bool = False) -> set[str]:
     if os.name != 'nt':
         return set()
     advapi = _win_dll('advapi32')
     kernel = _win_dll('kernel32')
     names = set()
-    for sid in ('S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-3-4'):
+    sids = ['S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-3-4']
+    if not check_read:
+        sids.append(_TRUSTED_INSTALLER_SID)
+    for sid in sids:
         ptr = ctypes.c_void_p()
         if not advapi.ConvertStringSidToSidW(sid, ctypes.byref(ptr)):
             continue
@@ -1504,19 +1529,44 @@ def _private_dir_key_subdirs(target: Path) -> list[Path]:
     return [sub for name in names if os.path.lexists(sub := target / name)]
 
 
-def _build_acl_remediation(target: Path, explicit: Iterable[str] = ()) -> str:
+_SID_PREFIX = re.compile(r'^S-\d-', re.I)
+
+
+def _build_acl_remediation(target: Path, explicit: Iterable[str] = (), *, is_file: bool = False) -> str:
     _, sid = _win32_user_identity()
-    user_principal = f'*{sid}' if sid and re.match(r'^S-\d-', sid, re.I) else '%USERNAME%'
+    user_principal = f'*{sid}' if sid and _SID_PREFIX.match(sid) else '%USERNAME%'
     parts = [f'icacls "{target}" /inheritance:r']
+    unmapped = []
     for principal in explicit:
-        account = '*' + principal if re.match(r'^S-\d-', principal, re.I) else principal
-        parts.append(f'/remove:g "{account}"')
-    parts.extend((
-        f'/grant:r "{user_principal}:(OI)(CI)F"',
-        '/grant:r "*S-1-5-18:(OI)(CI)F"',
-        '/grant:r "*S-1-5-32-544:(OI)(CI)F"',
-    ))
-    return ' '.join(parts)
+        if _SID_PREFIX.match(principal):
+            unmapped.append(principal)
+        else:
+            parts.append(f'/remove:g "{principal}"')
+    rights = 'F' if is_file else '(OI)(CI)F'
+    for account in (user_principal, '*S-1-5-18', '*S-1-5-32-544'):
+        parts.append(f'/grant:r "{account}:{rights}"')
+    hint = ' '.join(parts)
+    if unmapped:
+        hint += '\n另需在 PowerShell 中通过 Get-Acl 和 Set-Acl 删除以下未映射 SID 的显式允许条目：' + ', '.join(unmapped)
+    return hint
+
+
+def _privileged_acl_names(*, check_read: bool) -> set[str]:
+    sam, sid = _win32_user_identity()
+    username = sam.rsplit('\\', 1)[-1] if sam else os.environ.get('USERNAME') or getpass.getuser()
+    privileged = {
+        'system', 'nt authority\\system', 's-1-5-18', 'administrators', 'builtin\\administrators',
+        's-1-5-32-544', 'creator owner', 's-1-3-0', 'owner rights', 'nt authority\\owner rights', 's-1-3-4',
+        username.casefold(), sam.casefold(), sid.casefold(),
+    }
+    if not check_read:
+        privileged.update(('nt service\\trustedinstaller', _TRUSTED_INSTALLER_SID.casefold()))
+    privileged.update(_localized_privileged_names(check_read=check_read))
+    if not sam:
+        for var in ('USERDOMAIN', 'COMPUTERNAME'):
+            if domain := os.environ.get(var):
+                privileged.add(f'{domain}\\{username}'.casefold())
+    return privileged
 
 
 def _inspect_path_dacl(target: Path, *, check_read: bool) -> tuple[list[str], dict[str, str]]:
@@ -1539,19 +1589,7 @@ def _inspect_path_dacl(target: Path, *, check_read: bool) -> tuple[list[str], di
         warnings.append(f'{target}: icacls 返回非零退出码 {res.returncode}')
         return warnings, explicit
 
-    sam, sid = _win32_user_identity()
-    username = sam.rsplit('\\', 1)[-1] if sam else os.environ.get('USERNAME') or getpass.getuser()
-    privileged = {
-        'system', 'nt authority\\system', 's-1-5-18', 'administrators', 'builtin\\administrators',
-        's-1-5-32-544', 'creator owner', 's-1-3-0', 'owner rights', 'nt authority\\owner rights', 's-1-3-4',
-        username.casefold(), sam.casefold(), sid.casefold(),
-    }
-    privileged.update(_localized_privileged_names())
-    if not sam:
-        for var in ('USERDOMAIN', 'COMPUTERNAME'):
-            if domain := os.environ.get(var):
-                privileged.add(f'{domain}\\{username}'.casefold())
-
+    privileged = _privileged_acl_names(check_read=check_read)
     write_rights = {'F', 'M', 'W', 'WD', 'AD', 'GW', 'GA', 'D', 'DE', 'DC', 'WO', 'WDAC'}
     read_rights = {'R', 'RX', 'RD', 'GR'}
     rights = write_rights | read_rights if check_read else write_rights
@@ -1806,6 +1844,9 @@ def _set_private_dir_dacl_win32(target: Path, user_sid: str) -> str:
 
 def _tighten_dir_acl(target: Path, explicit: list[str], icacls: Path) -> str:
     sam, sid = _win32_user_identity()
+    if any(_SID_PREFIX.match(p) for p in explicit):
+        # icacls /remove:g cannot resolve orphan SIDs (ERROR_NONE_MAPPED).
+        return _set_private_dir_dacl_win32(target, sid)
     current_user = sam
     if not current_user:
         username = os.environ.get('USERNAME') or getpass.getuser()
@@ -1819,8 +1860,6 @@ def _tighten_dir_acl(target: Path, explicit: list[str], icacls: Path) -> str:
     for accounts in principals:
         cmd = [str(icacls), str(target), '/inheritance:r']
         for principal in explicit:
-            if re.match(r'^S-\d-', principal, re.I):
-                principal = '*' + principal
             cmd.extend(('/remove:g', principal))
         for account in accounts:
             cmd.extend(('/grant:r', f'{account}:(OI)(CI)F'))
@@ -1837,11 +1876,6 @@ def _tighten_dir_acl(target: Path, explicit: list[str], icacls: Path) -> str:
             break
         output = getattr(res, 'stderr', None) or getattr(res, 'stdout', None) or b''
         failure = _decode_icacls(output).strip() or f'退出码 {res.returncode}'
-    if failure and sid and any(re.match(r'^S-\d-', p, re.I) for p in explicit):
-        # icacls /remove:g fails with ERROR_NONE_MAPPED (1332) on deleted/orphan SIDs;
-        # fall back to an atomic Win32 protected DACL replacement.
-        if not _set_private_dir_dacl_win32(target, sid):
-            return ''
     return failure
 
 
@@ -1850,28 +1884,35 @@ def ensure_private_dir_acl(target_dir: Path) -> dict:
     reports = []
     failures = []
     tightened = False
-    for directory in (target, *_private_dir_key_subdirs(target)):
-        acl, explicit = _inspect_dir_acl(directory, check_read=True)
-        reports.append(acl)
-        if acl['ok'] or not _is_real_dir(directory):
-            continue
-        icacls = _system32_exe('icacls.exe')
-        if icacls:
-            failure = _tighten_dir_acl(directory, explicit, icacls)
-            if failure:
-                failures.append(f'{directory}: icacls 收紧权限失败: {failure}')
-            else:
-                tightened = True
-    if all(report['ok'] for report in reports):
-        return {**reports[0], 'tightened': False}
-    recheck = check_dir_acl(target, check_read=True)
-    if not recheck['ok']:
-        recheck['warnings'].extend(failures)
-    did_tighten = tightened and recheck['ok']
-    if did_tighten:
-        with suppress(OSError, ValueError):
-            purge_helper_cache_files(target)
-    return {**recheck, 'tightened': did_tighten}
+    with ExitStack() as pins:
+        for directory in (target, *_private_dir_key_subdirs(target)):
+            try:
+                if not pin_dir_handles((directory,), pins):
+                    raise ValueError('目录或祖先是重解析点或非目录')
+            except (OSError, ValueError) as exc:
+                return {'ok': False, 'path': str(target), 'tightened': False, 'remediation': '',
+                        'warnings': [f'{directory}: 无法固定目录，拒绝修改 ACL: {exc}']}
+            acl, explicit = _inspect_dir_acl(directory, check_read=True)
+            reports.append(acl)
+            if acl['ok']:
+                continue
+            icacls = _system32_exe('icacls.exe')
+            if icacls:
+                failure = _tighten_dir_acl(directory, explicit, icacls)
+                if failure:
+                    failures.append(f'{directory}: 收紧权限失败: {failure}')
+                else:
+                    tightened = True
+        if all(report['ok'] for report in reports):
+            return {**reports[0], 'tightened': False}
+        recheck = check_dir_acl(target, check_read=True)
+        if not recheck['ok']:
+            recheck['warnings'].extend(failures)
+        did_tighten = tightened and recheck['ok']
+        if did_tighten:
+            with suppress(OSError, ValueError):
+                purge_helper_cache_files(target)
+        return {**recheck, 'tightened': did_tighten}
 
 
 def _denied_roots() -> list[Path]:
