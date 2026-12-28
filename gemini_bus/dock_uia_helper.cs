@@ -227,6 +227,7 @@ partial class GeminiDockUiaHelper {
         primaryWinHwnd = IntPtr.Zero;
         IntPtr fallbackHwnd = IntPtr.Zero;
         int bestFallbackScore = -1;
+        long bestFallbackArea = 0;
         var found = new List<DocCandidate>();
         candidates = found;
         bool foundBestVisible = false;
@@ -246,11 +247,15 @@ partial class GeminiDockUiaHelper {
             long exStyle = GetExStyle(hWnd);
             if (!IsPrimaryMainWindowMeta(clsName, title, w, h, exStyle)) return true;
             bool vis = IsWindowVisible(hWnd);
-            int fbScore = (vis ? 8 : 0)
-                + ((w >= 800 && h >= 600) ? 4 : 0)
-                + (title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0 ? 2 : 0);
-            if (fbScore > bestFallbackScore) {
+            int fbScore = (vis ? 16 : 0)
+                + ((w >= 800 && h >= 600) ? 8 : 0)
+                + (string.Equals(title.Trim(), "Gemini", StringComparison.OrdinalIgnoreCase) ? 4
+                    : (title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0 ? 2 : 0))
+                + ((exStyle & WS_EX_TOPMOST) == 0 ? 1 : 0);
+            long fbArea = (long)w * h;
+            if (fbScore > bestFallbackScore || (fbScore == bestFallbackScore && fbArea > bestFallbackArea)) {
                 bestFallbackScore = fbScore;
+                bestFallbackArea = fbArea;
                 fallbackHwnd = hWnd;
             }
             PokeAccessibility(hWnd);

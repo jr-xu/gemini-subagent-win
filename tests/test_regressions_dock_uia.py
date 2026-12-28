@@ -1509,6 +1509,24 @@ $out.non_gemini = @(
     [bool](Invoke-H IsNonGeminiPid @([uint32][int]$env:PY_PID, $null)),
     [bool](Invoke-H IsNonGeminiPid @([uint32]42, $prim))
 )
+$out.sidebar_false = @(
+    [bool](Invoke-H IsSidebarClassOrId @('ssr-nav-open chat-app-side-nav-open sidenav-mavatar-migration-enabled theme-host', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('sidenav-mavatar-migration-enabled', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('chat-app-side-nav-open', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('mat-drawer-container mat-drawer-content', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('bard-sidenav-container bard-sidenav-content', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('chat-app', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('main-content', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('sidenav-open', 'app-root'))
+)
+$out.sidebar_true = @(
+    [bool](Invoke-H IsSidebarClassOrId @('mat-mdc-nav-list gds-sidenav-list', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('sidenav-with-history-container expanded side-nav-mystuff-update', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('mystuff-side-nav-update hide-on-print sidenav-open', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('conversations-list', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('mat-drawer', '')),
+    [bool](Invoke-H IsSidebarClassOrId @('', 'bard-sidenav'))
+)
 
 ConvertTo-Json -InputObject $out -Depth 5 -Compress
 """
@@ -1540,6 +1558,8 @@ ConvertTo-Json -InputObject $out -Depth 5 -Compress
         # Polish
         self.assertEqual(r['trimmed_titles'], [False, True])
         self.assertEqual(r['non_gemini'], [True, True, False])
+        self.assertEqual(r['sidebar_false'], [False] * 8)
+        self.assertEqual(r['sidebar_true'], [True] * 6)
         # A6-06: shared temp helpers register in _SHARED_CLEANUP_DIRS
         import tests._helpers as helpers_mod
         seed_bus_db(self.tmp / 'seed_check.db')

@@ -89,6 +89,12 @@ partial class GeminiDockUiaHelper {
         "sidenav", "side-nav", "conversations-list", "conversation-items", "bard-sidenav",
         "side-navigation", "mat-drawer", "nav-item"
     };
+    static readonly string[] SIDEBAR_SHELL_EXCLUSIONS = {
+        "theme-host", "chat-app", "main-content",
+        "mat-drawer-container", "mat-drawer-content",
+        "mat-sidenav-container", "mat-sidenav-content",
+        "bard-sidenav-container", "bard-sidenav-content"
+    };
     static readonly string[] MESSAGE_MARKERS = {
         "markdown-main-panel", "markdown", "message-content", "model-response", "user-query",
         "query-content", "query-text", "response-container", "response-content"
@@ -485,18 +491,66 @@ partial class GeminiDockUiaHelper {
         return false;
     }
 
+    static bool HasAnyExactToken(string cls, string[] tokens) {
+        if (string.IsNullOrEmpty(cls)) return false;
+        foreach (var raw in cls.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)) {
+            foreach (var tok in tokens) {
+                if (string.Equals(raw, tok, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        return false;
+    }
+
+    static bool IsSidebarToken(string token) {
+        if (string.IsNullOrEmpty(token)) return false;
+        if (token.EndsWith("-enabled", StringComparison.OrdinalIgnoreCase)
+                || token.EndsWith("-disabled", StringComparison.OrdinalIgnoreCase)
+                || token.IndexOf("-migration", StringComparison.OrdinalIgnoreCase) >= 0
+                || token.StartsWith("chat-app-", StringComparison.OrdinalIgnoreCase)
+                || token.EndsWith("drawer-container", StringComparison.OrdinalIgnoreCase)
+                || token.EndsWith("drawer-content", StringComparison.OrdinalIgnoreCase)
+                || token.EndsWith("sidenav-container", StringComparison.OrdinalIgnoreCase)
+                || token.EndsWith("sidenav-content", StringComparison.OrdinalIgnoreCase)) {
+            return false;
+        }
+        foreach (var marker in SIDEBAR_MARKERS) {
+            if (token.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    static bool IsSidebarClassOrId(string cls, string aid) {
+        if (string.Equals((aid ?? "").Trim(), "app-root", StringComparison.OrdinalIgnoreCase)) return false;
+        if (HasAnyExactToken(cls, SIDEBAR_SHELL_EXCLUSIONS)) return false;
+        if (!string.IsNullOrEmpty(aid) && IsSidebarToken(aid.Trim())) return true;
+        if (string.IsNullOrEmpty(cls)) return false;
+        foreach (var token in cls.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)) {
+            if (IsSidebarToken(token)) return true;
+        }
+        return false;
+    }
+
+    static bool IsSidebarElement(AutomationElement el) {
+        if (el == null) return false;
+        try {
+            return IsSidebarClassOrId(el.Cached.ClassName, el.Cached.AutomationId);
+        } catch (ElementNotAvailableException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (COMException) { return false; }
+    }
+
     static bool IsInsideMessageOrSidebar(AutomationElement el, AutomationElement doc) {
-        if (IsMessageContent(el) || HasMarker(el, SIDEBAR_MARKERS)) return true;
+        if (IsMessageContent(el) || IsSidebarElement(el)) return true;
         foreach (var parent in Ancestors(el, doc)) {
-            if (IsMessageContent(parent) || HasMarker(parent, SIDEBAR_MARKERS)) return true;
+            if (IsMessageContent(parent) || IsSidebarElement(parent)) return true;
         }
         return false;
     }
 
     static bool IsInsideProseOrSidebar(AutomationElement el, AutomationElement doc) {
-        if (IsProseContent(el) || HasMarker(el, SIDEBAR_MARKERS)) return true;
+        if (IsProseContent(el) || IsSidebarElement(el)) return true;
         foreach (var parent in Ancestors(el, doc)) {
-            if (IsProseContent(parent) || HasMarker(parent, SIDEBAR_MARKERS)) return true;
+            if (IsProseContent(parent) || IsSidebarElement(parent)) return true;
         }
         return false;
     }
@@ -531,7 +585,7 @@ partial class GeminiDockUiaHelper {
         if (IsStopControl(n, c, aid) || !IsSendButton(n, c)) return -1;
         bool inInput = HasMarker(b, INPUT_MARKERS);
         foreach (var parent in Ancestors(b, doc)) {
-            if (IsMessageContent(parent) || HasMarker(parent, SIDEBAR_MARKERS)) return -1;
+            if (IsMessageContent(parent) || IsSidebarElement(parent)) return -1;
             if (HasMarker(parent, INPUT_MARKERS)) inInput = true;
         }
         bool hasSendClass = c.IndexOf("send-button", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -554,7 +608,7 @@ partial class GeminiDockUiaHelper {
         if (IsStopControl(n, c, aid) || !IsSendButton(n, c)) return -1;
         bool inInput = HasMarker(b, INPUT_MARKERS);
         foreach (var parent in Ancestors(b, doc)) {
-            if (IsMessageContent(parent) || HasMarker(parent, SIDEBAR_MARKERS)) return -1;
+            if (IsMessageContent(parent) || IsSidebarElement(parent)) return -1;
             if (HasMarker(parent, INPUT_MARKERS)) inInput = true;
         }
         bool hasSendClass = c.IndexOf("send-button", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -578,7 +632,7 @@ partial class GeminiDockUiaHelper {
         bool quill = cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0;
         bool inInput = HasMarker(e, INPUT_MARKERS);
         foreach (var parent in Ancestors(e, doc)) {
-            if (IsMessageContent(parent) || HasMarker(parent, SIDEBAR_MARKERS)) return -1;
+            if (IsMessageContent(parent) || IsSidebarElement(parent)) return -1;
             if (HasMarker(parent, INPUT_MARKERS)) inInput = true;
         }
         if (!quill && !inInput && !IsMainInput(name, cls)) return -1;
@@ -1111,7 +1165,7 @@ partial class GeminiDockUiaHelper {
         marked = false;
         sidebarContainer = null;
         foreach (var parent in Ancestors(el, doc)) {
-            if (HasMarker(parent, SIDEBAR_MARKERS)) {
+            if (IsSidebarElement(parent)) {
                 marked = true;
                 sidebarContainer = parent;
                 return true;
@@ -1297,10 +1351,10 @@ partial class GeminiDockUiaHelper {
     }
 
     static int ModelMenuTier(AutomationElement menu, AutomationElement scope) {
-        if (IsMessageContent(menu) || HasMarker(menu, CHAT_MARKERS) || HasMarker(menu, SIDEBAR_MARKERS)) return 0;
+        if (IsMessageContent(menu) || HasMarker(menu, CHAT_MARKERS) || IsSidebarElement(menu)) return 0;
         bool isOverlay = menu.Cached.ControlType == ControlType.Menu || HasMarker(menu, MODEL_MENU_MARKERS);
         foreach (var parent in Ancestors(menu, scope)) {
-            if (IsMessageContent(parent) || HasMarker(parent, CHAT_MARKERS) || HasMarker(parent, SIDEBAR_MARKERS)) return 0;
+            if (IsMessageContent(parent) || HasMarker(parent, CHAT_MARKERS) || IsSidebarElement(parent)) return 0;
             if (parent.Cached.ControlType == ControlType.Menu || HasMarker(parent, MODEL_MENU_MARKERS)) isOverlay = true;
         }
         return isOverlay ? 1 : 2;
