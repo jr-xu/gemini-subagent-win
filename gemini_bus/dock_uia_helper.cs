@@ -1,0 +1,2156 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+
+partial class GeminiDockUiaHelper {
+    const int MAX_RESPONSE_CHARS = 2000000;
+
+    static Stopwatch _cmdSw = null;
+    static long _cmdBudgetMs = 0;
+
+    static bool IsCommandTimedOut() {
+        return _cmdBudgetMs > 0 && _cmdSw != null && _cmdSw.ElapsedMilliseconds >= _cmdBudgetMs;
+    }
+
+    static int RemainingCommandMs() {
+        if (_cmdBudgetMs <= 0 || _cmdSw == null) return int.MaxValue;
+        long rem = _cmdBudgetMs - _cmdSw.ElapsedMilliseconds;
+        return rem <= 0 ? 0 : (rem > int.MaxValue ? int.MaxValue : (int)rem);
+    }
+
+    static Dictionary<string, object> CommandTimedOutResult(string message) {
+        return new Dictionary<string, object> {
+            { "ok", false },
+            { "error", "uia_timeout" },
+            { "message", message }
+        };
+    }
+
+    static bool TryParseTimeoutFlag(string arg, out long budgetMs) {
+        budgetMs = 0;
+        const string prefix = "--timeout-ms=";
+        if (string.IsNullOrEmpty(arg) || !arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        long parsed;
+        if (long.TryParse(arg.Substring(prefix.Length), out parsed) && parsed > 0) {
+            budgetMs = Math.Min(3600000L, parsed);
+        }
+        return true;
+    }
+
+    static string DecodeB64(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        return Encoding.UTF8.GetString(Convert.FromBase64String(s));
+    }
+
+    static bool CollectTextFallback(AutomationElement el, StringBuilder sb, int d, int maxD, int maxChars,
+            ref bool truncated, out string uiaError) {
+        uiaError = "";
+        if (el == null) return true;
+        if (IsCommandTimedOut()) {
+            uiaError = "uia_timeout";
+            return false;
+        }
+        if (d > maxD || sb.Length >= maxChars) {
+            truncated = true;
+            return true;
+        }
+        string ct;
+        try {
+            ct = el.Current.ControlType.ProgrammaticName;
+        } catch (ElementNotAvailableException ex) {
+            if (d == 0) { uiaError = ex.Message; return false; }
+            return true;
+        } catch (InvalidOperationException ex) {
+            if (d == 0) { uiaError = ex.Message; return false; }
+            return true;
+        } catch (COMException ex) {
+            if (d == 0) { uiaError = ex.Message; return false; }
+            return true;
+        }
+        if (ct == "ControlType.Text") {
+            string n = "";
+            try { n = el.Current.Name; }
+            catch (ElementNotAvailableException ex) {
+                if (d == 0) { uiaError = ex.Message; return false; }
+                return true;
+            } catch (InvalidOperationException ex) {
+                if (d == 0) { uiaError = ex.Message; return false; }
+                return true;
+            } catch (COMException ex) {
+                if (d == 0) { uiaError = ex.Message; return false; }
+                return true;
+            }
+            if (!string.IsNullOrEmpty(n)) {
+                int remaining = maxChars - sb.Length;
+                if (n.Length > remaining) truncated = true;
+                sb.Append(n, 0, Math.Min(n.Length, remaining));
+            }
+            return true;
+        }
+        bool isBlock = ct == "ControlType.Group" || ct == "ControlType.ListItem" || ct == "ControlType.Header" || ct == "ControlType.Document";
+        int beforeLen = sb.Length;
+        AutomationElement child = null;
+        try { child = TreeWalker.RawViewWalker.GetFirstChild(el); }
+        catch (ElementNotAvailableException ex) {
+            if (d == 0) { uiaError = ex.Message; return false; }
+            return true;
+        } catch (InvalidOperationException ex) {
+            if (d == 0) { uiaError = ex.Message; return false; }
+            return true;
+        } catch (COMException ex) {
+            if (d == 0) { uiaError = ex.Message; return false; }
+            return true;
+        }
+        while (child != null) {
+            if (IsCommandTimedOut()) {
+                uiaError = "uia_timeout";
+                return false;
+            }
+            if (sb.Length >= maxChars) {
+                truncated = true;
+                break;
+            }
+            AutomationElement next = null;
+            try { next = TreeWalker.RawViewWalker.GetNextSibling(child); }
+            catch (ElementNotAvailableException) { next = null; }
+            catch (InvalidOperationException) { next = null; }
+            catch (COMException) { next = null; }
+            string childErr;
+            if (!CollectTextFallback(child, sb, d + 1, maxD, maxChars, ref truncated, out childErr)) {
+                uiaError = childErr;
+                return false;
+            }
+            child = next;
+        }
+        if (isBlock && sb.Length > beforeLen && sb[sb.Length - 1] != '\n') {
+            if (sb.Length < maxChars) sb.Append('\n');
+            else truncated = true;
+        }
+        return true;
+    }
+
+    class DocCandidate {
+        public AutomationElement Doc;
+        public IntPtr Hwnd;
+        public string Url;
+        public string Name;
+        public int Score;
+        public bool Offscreen;
+        public bool HasValidBounds;
+    }
+
+    static CacheRequest MakeWalkDocCache() {
+        var cr = new CacheRequest();
+        cr.Add(AutomationElement.ControlTypeProperty);
+        cr.Add(AutomationElement.NameProperty);
+        cr.Add(AutomationElement.AutomationIdProperty);
+        cr.Add(AutomationElement.IsOffscreenProperty);
+        cr.Add(AutomationElement.BoundingRectangleProperty);
+        cr.Add(ValuePattern.Pattern);
+        cr.Add(ValuePattern.ValueProperty);
+        cr.TreeScope = TreeScope.Element;
+        return cr;
+    }
+
+    static void WalkForDocs(AutomationElement el, int depth, int maxDepth, IntPtr hWnd, bool winVis,
+            List<DocCandidate> found, ref int nodeBudget, ref bool foundBestVisible, CacheRequest docCache,
+            bool stopOnBestVisible = true) {
+        if (el == null || depth > maxDepth || nodeBudget <= 0 || (stopOnBestVisible && foundBestVisible) || IsCommandTimedOut()) return;
+        nodeBudget--;
+        ControlType ct = null;
+        try { ct = el.Cached.ControlType; }
+        catch {
+            try { ct = el.Current.ControlType; } catch {}
+        }
+        if (ct == ControlType.Document) {
+            string url = CachedValue(el);
+            if (string.IsNullOrEmpty(url)) url = TryValue(el);
+            string aid = "";
+            string name = "";
+            bool docOffscreen = true;
+            bool hasBounds = false;
+            try { aid = el.Cached.AutomationId ?? ""; } catch { aid = SafeProp(el, AutomationElement.AutomationIdProperty); }
+            try { name = el.Cached.Name ?? ""; } catch { name = SafeProp(el, AutomationElement.NameProperty); }
+            try {
+                docOffscreen = el.Cached.IsOffscreen;
+                hasBounds = HasValidBounds(el.Cached.BoundingRectangle);
+            } catch {
+                try {
+                    docOffscreen = el.Current.IsOffscreen;
+                    hasBounds = HasValidBounds(el.Current.BoundingRectangle);
+                } catch {}
+            }
+            if (aid == "RootWebArea" || !string.IsNullOrEmpty(url)) {
+                if (IsMiniUrl(url)) return;
+                int score = 0;
+                Uri uri;
+                if (IsGeminiAppUrl(url)) score = 100;
+                else if (TryGeminiUri(url, out uri)) score = 80;
+                else if (IsAccountsLoginUrl(url)) score = 70;
+                else if (Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out uri)
+                        && string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(uri.Host, "accounts.google.com", StringComparison.OrdinalIgnoreCase)) score = 40;
+                else if ((url ?? "").StartsWith("app://bundle/", StringComparison.OrdinalIgnoreCase)) score = 5;
+                if (score > 0) {
+                    bool docVisible = winVis && !docOffscreen && hasBounds;
+                    if (docVisible) score += 20;
+                    else if (winVis && hasBounds) score += 5;
+                    else if (winVis) score += 2;
+                    found.Add(new DocCandidate {
+                        Doc = el, Hwnd = hWnd, Url = url ?? "", Name = name ?? "", Score = score,
+                        Offscreen = docOffscreen, HasValidBounds = hasBounds
+                    });
+                    // Only a truly visible, non-zero-size Gemini app document can short-circuit discovery.
+                    if (stopOnBestVisible && docVisible && score >= 120) foundBestVisible = true;
+                }
+                if (score >= 40) return;
+            }
+        }
+        if (depth >= maxDepth || nodeBudget <= 0 || IsCommandTimedOut()) return;
+        AutomationElement child = null;
+        try { child = TreeWalker.RawViewWalker.GetFirstChild(el, docCache); } catch {}
+        while (child != null) {
+            WalkForDocs(child, depth + 1, maxDepth, hWnd, winVis, found, ref nodeBudget, ref foundBestVisible, docCache, stopOnBestVisible);
+            if ((stopOnBestVisible && foundBestVisible) || nodeBudget <= 0 || IsCommandTimedOut()) return;
+            try { child = TreeWalker.RawViewWalker.GetNextSibling(child, docCache); } catch { break; }
+        }
+    }
+
+    static DocCandidate FindMainDocWithCandidates(HashSet<uint> pids, out IntPtr primaryWinHwnd,
+            out List<DocCandidate> candidates, bool stopOnBestVisible = true) {
+        primaryWinHwnd = IntPtr.Zero;
+        IntPtr fallbackHwnd = IntPtr.Zero;
+        int bestFallbackScore = -1;
+        var found = new List<DocCandidate>();
+        candidates = found;
+        bool foundBestVisible = false;
+        EnumWindows((hWnd, lParam) => {
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (!pids.Contains(pid)) return true;
+            var sbCls = new StringBuilder(128);
+            GetClassName(hWnd, sbCls, sbCls.Capacity);
+            string clsName = sbCls.ToString();
+            var sbTitle = new StringBuilder(256);
+            GetWindowText(hWnd, sbTitle, sbTitle.Capacity);
+            string title = sbTitle.ToString();
+            RECT r;
+            if (!GetNormalWindowRect(hWnd, out r)) return true;
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            long exStyle = GetExStyle(hWnd);
+            if (!IsPrimaryMainWindowMeta(clsName, title, w, h, exStyle)) return true;
+            bool vis = IsWindowVisible(hWnd);
+            int fbScore = (vis ? 8 : 0)
+                + ((w >= 800 && h >= 600) ? 4 : 0)
+                + (title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0 ? 2 : 0);
+            if (fbScore > bestFallbackScore) {
+                bestFallbackScore = fbScore;
+                fallbackHwnd = hWnd;
+            }
+            PokeAccessibility(hWnd);
+            if (IsCommandTimedOut()) return false;
+            try {
+                var docCache = MakeWalkDocCache();
+                using (docCache.Activate()) {
+                    var root = AutomationElement.FromHandle(hWnd);
+                    if (root != null) {
+                        int nodeBudget = 3000;
+                        WalkForDocs(root, 0, 14, hWnd, vis, found, ref nodeBudget, ref foundBestVisible, docCache, stopOnBestVisible);
+                    }
+                }
+            } catch {}
+            return !(stopOnBestVisible && foundBestVisible) && !IsCommandTimedOut();
+        }, IntPtr.Zero);
+
+        DocCandidate best = null;
+        bool preferVisible = found.Exists(c => c.Score >= 40 && IsWindowVisible(c.Hwnd));
+        foreach (var c in found) {
+            if (preferVisible && !IsWindowVisible(c.Hwnd)) continue;
+            if (best == null || c.Score > best.Score) best = c;
+        }
+        primaryWinHwnd = (best != null && best.Score >= 40) ? best.Hwnd : fallbackHwnd;
+        return best;
+    }
+
+    static DocCandidate FindMainDoc(HashSet<uint> pids, out IntPtr primaryWinHwnd) {
+        List<DocCandidate> unused;
+        return FindMainDocWithCandidates(pids, out primaryWinHwnd, out unused, stopOnBestVisible: true);
+    }
+
+    static bool ReadResponses(AutomationElement doc, out int respCount, out string lastReply,
+            out bool truncated, out string uiaError) {
+        respCount = 0;
+        lastReply = "";
+        truncated = false;
+        uiaError = "";
+        if (doc == null) {
+            uiaError = "no_main_doc";
+            return false;
+        }
+        if (IsCommandTimedOut()) {
+            uiaError = "uia_timeout";
+            return false;
+        }
+        try {
+            var cr = new CacheRequest();
+            cr.Add(AutomationElement.AutomationIdProperty);
+            cr.Add(AutomationElement.ClassNameProperty);
+            cr.TreeScope = TreeScope.Element;
+            using (cr.Activate()) {
+                var groups = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
+                var primary = new List<AutomationElement>();
+                var fallback = new List<AutomationElement>();
+                foreach (AutomationElement g in groups) {
+                    if (IsCommandTimedOut()) {
+                        uiaError = "uia_timeout";
+                        return false;
+                    }
+                    try {
+                        bool isPrimary;
+                        if (IsResponseGroup(g, out isPrimary)) (isPrimary ? primary : fallback).Add(g);
+                    } catch (ElementNotAvailableException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    catch (COMException) { continue; }
+                }
+                var targets = primary.Count > 0 ? primary : fallback;
+                respCount = targets.Count;
+                if (respCount == 0) return true;
+                if (IsCommandTimedOut()) {
+                    uiaError = "uia_timeout";
+                    return false;
+                }
+                var last = targets[targets.Count - 1];
+                string txt;
+                if (!TryReadText(last, MAX_RESPONSE_CHARS, out txt, out uiaError)) {
+                    return false;
+                }
+                if (txt.Length > MAX_RESPONSE_CHARS) {
+                    txt = txt.Substring(0, MAX_RESPONSE_CHARS);
+                    truncated = true;
+                }
+                lastReply = CleanText(txt);
+                if (lastReply.Length == 0) {
+                    if (IsCommandTimedOut()) {
+                        uiaError = "uia_timeout";
+                        return false;
+                    }
+                    var sb = new StringBuilder();
+                    string fallbackErr;
+                    if (!CollectTextFallback(last, sb, 0, 48, MAX_RESPONSE_CHARS, ref truncated, out fallbackErr)) {
+                        uiaError = fallbackErr;
+                        return false;
+                    }
+                    lastReply = CleanText(sb.ToString());
+                }
+                return true;
+            }
+        } catch (Exception ex) {
+            uiaError = ex.Message;
+            return false;
+        }
+    }
+
+    static int CountResponseGroups(AutomationElement doc) {
+        if (doc == null || IsCommandTimedOut()) return -1;
+        try {
+            var cr = new CacheRequest();
+            cr.AutomationElementMode = AutomationElementMode.None;
+            cr.Add(AutomationElement.AutomationIdProperty);
+            cr.Add(AutomationElement.ClassNameProperty);
+            cr.TreeScope = TreeScope.Element;
+            using (cr.Activate()) {
+                var groups = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
+                int primaryCount = 0, fallbackCount = 0;
+                foreach (AutomationElement g in groups) {
+                    if (IsCommandTimedOut()) return -1;
+                    try {
+                        bool isPrimary;
+                        if (!IsResponseGroup(g, out isPrimary)) continue;
+                        if (isPrimary) primaryCount++;
+                        else fallbackCount++;
+                    } catch (ElementNotAvailableException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    catch (COMException) { continue; }
+                }
+                return primaryCount > 0 ? primaryCount : fallbackCount;
+            }
+        } catch { return -1; }
+    }
+
+    static Dictionary<string, object> InspectionFailed(Dictionary<string, object> outObj, string error) {
+        outObj["ok"] = false;
+        outObj["error"] = "uia_inspect_failed";
+        outObj["uia_error"] = error;
+        outObj["message"] = error;
+        return outObj;
+    }
+
+    static Dictionary<string, object> InspectDoc(DocCandidate cand, bool includeResponses, IntPtr primaryHwnd = default(IntPtr)) {
+        var outObj = new Dictionary<string, object>();
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            outObj["ok"] = false;
+            outObj["has_doc"] = false;
+            if (includeResponses) outObj["response_truncated"] = false;
+            outObj["url"] = "";
+            outObj["conversation_id"] = "";
+            outObj["logged_in"] = false;
+            outObj["needs_login"] = false;
+            outObj["busy"] = false;
+            outObj["needs_approval"] = false;
+            outObj["has_input"] = false;
+            outObj["input_has_draft"] = false;
+            outObj["input_draft_len"] = 0;
+            outObj["has_quill"] = false;
+            outObj["has_send"] = false;
+            outObj["has_response_actions"] = false;
+            outObj["response_action_count"] = 0;
+            outObj["current_model"] = "";
+            outObj["ui_mode"] = "";
+            outObj["approval_buttons"] = new List<string>();
+            IntPtr targetHwnd = primaryHwnd != IntPtr.Zero ? primaryHwnd : (cand != null ? cand.Hwnd : IntPtr.Zero);
+            if (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd)) {
+                outObj["hwnd"] = targetHwnd.ToInt64();
+                outObj["iconic"] = IsIconic(targetHwnd);
+                outObj["window_visible"] = IsWindowVisible(targetHwnd);
+            } else {
+                outObj["iconic"] = false;
+                outObj["window_visible"] = false;
+            }
+            outObj["controls_summary"] = new Dictionary<string, object> {
+                { "ui_mode", "" }, { "has_ui_mode_toggle", false }, { "approval_buttons", outObj["approval_buttons"] }
+            };
+            return outObj;
+        }
+        if (IsCommandTimedOut()) return CommandTimedOutResult("检查 Gemini 页面状态超时。");
+
+        string url = TryValue(cand.Doc);
+        if (string.IsNullOrEmpty(url)) url = cand.Url;
+        string convId = ExtractConvId(url);
+        IntPtr docHwnd = cand.Hwnd != IntPtr.Zero ? cand.Hwnd : primaryHwnd;
+        outObj["hwnd"] = docHwnd.ToInt64();
+        outObj["iconic"] = false;
+        if (docHwnd != IntPtr.Zero && IsWindow(docHwnd)) {
+            long exSt = GetExStyle(docHwnd);
+            int winAlpha = GetWindowAlpha(docHwnd);
+            bool winVis = IsWindowVisible(docHwnd);
+            bool winIconic = IsIconic(docHwnd);
+            outObj["ex_style"] = exSt;
+            outObj["alpha"] = winAlpha;
+            outObj["window_visible"] = winVis;
+            outObj["iconic"] = winIconic;
+        }
+        outObj["url"] = url;
+        outObj["conversation_id"] = convId;
+
+        bool hasQuill = false;
+        int inputDraftLen = 0;
+        bool hasInput = false;
+        bool hasSend = false;
+        bool busy = false;
+        bool hasAccount = false;
+        bool hasLoginBtn = false;
+        var approvalEls = new List<AutomationElement>();
+        var highConfApprovalEls = new List<AutomationElement>();
+        var strongDenyEls = new List<AutomationElement>();
+        var weakDenyEls = new List<AutomationElement>();
+        int responseActionCount = 0;
+        bool hasNewChat = false;
+        bool hasModePicker = false;
+        string currentModel = "";
+        int bestPickerModelScore = -1;
+        bool hasUiModeToggle = false;
+        string uiMode = "";
+        var approvalNames = new List<string>();
+        int editCount = 0, btnCount = 0, linkCount = 0;
+
+        var cond = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)
+        );
+        AutomationElement bestInput = null;
+        int bestInputScore = -1;
+        bool bestInputQuill = false;
+        try {
+            using (MakeCtrlCache().Activate()) {
+                var all = cand.Doc.FindAll(TreeScope.Subtree, cond);
+                foreach (AutomationElement el in all) {
+                    if (IsCommandTimedOut()) return CommandTimedOutResult("遍历 Gemini 页面控件超时。");
+                    try {
+                        var ct = el.Cached.ControlType;
+                        string name = (el.Cached.Name ?? "").Trim();
+                        string cls = el.Cached.ClassName ?? "";
+                        string aid = el.Cached.AutomationId ?? "";
+                        bool enabled = el.Cached.IsEnabled;
+                        bool offscreen = el.Cached.IsOffscreen;
+
+                        if (ct == ControlType.Edit) {
+                            editCount++;
+                            bool quill;
+                            int inputScore = ScoreInputEdit(el, cand.Doc, out quill);
+                            if (inputScore > bestInputScore) {
+                                bestInputScore = inputScore;
+                                bestInput = el;
+                                bestInputQuill = quill;
+                            }
+                        } else if (ct == ControlType.Button) {
+                            btnCount++;
+                            if (!busy && enabled && !offscreen && IsDocumentStopButton(el, cand.Doc, name, cls, aid)) busy = true;
+                            if (!hasSend && ScoreSendButton(el, cand.Doc) >= 0) hasSend = true;
+                            if (!hasAccount && !offscreen && IsAccountControl(name, cls, aid, "")
+                                    && !IsInsideMessageContent(el, cand.Doc)) hasAccount = true;
+                            if (!hasLoginBtn && !offscreen && IsLoginControl(name, cls, aid, "")
+                                    && !IsInsideMessageContent(el, cand.Doc)) hasLoginBtn = true;
+                            bool highConf;
+                            if (enabled && IsApprovalButton(name, cls, aid, out highConf)) {
+                                if ((!offscreen || (highConf && HasNonEmptyBounds(el)))
+                                        && !IsInsideProseOrSidebar(el, cand.Doc)) {
+                                    approvalEls.Add(el);
+                                    approvalNames.Add(string.IsNullOrEmpty(name) ? aid : name);
+                                    if (highConf) highConfApprovalEls.Add(el);
+                                }
+                            }
+                            bool isStrongDeny;
+                            if (enabled && !offscreen && IsDenyButton(name, cls, aid, out isStrongDeny)
+                                    && !IsInsideProseOrSidebar(el, cand.Doc)) {
+                                if (isStrongDeny) strongDenyEls.Add(el);
+                                else weakDenyEls.Add(el);
+                            }
+                            if (IsResponseActionButton(name, cls, aid)) responseActionCount++;
+                            if (!hasNewChat && !offscreen && IsNewChatControl(name, cls, aid, "", false)
+                                    && !IsInsideMessageContent(el, cand.Doc)) hasNewChat = true;
+                            string mode = ParseUiModeFromControl(name, cls, aid);
+                            if (mode != "" && (IsUiModeSegment(cls) || HasUiModeSelectionPattern(el))
+                                    && !IsInsideMessageOrSidebar(el, cand.Doc)) {
+                                hasUiModeToggle = true;
+                                if ((uiMode == "" || IsUiModeSegment(cls)) && IsButtonToggledOn(el)) uiMode = mode;
+                            }
+                            if (IsModePickerControl(name, cls, aid) && !IsInsideMessageOrSidebar(el, cand.Doc)) {
+                                hasModePicker = true;
+                                string parsedModel = ParseModelFromLabel(name);
+                                if (!string.IsNullOrEmpty(parsedModel)) {
+                                    int pScore = ScoreModePickerButton(name, cls, enabled, offscreen);
+                                    if (pScore > bestPickerModelScore) {
+                                        bestPickerModelScore = pScore;
+                                        currentModel = parsedModel;
+                                    }
+                                }
+                            }
+                        } else if (ct == ControlType.Hyperlink) {
+                            linkCount++;
+                            string v = CachedValue(el);
+                            if (!hasAccount && !offscreen && IsAccountControl(name, cls, aid, v)
+                                    && !IsInsideMessageContent(el, cand.Doc)) {
+                                hasAccount = true;
+                            }
+                            if (!hasLoginBtn && !offscreen && IsLoginControl(name, cls, aid, v)
+                                    && !IsInsideMessageContent(el, cand.Doc)) {
+                                hasLoginBtn = true;
+                            }
+                            if (!hasNewChat && !offscreen && IsNewChatControl(name, cls, aid, v, true)
+                                    && !IsInsideMessageContent(el, cand.Doc)) {
+                                hasNewChat = true;
+                            }
+                        }
+                    } catch (ElementNotAvailableException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    catch (COMException) { continue; }
+                }
+                if (bestInput != null) {
+                    if (IsCommandTimedOut()) return CommandTimedOutResult("读取输入框草稿超时。");
+                    hasInput = true;
+                    hasQuill = bestInputQuill;
+                    string rawDraft = CachedValue(bestInput);
+                    if (bestInputQuill && string.IsNullOrEmpty(rawDraft)) {
+                        string draftErr;
+                        if (!TryReadText(bestInput, 256, out rawDraft, out draftErr))
+                            return InspectionFailed(outObj, draftErr);
+                    }
+                    inputDraftLen = CleanInputText(rawDraft).Length;
+                }
+            }
+        } catch (Exception ex) {
+            return InspectionFailed(outObj, ex.Message);
+        }
+
+        if (includeResponses) {
+            if (IsCommandTimedOut()) return CommandTimedOutResult("读取 Gemini 回复超时。");
+            int respCount;
+            bool responseTruncated;
+            string lastReply, respError;
+            if (!ReadResponses(cand.Doc, out respCount, out lastReply, out responseTruncated, out respError)) {
+                if (respError == "uia_timeout" || IsCommandTimedOut())
+                    return CommandTimedOutResult("读取 Gemini 回复超时。");
+                return InspectionFailed(outObj, respError);
+            }
+            outObj["response_truncated"] = responseTruncated;
+            outObj["resp_count"] = respCount;
+            outObj["last_reply"] = lastReply;
+        } else if (string.IsNullOrEmpty(convId) && IsBareAppUrl(url)) {
+            if (IsCommandTimedOut()) return CommandTimedOutResult("统计 Gemini 回复数量超时。");
+            int count = CountResponseGroups(cand.Doc);
+            if (count < 0) {
+                if (IsCommandTimedOut()) return CommandTimedOutResult("统计 Gemini 回复数量超时。");
+                return InspectionFailed(outObj, "无法读取 Gemini 回复数量。");
+            }
+            outObj["resp_count"] = count;
+        }
+
+        bool urlIsLogin = IsLoginUrl(url);
+        bool appUrl = IsGeminiAppUrl(url);
+        bool confirmedLoggedIn = !urlIsLogin && appUrl && hasQuill && hasAccount;
+        bool needsLogin = urlIsLogin || (!hasAccount && hasLoginBtn);
+        bool structuralLoggedIn = !urlIsLogin && !hasLoginBtn && hasQuill && appUrl;
+        bool loggedIn = confirmedLoggedIn || (!urlIsLogin && !hasLoginBtn && ((hasAccount && (hasQuill || appUrl)) || structuralLoggedIn));
+        bool hasStrongPairedDeny = approvalEls.Exists(a => strongDenyEls.Exists(d => SharePermissionContainer(a, d, 4, false, cand.Doc)));
+        bool hasTightWeakDeny = !hasStrongPairedDeny && approvalEls.Exists(a => weakDenyEls.Exists(d => SharePermissionContainer(a, d, 3, true, cand.Doc)));
+        bool needsApproval = approvalEls.Count > 0 && (hasStrongPairedDeny || hasTightWeakDeny || highConfApprovalEls.Count > 0);
+
+        outObj["ok"] = true;
+        outObj["has_doc"] = true;
+        outObj["logged_in"] = loggedIn;
+        outObj["needs_login"] = needsLogin;
+        outObj["busy"] = busy;
+        outObj["needs_approval"] = needsApproval;
+        outObj["approval_buttons"] = approvalNames;
+        outObj["has_input"] = hasInput;
+        outObj["input_has_draft"] = inputDraftLen > 0;
+        outObj["input_draft_len"] = inputDraftLen;
+        outObj["has_quill"] = hasQuill;
+        outObj["has_send"] = hasSend;
+        outObj["has_response_actions"] = responseActionCount > 0;
+        outObj["response_action_count"] = responseActionCount;
+        outObj["current_model"] = currentModel;
+        outObj["ui_mode"] = uiMode;
+        outObj["controls_summary"] = new Dictionary<string, object> {
+            { "edits", editCount },
+            { "buttons", btnCount },
+            { "hyperlinks", linkCount },
+            { "has_quill", hasQuill },
+            { "has_new_chat", hasNewChat },
+            { "has_mode_picker", hasModePicker },
+            { "has_ui_mode_toggle", hasUiModeToggle },
+            { "ui_mode", uiMode },
+            { "current_model", currentModel },
+            { "has_account", hasAccount },
+            { "approval_buttons", approvalNames }
+        };
+
+        return outObj;
+    }
+
+    class LandmarkEntry {
+        public string ControlType;
+        public string AutomationId;
+        public string ClassName;
+        public bool Enabled;
+        public bool Offscreen;
+        public int Score;
+        public string NamePreview;
+    }
+
+    static string ShortControlTypeName(ControlType ct) {
+        if (ct == null || string.IsNullOrEmpty(ct.ProgrammaticName)) return "";
+        string p = ct.ProgrammaticName;
+        return p.StartsWith("ControlType.", StringComparison.Ordinal) ? p.Substring("ControlType.".Length) : p;
+    }
+
+    static LandmarkEntry MakeLandmarkEntry(ControlType ct, string aid, string cls, bool enabled, bool offscreen,
+            int score, string rawName, bool redactContent) {
+        return new LandmarkEntry {
+            ControlType = ShortControlTypeName(ct),
+            AutomationId = TruncateMeta(aid, 64),
+            ClassName = TruncateMeta(cls, 120),
+            Enabled = enabled,
+            Offscreen = offscreen,
+            Score = score,
+            NamePreview = RedactNamePreview(rawName, redactContent)
+        };
+    }
+
+    static Dictionary<string, object> SummarizeLandmark(List<LandmarkEntry> entries, int maxTop = 5) {
+        entries.Sort((a, b) => b.Score.CompareTo(a.Score));
+        var top = new List<Dictionary<string, object>>();
+        int limit = Math.Min(maxTop, entries.Count);
+        for (int i = 0; i < limit; i++) {
+            var e = entries[i];
+            top.Add(new Dictionary<string, object> {
+                { "control_type", e.ControlType },
+                { "automation_id", e.AutomationId },
+                { "class_name", e.ClassName },
+                { "enabled", e.Enabled },
+                { "offscreen", e.Offscreen },
+                { "score", e.Score },
+                { "name_preview", e.NamePreview }
+            });
+        }
+        return new Dictionary<string, object> {
+            { "found", entries.Count > 0 },
+            { "count", entries.Count },
+            { "top_candidates", top }
+        };
+    }
+
+    static List<Dictionary<string, object>> SummarizeDocCandidates(List<DocCandidate> docCandidates, DocCandidate selected) {
+        var sorted = new List<DocCandidate>();
+        if (docCandidates != null) sorted.AddRange(docCandidates);
+        sorted.Sort((a, b) => b.Score.CompareTo(a.Score));
+        var outList = new List<Dictionary<string, object>>();
+        int limit = Math.Min(10, sorted.Count);
+        for (int i = 0; i < limit; i++) {
+            var c = sorted[i];
+            outList.Add(new Dictionary<string, object> {
+                { "score", c.Score },
+                { "offscreen", c.Offscreen },
+                { "has_valid_bounds", c.HasValidBounds },
+                { "url_kind", ClassifyDocUrl(c.Url) },
+                { "url", RedactUrl(c.Url) },
+                { "selected", selected != null && object.ReferenceEquals(c, selected) }
+            });
+        }
+        return outList;
+    }
+
+    static Dictionary<string, object> EmptyDiagnoseLandmarks() {
+        return new Dictionary<string, object> {
+            { "input_edit", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "send_button", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "stop_button", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "mode_picker", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "ui_mode_buttons", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "approval_buttons", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "sidebar_toggle", SummarizeLandmark(new List<LandmarkEntry>()) },
+            { "response_groups", SummarizeLandmark(new List<LandmarkEntry>()) }
+        };
+    }
+
+    static Dictionary<string, object> CmdDiagnoseUia(DocCandidate cand, List<DocCandidate> docCandidates,
+            IntPtr primaryHwnd = default(IntPtr)) {
+        IntPtr targetHwnd = (cand != null && cand.Hwnd != IntPtr.Zero) ? cand.Hwnd : primaryHwnd;
+        bool hasWindow = targetHwnd != IntPtr.Zero && IsWindow(targetHwnd);
+        bool winVis = hasWindow && IsWindowVisible(targetHwnd);
+        bool winIconic = hasWindow && IsIconic(targetHwnd);
+        var outObj = new Dictionary<string, object> {
+            { "ok", false },
+            { "has_doc", false },
+            { "hwnd", hasWindow ? targetHwnd.ToInt64() : 0L },
+            { "url", "" },
+            { "window_visible", winVis },
+            { "iconic", winIconic },
+            { "logged_in", false },
+            { "needs_login", false },
+            { "needs_approval", false },
+            { "ui_mode", "" },
+            { "model_label", "" },
+            { "current_model", "" },
+            { "doc_candidates", SummarizeDocCandidates(docCandidates, cand) },
+            { "landmarks", EmptyDiagnoseLandmarks() }
+        };
+
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            if (!hasWindow) {
+                outObj["error"] = "no_window";
+                outObj["message"] = "未找到 Gemini Desktop 主窗口。";
+            } else {
+                outObj["ok"] = true;
+            }
+            return outObj;
+        }
+
+        string rawUrl = TryValue(cand.Doc);
+        if (string.IsNullOrEmpty(rawUrl)) rawUrl = cand.Url;
+        outObj["url"] = RedactUrl(rawUrl);
+
+        var inputEntries = new List<LandmarkEntry>();
+        var sendEntries = new List<LandmarkEntry>();
+        var stopEntries = new List<LandmarkEntry>();
+        var modePickerEntries = new List<LandmarkEntry>();
+        var uiModeEntries = new List<LandmarkEntry>();
+        var approvalEntries = new List<LandmarkEntry>();
+        var sidebarEntries = new List<LandmarkEntry>();
+        var responseGroupEntries = new List<LandmarkEntry>();
+
+        bool hasQuill = false;
+        bool hasAccount = false;
+        bool hasLoginBtn = false;
+        string uiMode = "";
+        string bestPickerLabel = "";
+        int bestPickerScore = -1;
+        var approvalEls = new List<AutomationElement>();
+        var highConfApprovalEls = new List<AutomationElement>();
+        var strongDenyEls = new List<AutomationElement>();
+        var weakDenyEls = new List<AutomationElement>();
+
+        var cond = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)
+        );
+        try {
+            using (MakeCtrlCache().Activate()) {
+                var all = cand.Doc.FindAll(TreeScope.Subtree, cond);
+                foreach (AutomationElement el in all) {
+                    if (IsCommandTimedOut()) return CommandTimedOutResult("UIA 地标诊断超时。");
+                    try {
+                        var ct = el.Cached.ControlType;
+                        string name = (el.Cached.Name ?? "").Trim();
+                        string cls = el.Cached.ClassName ?? "";
+                        string aid = el.Cached.AutomationId ?? "";
+                        bool enabled = el.Cached.IsEnabled;
+                        bool offscreen = el.Cached.IsOffscreen;
+
+                        if (ct == ControlType.Edit) {
+                            bool quill;
+                            int inputScore = ScoreInputEdit(el, cand.Doc, out quill);
+                            if (inputScore >= 0) {
+                                if (quill) hasQuill = true;
+                                // Strictly redact edit name/value so user draft text can never leak.
+                                inputEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, inputScore, "", true));
+                            }
+                        } else if (ct == ControlType.Button) {
+                            int sendScore = ScoreSendButtonDiagnostic(el, cand.Doc);
+                            if (sendScore >= 0) {
+                                sendEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, sendScore, name, false));
+                            }
+                            if (IsDocumentStopButton(el, cand.Doc, name, cls, aid)) {
+                                int stopScore = (IsInputAreaStop(el, cand.Doc) ? 2 : 0)
+                                    + (MatchesAnySub(name, STOP_EXACT_OR_SUB) ? 1 : 0)
+                                    + (enabled && !offscreen ? 4 : 0);
+                                stopEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, stopScore, name, false));
+                            }
+                            if (IsModePickerControl(name, cls, aid) && !IsInsideMessageOrSidebar(el, cand.Doc)) {
+                                int pScore = ScoreModePickerButton(name, cls, enabled, offscreen);
+                                modePickerEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, pScore, name, false));
+                                if (pScore > bestPickerScore) {
+                                    bestPickerScore = pScore;
+                                    bestPickerLabel = name;
+                                }
+                            }
+                            string mode = ParseUiModeFromControl(name, cls, aid);
+                            if (mode != "" && (IsUiModeSegment(cls) || HasUiModeSelectionPattern(el))
+                                    && !IsInsideMessageOrSidebar(el, cand.Doc)) {
+                                int mScore = (IsUiModeSegment(cls) ? 10 : 0)
+                                    + (enabled ? 2 : 0) + (!offscreen ? 1 : 0);
+                                uiModeEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, mScore, name, false));
+                                if ((uiMode == "" || IsUiModeSegment(cls)) && IsButtonToggledOn(el)) uiMode = mode;
+                            }
+                            if (!hasAccount && !offscreen && IsAccountControl(name, cls, aid, "")
+                                    && !IsInsideMessageContent(el, cand.Doc)) hasAccount = true;
+                            if (!hasLoginBtn && !offscreen && IsLoginControl(name, cls, aid, "")
+                                    && !IsInsideMessageContent(el, cand.Doc)) hasLoginBtn = true;
+                            bool highConf;
+                            if (enabled && IsApprovalButton(name, cls, aid, out highConf)) {
+                                if ((!offscreen || (highConf && HasNonEmptyBounds(el)))
+                                        && !IsInsideProseOrSidebar(el, cand.Doc)) {
+                                    approvalEls.Add(el);
+                                    if (highConf) highConfApprovalEls.Add(el);
+                                    int aScore = (highConf ? 10 : 5) + (enabled ? 2 : 0) + (!offscreen ? 1 : 0);
+                                    approvalEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, aScore, name, false));
+                                }
+                            }
+                            bool isStrongDeny;
+                            if (enabled && !offscreen && IsDenyButton(name, cls, aid, out isStrongDeny)
+                                    && !IsInsideProseOrSidebar(el, cand.Doc)) {
+                                if (isStrongDeny) strongDenyEls.Add(el);
+                                else weakDenyEls.Add(el);
+                            }
+                            bool isCollapseOnly;
+                            if (IsSidebarToggleControl(name, cls, aid, out isCollapseOnly)
+                                    && !IsInsideMessageContent(el, cand.Doc)) {
+                                int sbScore = (isCollapseOnly ? 4 : 2) + (enabled ? 2 : 0) + (!offscreen ? 1 : 0);
+                                sidebarEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, sbScore, name, false));
+                            }
+                        } else if (ct == ControlType.Hyperlink) {
+                            string v = CachedValue(el);
+                            if (!hasAccount && !offscreen && IsAccountControl(name, cls, aid, v)
+                                    && !IsInsideMessageContent(el, cand.Doc)) {
+                                hasAccount = true;
+                            }
+                            if (!hasLoginBtn && !offscreen && IsLoginControl(name, cls, aid, v)
+                                    && !IsInsideMessageContent(el, cand.Doc)) {
+                                hasLoginBtn = true;
+                            }
+                        }
+                    } catch (ElementNotAvailableException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    catch (COMException) { continue; }
+                }
+            }
+
+            // Lightweight metadata-only scan of response groups; never reads response body text.
+            var groupCache = new CacheRequest();
+            groupCache.AutomationElementMode = AutomationElementMode.None;
+            groupCache.Add(AutomationElement.ControlTypeProperty);
+            groupCache.Add(AutomationElement.AutomationIdProperty);
+            groupCache.Add(AutomationElement.ClassNameProperty);
+            groupCache.Add(AutomationElement.IsEnabledProperty);
+            groupCache.Add(AutomationElement.IsOffscreenProperty);
+            groupCache.TreeScope = TreeScope.Element;
+            using (groupCache.Activate()) {
+                var groups = cand.Doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
+                foreach (AutomationElement g in groups) {
+                    if (IsCommandTimedOut()) return CommandTimedOutResult("UIA 地标诊断超时。");
+                    try {
+                        bool isPrimary;
+                        if (!IsResponseGroup(g, out isPrimary)) continue;
+                        string aid = g.Cached.AutomationId ?? "";
+                        string cls = g.Cached.ClassName ?? "";
+                        int gScore = isPrimary ? 10 : 5;
+                        responseGroupEntries.Add(MakeLandmarkEntry(
+                            ControlType.Group, aid, cls, CachedEnabled(g), CachedOffscreen(g), gScore, "", true));
+                    } catch (ElementNotAvailableException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    catch (COMException) { continue; }
+                }
+            }
+        } catch (Exception ex) {
+            return InspectionFailed(outObj, ex.Message);
+        }
+
+        bool urlIsLogin = IsLoginUrl(rawUrl);
+        bool appUrl = IsGeminiAppUrl(rawUrl);
+        bool confirmedLoggedIn = !urlIsLogin && appUrl && hasQuill && hasAccount;
+        bool needsLogin = urlIsLogin || (!hasAccount && hasLoginBtn);
+        bool structuralLoggedIn = !urlIsLogin && !hasLoginBtn && hasQuill && appUrl;
+        bool loggedIn = confirmedLoggedIn || (!urlIsLogin && !hasLoginBtn && ((hasAccount && (hasQuill || appUrl)) || structuralLoggedIn));
+        bool hasStrongPairedDeny = approvalEls.Exists(a => strongDenyEls.Exists(d => SharePermissionContainer(a, d, 4, false, cand.Doc)));
+        bool hasTightWeakDeny = !hasStrongPairedDeny && approvalEls.Exists(a => weakDenyEls.Exists(d => SharePermissionContainer(a, d, 3, true, cand.Doc)));
+        bool needsApproval = approvalEls.Count > 0 && (hasStrongPairedDeny || hasTightWeakDeny || highConfApprovalEls.Count > 0);
+
+        outObj["ok"] = true;
+        outObj["has_doc"] = true;
+        outObj["logged_in"] = loggedIn;
+        outObj["needs_login"] = needsLogin;
+        outObj["needs_approval"] = needsApproval;
+        outObj["ui_mode"] = uiMode;
+        outObj["model_label"] = RedactNamePreview(bestPickerLabel, false);
+        outObj["current_model"] = ParseModelFromLabel(bestPickerLabel);
+        outObj["landmarks"] = new Dictionary<string, object> {
+            { "input_edit", SummarizeLandmark(inputEntries) },
+            { "send_button", SummarizeLandmark(sendEntries) },
+            { "stop_button", SummarizeLandmark(stopEntries) },
+            { "mode_picker", SummarizeLandmark(modePickerEntries) },
+            { "ui_mode_buttons", SummarizeLandmark(uiModeEntries) },
+            { "approval_buttons", SummarizeLandmark(approvalEntries) },
+            { "sidebar_toggle", SummarizeLandmark(sidebarEntries) },
+            { "response_groups", SummarizeLandmark(responseGroupEntries) }
+        };
+        return outObj;
+    }
+
+    static void ValuePatternNudgeFallback(AutomationElement doc, AutomationElement edit, ValuePattern value, string expectedText) {
+        try {
+            value.SetValue(expectedText + " ");
+            SleepGuardingCloak(80);
+            try { value.SetValue(expectedText); }
+            catch { FreshInputValuePattern(doc, edit).SetValue(expectedText); }
+            SleepGuardingCloak(100);
+        } catch {}
+    }
+
+    static void NudgeInput(IntPtr mainHwnd, AutomationElement doc, AutomationElement edit, string expectedText) {
+        if (doc == null || edit == null) return;
+        try {
+            object pat;
+            if (!edit.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) return;
+            var value = (ValuePattern)pat;
+            if (CleanInputText(TryValue(edit)) != CleanInputText(expectedText)) {
+                value.SetValue(expectedText);
+                SleepGuardingCloak(100);
+            }
+            bool nudgedByKey = false;
+            if (mainHwnd != IntPtr.Zero && GetForegroundWindow() == mainHwnd && edit.Current.HasKeyboardFocus) {
+                IntPtr docHandle = new IntPtr(doc.Current.NativeWindowHandle);
+                var docRect = doc.Current.BoundingRectangle;
+                var editRect = edit.Current.BoundingRectangle;
+                bool checkEdit = HasValidBounds(editRect);
+                bool checkDoc = HasValidBounds(docRect);
+                bool hasRendererHandle = docHandle != IntPtr.Zero && docHandle != mainHwnd;
+                if (hasRendererHandle || checkEdit || checkDoc) {
+                    IntPtr renderer = IntPtr.Zero;
+                    EnumChildWindows(mainHwnd, (ch, lp) => {
+                        var cls = new StringBuilder(128);
+                        GetClassName(ch, cls, cls.Capacity);
+                        RECT cr;
+                        if (cls.ToString() != "Chrome_RenderWidgetHostHWND" || !IsWindowVisible(ch)
+                                || !GetWindowRect(ch, out cr) || cr.Bottom - cr.Top <= 200) return true;
+                        if (hasRendererHandle && docHandle != ch) return true;
+                        if (checkEdit) {
+                            double x = editRect.Left + editRect.Width / 2, y = editRect.Top + editRect.Height / 2;
+                            if (x < cr.Left || x >= cr.Right || y < cr.Top || y >= cr.Bottom) return true;
+                        }
+                        if (checkDoc && (docRect.Right <= cr.Left || docRect.Left >= cr.Right
+                                || docRect.Bottom <= cr.Top || docRect.Top >= cr.Bottom)) return true;
+                        renderer = ch;
+                        return false;
+                    }, IntPtr.Zero);
+                    if (renderer != IntPtr.Zero) {
+                        string before = TryValue(edit);
+                        if (CleanInputText(before) == CleanInputText(expectedText) && edit.Current.HasKeyboardFocus
+                                && CanNudgeRenderer(mainHwnd, renderer)) {
+                            PostMessage(renderer, WM_KEYDOWN, new IntPtr(0x23), MakeKeyLParam(0x23, false));
+                            PostMessage(renderer, WM_KEYUP, new IntPtr(0x23), MakeKeyLParam(0x23, true));
+                            PostMessage(renderer, WM_CHAR, new IntPtr(0x20), MakeKeyLParam(0x20, false));
+                            SleepGuardingCloak(60);
+                            string after = TryValue(edit);
+                            if (HasSingleInsertedSpace(before, after) && edit.Current.HasKeyboardFocus && CanNudgeRenderer(mainHwnd, renderer)) {
+                                PostMessage(renderer, WM_KEYDOWN, new IntPtr(0x08), MakeKeyLParam(0x08, false));
+                                PostMessage(renderer, WM_KEYUP, new IntPtr(0x08), MakeKeyLParam(0x08, true));
+                                SleepGuardingCloak(60);
+                            }
+                            if (CleanInputText(TryValue(edit)) != CleanInputText(expectedText)) value.SetValue(expectedText);
+                            nudgedByKey = true;
+                        }
+                    }
+                }
+            }
+            if (!nudgedByKey) {
+                ValuePatternNudgeFallback(doc, edit, value, expectedText);
+            }
+        } catch {}
+    }
+
+    static bool RefuseDraft(Dictionary<string, object> res, int length) {
+        if (length == 0) return false;
+        res["ok"] = false;
+        res["error"] = "user_draft_present";
+        res["message"] = "Gemini Desktop 输入框中有未发送的草稿，请先保存或清空草稿后重试。";
+        res["input_draft_len"] = length;
+        return true;
+    }
+
+    static bool RefuseNavigationWithDraft(AutomationElement doc, Dictionary<string, object> res) {
+        if (IsCommandTimedOut()) {
+            res["ok"] = false;
+            res["error"] = "uia_timeout";
+            res["message"] = "检查输入框草稿超时。";
+            return true;
+        }
+        string lookupErr;
+        var edit = FindInputEditWithError(doc, out lookupErr);
+        if (IsCommandTimedOut() || lookupErr == "uia_timeout") {
+            res["ok"] = false;
+            res["error"] = "uia_timeout";
+            res["message"] = "检查输入框草稿超时。";
+            return true;
+        }
+        if (!string.IsNullOrEmpty(lookupErr)) {
+            res["ok"] = false;
+            res["error"] = "uia_inspect_failed";
+            res["uia_error"] = lookupErr;
+            res["message"] = lookupErr;
+            return true;
+        }
+        if (edit == null) return false;
+        string draft = TryValue(edit);
+        if (draft.Length == 0) {
+            string textErr;
+            if (!TryReadText(edit, 256, out draft, out textErr)) {
+                res["ok"] = false;
+                res["error"] = "uia_inspect_failed";
+                res["uia_error"] = textErr;
+                res["message"] = textErr;
+                return true;
+            }
+        }
+        return RefuseDraft(res, CleanInputText(draft).Length);
+    }
+
+    static bool ComposerBlocked(Dictionary<string, object> pre, Dictionary<string, object> res) {
+        if (!pre.ContainsKey("ok") || !Convert.ToBoolean(pre["ok"])) {
+            res["ok"] = false;
+            res["error"] = pre.ContainsKey("error") ? pre["error"] : "uia_inspect_failed";
+            if (pre.ContainsKey("uia_error")) res["uia_error"] = pre["uia_error"];
+            if (pre.ContainsKey("message")) res["message"] = pre["message"];
+            return true;
+        }
+        if ((bool)pre["needs_login"] || (bool)pre["needs_approval"] || (bool)pre["busy"]) {
+            res["ok"] = false;
+            res["needs_login"] = pre["needs_login"];
+            res["needs_approval"] = pre["needs_approval"];
+            res["approval_buttons"] = pre["approval_buttons"];
+            res["busy"] = pre["busy"];
+            res["error"] = (bool)pre["needs_login"] ? "needs_login" : (bool)pre["needs_approval"] ? "needs_approval" : "dock_busy";
+            res["message"] = (bool)pre["needs_login"] ? "请在 Gemini Desktop 中登录 Google 账号。"
+                : (bool)pre["needs_approval"] ? "请在 Gemini Desktop 中处理授权请求。"
+                : "Gemini Desktop 正在生成回复。";
+            return true;
+        }
+        return RefuseDraft(res, (int)pre["input_draft_len"]);
+    }
+
+    static ValuePattern FreshInputValuePattern(AutomationElement doc, AutomationElement edit) {
+        var current = FindInputEdit(doc);
+        object pat;
+        if (current != null && current.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) return (ValuePattern)pat;
+        if (edit != null && edit.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) return (ValuePattern)pat;
+        throw new InvalidOperationException("Gemini 输入框不支持通过 UIA 写入文本。");
+    }
+
+    static void ClearUnsentPrompt(AutomationElement doc, AutomationElement edit) {
+        try { FreshInputValuePattern(doc, edit).SetValue(""); } catch {}
+    }
+
+    static Dictionary<string, object> CmdSend(DocCandidate cand, string text, string expectedId) {
+        var res = new Dictionary<string, object>();
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            res["ok"] = false;
+            res["error"] = "no_main_doc";
+            res["message"] = "Gemini 主窗口尚未就绪。";
+            return res;
+        }
+        var pre = InspectDoc(cand, false);
+        if (ComposerBlocked(pre, res)) return res;
+        string preConvId = (string)pre["conversation_id"];
+        if (!string.Equals(preConvId, expectedId, StringComparison.OrdinalIgnoreCase)
+                || (expectedId == "" && !IsBareAppUrl((string)pre["url"]))) {
+            res["ok"] = false;
+            res["error"] = "conversation_switch_mismatch";
+            return res;
+        }
+        string curUiMode = (string)pre["ui_mode"];
+        if (curUiMode == "chat" || (expectedId == "" && curUiMode != "task")) {
+            res["ok"] = false;
+            res["error"] = "mode_select_failed";
+            return res;
+        }
+        var edit = FindInputEdit(cand.Doc);
+        if (edit == null) {
+            res["ok"] = false;
+            res["error"] = "input_not_found";
+            res["message"] = "未找到 Gemini 输入框。";
+            return res;
+        }
+        object vpObj = null;
+        bool hasVp = false;
+        string vpError = "";
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                hasVp = edit.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj);
+                vpError = "";
+                break;
+            } catch (ElementNotAvailableException ex) {
+                vpError = ex.Message;
+            } catch (InvalidOperationException ex) {
+                vpError = ex.Message;
+            } catch (COMException ex) {
+                vpError = ex.Message;
+            }
+            if (attempt == 0 && !IsCommandTimedOut()) {
+                edit = FindInputEdit(cand.Doc);
+                if (edit == null) {
+                    res["ok"] = false;
+                    res["error"] = "input_not_found";
+                    res["message"] = "未找到 Gemini 输入框。";
+                    return res;
+                }
+            } else {
+                break;
+            }
+        }
+        if (!string.IsNullOrEmpty(vpError)) {
+            if (IsCommandTimedOut()) return CommandTimedOutResult("获取输入框写入接口超时。");
+            res["ok"] = false;
+            res["error"] = "set_value_failed";
+            res["message"] = "获取输入框写入接口失败。" + vpError;
+            return res;
+        }
+        if (!hasVp) {
+            res["ok"] = false;
+            res["error"] = "value_pattern_unsupported";
+            res["message"] = "Gemini 输入框不支持通过 UIA 写入文本。";
+            return res;
+        }
+        text = (text ?? "").Replace("\0", "").Replace("\r\n", "\n").Replace("\r", "\n");
+        string cleanExpected = CleanInputText(text);
+        if (IsCommandTimedOut()) return CommandTimedOutResult("发送前超时。");
+        int preRespCount = CountResponseGroups(cand.Doc);
+        if (IsCommandTimedOut()) return CommandTimedOutResult("发送前统计回复超时。");
+        string written;
+        bool wrotePrompt = false;
+        try {
+            ((ValuePattern)vpObj).SetValue(text);
+            wrotePrompt = true;
+            SleepGuardingCloak(300);
+            if (IsCommandTimedOut()) {
+                ClearUnsentPrompt(cand.Doc, edit);
+                return CommandTimedOutResult("写入输入框后超时，已清空未发送草稿。");
+            }
+            if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written)
+                    || CleanInputText(written) == "" || CleanInputText(written) != cleanExpected) {
+                FreshInputValuePattern(cand.Doc, edit).SetValue(text);
+                SleepGuardingCloak(200);
+                if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written)
+                        || CleanInputText(written) == "" || CleanInputText(written) != cleanExpected) {
+                    ClearUnsentPrompt(cand.Doc, edit);
+                    res["ok"] = false;
+                    res["error"] = "input_write_mismatch";
+                    res["message"] = "输入框中的文本与任务提示不一致，已取消发送。";
+                    return res;
+                }
+            }
+        } catch (Exception ex) {
+            if (wrotePrompt) ClearUnsentPrompt(cand.Doc, edit);
+            res["ok"] = false;
+            res["error"] = "set_value_failed";
+            res["message"] = "写入输入框失败。" + ex.Message;
+            return res;
+        }
+
+        var sendBtn = FindEnabledSendButton(cand.Doc);
+        if (sendBtn == null && !IsCommandTimedOut()) {
+            NudgeInput(cand.Hwnd, cand.Doc, FindInputEdit(cand.Doc) ?? edit, text);
+            SleepGuardingCloak(350);
+            if (!IsCommandTimedOut()) {
+                if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written) || CleanInputText(written) != cleanExpected) {
+                    ClearUnsentPrompt(cand.Doc, edit);
+                    res["ok"] = false;
+                    res["error"] = "input_write_mismatch";
+                    res["message"] = "输入框中的文本与任务提示不一致，已取消发送。";
+                    return res;
+                }
+                if (!IsCommandTimedOut()) sendBtn = FindEnabledSendButton(cand.Doc);
+            }
+        }
+        if (IsCommandTimedOut()) {
+            ClearUnsentPrompt(cand.Doc, edit);
+            return CommandTimedOutResult("查找发送按钮超时，已清空未发送草稿。");
+        }
+        if (sendBtn == null) {
+            ClearUnsentPrompt(cand.Doc, edit);
+            res["ok"] = false;
+            res["error"] = "send_button_not_found";
+            res["message"] = "未找到可用的发送按钮。";
+            return res;
+        }
+        string sendName = "";
+        try { sendName = sendBtn.Cached.Name ?? ""; } catch {}
+        bool invokeAttempted;
+        bool invoked = InvokeElDetailed(sendBtn, out invokeAttempted);
+        if (!invokeAttempted) {
+            string failUrl = TryValue(cand.Doc);
+            ClearUnsentPrompt(cand.Doc, edit);
+            res["ok"] = false;
+            res["invoked"] = false;
+            res["send_button"] = sendName;
+            res["url"] = failUrl;
+            res["conversation_id"] = ExtractConvId(failUrl);
+            res["error"] = "send_invoke_failed";
+            res["message"] = "无法点击发送按钮。";
+            return res;
+        }
+        var sw = Stopwatch.StartNew();
+        SleepGuardingCloak(450);
+        bool retried = false;
+        bool confirmed = false;
+        string urlAfter = "";
+        var confirmCondition = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)
+        );
+        while (true) {
+            if (IsCommandTimedOut()) {
+                if (string.IsNullOrEmpty(urlAfter)) urlAfter = TryValue(cand.Doc);
+                break;
+            }
+            bool hasStop = false, hasDraft = false;
+            int afterCount = -1;
+            string draft = "";
+            AutomationElement stillSend = null;
+            int stillSendScore = -1;
+            try {
+                using (MakeCtrlCache().Activate()) {
+                    var controls = cand.Doc.FindAll(TreeScope.Subtree, confirmCondition);
+                    AutomationElement input = null;
+                    int bestInputScore = -1;
+                    foreach (AutomationElement el in controls) {
+                        if (IsCommandTimedOut()) break;
+                        try {
+                            var ct = el.Cached.ControlType;
+                            if (ct == ControlType.Edit) {
+                                bool quill;
+                                int inScore = ScoreInputEdit(el, cand.Doc, out quill);
+                                if (inScore > bestInputScore) {
+                                    bestInputScore = inScore;
+                                    input = el;
+                                }
+                            } else if (ct == ControlType.Button && CachedEnabled(el)) {
+                                string cls = el.Cached.ClassName ?? "";
+                                string name = el.Cached.Name ?? "";
+                                string aid = el.Cached.AutomationId ?? "";
+                                if (!hasStop && !CachedOffscreen(el) && IsDocumentStopButton(el, cand.Doc, name, cls, aid)) {
+                                    hasStop = true;
+                                }
+                                if (!retried) {
+                                    int sScore = ScoreSendButton(el, cand.Doc);
+                                    if (sScore > stillSendScore) {
+                                        stillSendScore = sScore;
+                                        stillSend = el;
+                                    }
+                                }
+                            }
+                        } catch (ElementNotAvailableException) { continue; }
+                        catch (InvalidOperationException) { continue; }
+                        catch (COMException) { continue; }
+                    }
+                    if (input != null) {
+                        try {
+                            object pat;
+                            if (input.TryGetCachedPattern(ValuePattern.Pattern, out pat)) {
+                                draft = ((ValuePattern)pat).Cached.Value;
+                                hasDraft = draft != null;
+                            }
+                        } catch (ElementNotAvailableException) {}
+                        catch (InvalidOperationException) {}
+                        catch (COMException) {}
+                    }
+                }
+            } catch {
+                hasStop = hasDraft = false;
+                stillSend = null;
+            }
+            urlAfter = TryValue(cand.Doc);
+            string afterId = ExtractConvId(urlAfter);
+            bool sameConversation = string.Equals(afterId, preConvId, StringComparison.OrdinalIgnoreCase);
+            if (preConvId != "" && ((afterId != "" && !sameConversation) || IsBareAppUrl(urlAfter))) {
+                res["ok"] = false;
+                res["error"] = "conversation_switch_mismatch";
+                res["invoked"] = invoked || invokeAttempted;
+                res["url"] = urlAfter;
+                res["conversation_id"] = afterId;
+                return res;
+            }
+            bool draftCleared = hasDraft && CleanInputText(draft) == "";
+            bool quickConfirmed = hasStop || (preConvId == "" && afterId != "") || draftCleared;
+            if (!quickConfirmed && preRespCount >= 0 && !IsCommandTimedOut()) {
+                afterCount = CountResponseGroups(cand.Doc);
+            }
+            if (quickConfirmed || (preRespCount >= 0 && afterCount > preRespCount)) {
+                confirmed = true;
+                break;
+            }
+            if (IsCommandTimedOut() || sw.ElapsedMilliseconds >= (retried ? 1500 : 2500)) break;
+            // A failed read is not evidence that the previous click was lost.
+            if (!retried && sw.ElapsedMilliseconds >= 1200 && sameConversation
+                    && (preConvId != "" || IsBareAppUrl(urlAfter))
+                    && preRespCount >= 0 && afterCount >= 0 && afterCount <= preRespCount && !hasStop
+                    && hasDraft && CleanInputText(draft) == cleanExpected && stillSend != null) {
+                retried = true;
+                bool retryAttempted;
+                invoked = InvokeElDetailed(stillSend, out retryAttempted) || invoked;
+                invokeAttempted = invokeAttempted || retryAttempted;
+                sw.Restart();
+                SleepGuardingCloak(450);
+                continue;
+            }
+            SleepGuardingCloak(150);
+        }
+        bool effectiveInvoked = invoked || invokeAttempted;
+        res["ok"] = effectiveInvoked && confirmed;
+        res["invoked"] = effectiveInvoked;
+        res["send_button"] = sendName;
+        res["url"] = urlAfter;
+        res["conversation_id"] = ExtractConvId(urlAfter);
+        if (!(bool)res["ok"]) {
+            if (!effectiveInvoked) ClearUnsentPrompt(cand.Doc, edit);
+            res["error"] = !effectiveInvoked ? "send_invoke_failed" : "send_not_confirmed";
+            res["message"] = !effectiveInvoked ? "无法点击发送按钮。" : "无法确认消息是否已发送，请先检查对话。";
+        }
+        return res;
+    }
+
+    static Dictionary<string, object> CmdNewChat(DocCandidate cand) {
+        var res = new Dictionary<string, object>();
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            res["ok"] = false;
+            res["error"] = "no_main_doc";
+            res["message"] = "Gemini 主窗口尚未就绪。";
+            return res;
+        }
+        AutomationElement target = null;
+        int bestScore = 0;
+        for (int attempt = 0; attempt < 2 && target == null && !IsCommandTimedOut(); attempt++) {
+            try {
+                using (MakeCtrlCache().Activate()) {
+                    var cond = new OrCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)
+                    );
+                    var items = cand.Doc.FindAll(TreeScope.Subtree, cond);
+                    foreach (AutomationElement el in items) {
+                        if (IsCommandTimedOut()) break;
+                        try {
+                            if (!CachedEnabled(el) || CachedOffscreen(el)) continue;
+                            string n = (el.Cached.Name ?? "").Trim();
+                            string c = el.Cached.ClassName ?? "";
+                            string aid = el.Cached.AutomationId ?? "";
+                            string v = CachedValue(el);
+                            int score = MatchesAnyExact(n, NEW_CHAT_NAMES) ? 3
+                                : (MatchesAnySub(c, NEW_CHAT_MARKERS) || MatchesAnySub(aid, NEW_CHAT_MARKERS)) ? 2
+                                : el.Cached.ControlType == ControlType.Hyperlink && IsBareAppUrl(v) ? 1 : 0;
+                            if (score > bestScore && !IsInsideMessageContent(el, cand.Doc)) {
+                                bestScore = score;
+                                target = el;
+                                if (score == 3) break;
+                            }
+                        } catch (ElementNotAvailableException) { continue; }
+                        catch (InvalidOperationException) { continue; }
+                        catch (COMException) { continue; }
+                    }
+                }
+            } catch {}
+            if (target == null && attempt == 0 && !IsCommandTimedOut() && !TryExpandSidebar(cand.Doc)) break;
+        }
+        if (IsCommandTimedOut()) return CommandTimedOutResult("新建对话超时。");
+        if (target == null) {
+            res["ok"] = false;
+            res["error"] = "new_chat_not_found";
+            res["message"] = "未找到新建对话按钮。";
+            return res;
+        }
+        string before = TryValue(cand.Doc);
+        bool alreadyBare = IsBareAppUrl(before);
+        if (RefuseNavigationWithDraft(cand.Doc, res)) return res;
+        bool invoked = InvokeEl(target);
+        var sw = Stopwatch.StartNew();
+        string url = TryValue(cand.Doc);
+        while (invoked && sw.ElapsedMilliseconds < 1500 && !IsCommandTimedOut()) {
+            if (IsBareAppUrl(url) && (!alreadyBare || sw.ElapsedMilliseconds >= 450)) break;
+            SleepGuardingCloak(150);
+            url = TryValue(cand.Doc);
+        }
+        if (invoked && IsBareAppUrl(url)) return InspectDoc(cand, false);
+        if (IsCommandTimedOut()) return CommandTimedOutResult("新建对话导航超时。");
+        res["ok"] = false;
+        res["url"] = url;
+        res["conversation_id"] = ExtractConvId(url);
+        if (!invoked) {
+            res["error"] = "new_chat_invoke_failed";
+            res["message"] = "无法点击新建对话按钮。";
+        } else {
+            res["error"] = "new_chat_not_navigated";
+            res["message"] = "未能切换到新对话。";
+        }
+        return res;
+    }
+
+    static Dictionary<string, object> CmdOpenConv(DocCandidate cand, string targetId) {
+        var res = new Dictionary<string, object>();
+        targetId = (targetId ?? "").Trim();
+        if (targetId.Contains("/")) targetId = ExtractConvId(targetId);
+        if (!Regex.IsMatch(targetId, "^[A-Za-z0-9_-]+$") || IsReservedConvSegment(targetId)) {
+            res["ok"] = false;
+            res["error"] = "invalid_conversation_id";
+            return res;
+        }
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            res["ok"] = false;
+            res["error"] = "no_main_doc";
+            res["message"] = "Gemini 主窗口尚未就绪。";
+            return res;
+        }
+        string curUrl = TryValue(cand.Doc);
+        string curId = ExtractConvId(curUrl);
+        if (string.Equals(curId, targetId, StringComparison.OrdinalIgnoreCase)) {
+            var already = InspectDoc(cand, false);
+            if (Convert.ToBoolean(already["ok"])) already["already_open"] = true;
+            return already;
+        }
+
+        AutomationElement sampleSidebarLink;
+        AutomationElement sidebarContainer;
+        AutomationElement target = TryFindConvLinkInScope(cand.Doc, cand.Doc, targetId, false, out sampleSidebarLink, out sidebarContainer);
+        if (target == null && !IsCommandTimedOut()) {
+            if (sampleSidebarLink == null) TryExpandSidebar(cand.Doc);
+            target = TryFindConvLinkInScope(cand.Doc, cand.Doc, targetId, true, out sampleSidebarLink, out sidebarContainer);
+        }
+        if (target == null && sampleSidebarLink != null && !IsCommandTimedOut()) {
+            AutomationElement scrollHost;
+            var scrollPat = SidebarScrollPattern(cand.Doc, sampleSidebarLink, out scrollHost);
+            AutomationElement scanScope = scrollHost ?? sidebarContainer ?? cand.Doc;
+            if (scrollPat != null) {
+                // If the sidebar is already scrolled down, return to top first so top conversations are not missed.
+                try {
+                    double startPercent = scrollPat.Current.VerticalScrollPercent;
+                    if (startPercent > 0.5) {
+                        bool movedToTop = false;
+                        bool movedAny = false;
+                        try {
+                            scrollPat.SetScrollPercent(ScrollPattern.NoScroll, 0.0);
+                            SleepGuardingCloak(80);
+                            double afterSet = scrollPat.Current.VerticalScrollPercent;
+                            if (afterSet <= 0.5) {
+                                movedToTop = true;
+                            } else if (Math.Abs(afterSet - startPercent) >= 0.01) {
+                                movedAny = true;
+                            }
+                        } catch {}
+                        if (!movedToTop) {
+                            for (int up = 0; up < 8 && !IsCommandTimedOut(); up++) {
+                                double p = scrollPat.Current.VerticalScrollPercent;
+                                if (p <= 0.5) { movedToTop = true; break; }
+                                scrollPat.Scroll(ScrollAmount.NoAmount, ScrollAmount.LargeDecrement);
+                                SleepGuardingCloak(120);
+                                double afterUp = scrollPat.Current.VerticalScrollPercent;
+                                if (Math.Abs(afterUp - p) >= 0.01) movedAny = true;
+                                if (afterUp <= 0.5 || Math.Abs(afterUp - p) < 0.01) { movedToTop = true; break; }
+                            }
+                        }
+                        if ((movedToTop || movedAny) && !IsCommandTimedOut()) {
+                            SleepGuardingCloak(180);
+                            AutomationElement nextSample, nextContainer;
+                            target = TryFindConvLinkInScope(scanScope, cand.Doc, targetId, true, out nextSample, out nextContainer);
+                            if (target == null && nextSample == null && scanScope != cand.Doc) {
+                                scanScope = cand.Doc;
+                                target = TryFindConvLinkInScope(cand.Doc, cand.Doc, targetId, true, out nextSample, out nextContainer);
+                            }
+                        }
+                    }
+                } catch {}
+            }
+            for (int step = 0; target == null && scrollPat != null && step < 8 && !IsCommandTimedOut(); step++) {
+                try {
+                    double prevPercent = scrollPat.Current.VerticalScrollPercent;
+                    if (prevPercent >= 99.5) break;
+                    scrollPat.Scroll(ScrollAmount.NoAmount, ScrollAmount.LargeIncrement);
+                    SleepGuardingCloak(180);
+                    AutomationElement nextSample, nextContainer;
+                    target = TryFindConvLinkInScope(scanScope, cand.Doc, targetId, true, out nextSample, out nextContainer);
+                    if (target == null && nextSample == null && scanScope != cand.Doc) {
+                        scanScope = cand.Doc;
+                        target = TryFindConvLinkInScope(cand.Doc, cand.Doc, targetId, true, out nextSample, out nextContainer);
+                    }
+                    if (target != null) break;
+                    double afterPercent = scrollPat.Current.VerticalScrollPercent;
+                    if (afterPercent >= 99.5 || Math.Abs(afterPercent - prevPercent) < 0.01) break;
+                } catch { break; }
+            }
+        }
+        if (IsCommandTimedOut() && target == null) return CommandTimedOutResult("查找对话超时。");
+        if (target == null) {
+            res["ok"] = false;
+            res["error"] = "conversation_not_found";
+            res["message"] = "侧边栏中未找到对话 " + targetId;
+            res["url"] = curUrl;
+            res["conversation_id"] = curId;
+            return res;
+        }
+        if (IsCommandTimedOut()) return CommandTimedOutResult("切换对话超时。");
+        try {
+            object pat;
+            if ((CachedOffscreen(target) || target.Current.IsOffscreen)
+                    && target.TryGetCurrentPattern(ScrollItemPattern.Pattern, out pat)) {
+                ((ScrollItemPattern)pat).ScrollIntoView();
+                SleepGuardingCloak(120);
+            }
+        } catch {}
+        if (IsCommandTimedOut()) return CommandTimedOutResult("切换对话超时。");
+        if (RefuseNavigationWithDraft(cand.Doc, res)) return res;
+        bool invoked = InvokeEl(target);
+        var sw = Stopwatch.StartNew();
+        string urlAfter = TryValue(cand.Doc);
+        while (invoked && sw.ElapsedMilliseconds < 2500 && !IsCommandTimedOut()) {
+            if (string.Equals(ExtractConvId(urlAfter), targetId, StringComparison.OrdinalIgnoreCase)
+                    && (HasMainInputLight(cand.Doc) || FindInputEdit(cand.Doc) != null || HasEnabledStopButton(cand.Doc))) {
+                break;
+            }
+            SleepGuardingCloak(150);
+            urlAfter = TryValue(cand.Doc);
+        }
+        if (invoked && string.Equals(ExtractConvId(urlAfter), targetId, StringComparison.OrdinalIgnoreCase)) {
+            return InspectDoc(cand, false);
+        }
+        if (IsCommandTimedOut()) return CommandTimedOutResult("切换对话导航超时。");
+        res["ok"] = false;
+        res["url"] = urlAfter;
+        res["conversation_id"] = ExtractConvId(urlAfter);
+        if (!invoked) {
+            res["error"] = "open_conversation_invoke_failed";
+            res["message"] = "无法打开对话 " + targetId;
+        } else {
+            res["error"] = "open_conversation_not_navigated";
+            res["message"] = "未能切换到对话 " + targetId + "。";
+        }
+        return res;
+    }
+
+    static Dictionary<string, object> CmdStopGen(DocCandidate cand, string expectedId) {
+        var res = new Dictionary<string, object> { { "ok", false }, { "stopped", false } };
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            res["error"] = "no_main_doc";
+            return res;
+        }
+        if (string.IsNullOrEmpty(expectedId)
+                || !string.Equals(ExtractConvId(TryValue(cand.Doc)), expectedId, StringComparison.OrdinalIgnoreCase)) {
+            res["error"] = "conversation_switch_mismatch";
+            return res;
+        }
+        string lookupError;
+        AutomationElement stopBtn = FindBestStopButton(cand.Doc, out lookupError);
+        if (!string.IsNullOrEmpty(lookupError)) {
+            if (lookupError == "uia_timeout" || IsCommandTimedOut())
+                return CommandTimedOutResult("查找停止按钮超时。");
+            res["error"] = "stop_lookup_failed";
+            res["message"] = lookupError;
+            return res;
+        }
+        string preUrl = TryValue(cand.Doc);
+        if (!string.Equals(ExtractConvId(preUrl), expectedId, StringComparison.OrdinalIgnoreCase)) {
+            res["error"] = "conversation_switch_mismatch";
+            res["url"] = preUrl;
+            res["conversation_id"] = ExtractConvId(preUrl);
+            return res;
+        }
+        if (stopBtn == null) {
+            res["ok"] = true;
+            res["stopped"] = false;
+            res["url"] = preUrl;
+            res["conversation_id"] = ExtractConvId(preUrl);
+            return res;
+        }
+        bool invoked = InvokeEl(stopBtn);
+        if (invoked) ReleaseCloakFocusNow();
+        bool confirmedStopped = false;
+        bool retried = false;
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 1200 && !IsCommandTimedOut()) {
+            SleepGuardingCloak(150);
+            if (IsCommandTimedOut()) break;
+            string curUrl = TryValue(cand.Doc);
+            if (!string.Equals(ExtractConvId(curUrl), expectedId, StringComparison.OrdinalIgnoreCase)) {
+                res["error"] = "conversation_switch_mismatch";
+                res["url"] = curUrl;
+                res["conversation_id"] = ExtractConvId(curUrl);
+                return res;
+            }
+            string checkErr;
+            AutomationElement checkBtn = FindBestStopButton(cand.Doc, out checkErr);
+            if (checkBtn == null && string.IsNullOrEmpty(checkErr)) {
+                string verifyUrl = TryValue(cand.Doc);
+                if (!string.Equals(ExtractConvId(verifyUrl), expectedId, StringComparison.OrdinalIgnoreCase)) {
+                    res["error"] = "conversation_switch_mismatch";
+                    res["url"] = verifyUrl;
+                    res["conversation_id"] = ExtractConvId(verifyUrl);
+                    return res;
+                }
+                confirmedStopped = true;
+                break;
+            }
+            if (!retried && sw.ElapsedMilliseconds >= 450 && !IsCommandTimedOut()) {
+                retried = true;
+                AutomationElement retryBtn = checkBtn;
+                if (retryBtn == null) {
+                    string retryErr;
+                    retryBtn = FindBestStopButton(cand.Doc, out retryErr);
+                    if (retryBtn == null && string.IsNullOrEmpty(retryErr)) {
+                        string verifyUrl = TryValue(cand.Doc);
+                        if (!string.Equals(ExtractConvId(verifyUrl), expectedId, StringComparison.OrdinalIgnoreCase)) {
+                            res["error"] = "conversation_switch_mismatch";
+                            res["url"] = verifyUrl;
+                            res["conversation_id"] = ExtractConvId(verifyUrl);
+                            return res;
+                        }
+                        confirmedStopped = true;
+                        break;
+                    }
+                }
+                if (retryBtn != null) {
+                    string checkUrl = TryValue(cand.Doc);
+                    if (!string.Equals(ExtractConvId(checkUrl), expectedId, StringComparison.OrdinalIgnoreCase)) {
+                        res["error"] = "conversation_switch_mismatch";
+                        res["url"] = checkUrl;
+                        res["conversation_id"] = ExtractConvId(checkUrl);
+                        return res;
+                    }
+                    invoked = InvokeEl(retryBtn) || invoked;
+                    if (invoked) ReleaseCloakFocusNow();
+                }
+            }
+        }
+        if (!confirmedStopped && !IsCommandTimedOut()) {
+            string finalErr;
+            AutomationElement finalBtn = FindBestStopButton(cand.Doc, out finalErr);
+            if (finalBtn == null && string.IsNullOrEmpty(finalErr)) {
+                string finalUrl = TryValue(cand.Doc);
+                if (!string.Equals(ExtractConvId(finalUrl), expectedId, StringComparison.OrdinalIgnoreCase)) {
+                    res["error"] = "conversation_switch_mismatch";
+                    res["url"] = finalUrl;
+                    res["conversation_id"] = ExtractConvId(finalUrl);
+                    return res;
+                }
+                confirmedStopped = true;
+            }
+        }
+        if (!confirmedStopped && IsCommandTimedOut()) {
+            return CommandTimedOutResult("等待停止生成确认超时。");
+        }
+        string url = TryValue(cand.Doc);
+        if (confirmedStopped && !string.Equals(ExtractConvId(url), expectedId, StringComparison.OrdinalIgnoreCase)) {
+            res["error"] = "conversation_switch_mismatch";
+            res["url"] = url;
+            res["conversation_id"] = ExtractConvId(url);
+            return res;
+        }
+        res["ok"] = confirmedStopped;
+        res["stopped"] = confirmedStopped;
+        if (!confirmedStopped) {
+            res["error"] = invoked ? "stop_not_confirmed" : "stop_invoke_failed";
+            res["message"] = invoked ? "点击停止按钮后生成仍未停止。" : "无法点击停止按钮。";
+        }
+        res["url"] = url;
+        res["conversation_id"] = ExtractConvId(url);
+        return res;
+    }
+
+    static Dictionary<string, object> CmdSetMode(DocCandidate cand, string rawMode) {
+        string target = NormalizeUiMode(rawMode);
+        var res = new Dictionary<string, object> { { "ok", false }, { "target_mode", target }, { "ui_mode", "" } };
+        if (target == "") {
+            res["error"] = "invalid_mode";
+            return res;
+        }
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            res["error"] = "no_main_doc";
+            return res;
+        }
+        var pre = InspectDoc(cand, false);
+        if (ComposerBlocked(pre, res)) return res;
+        res["ui_mode"] = pre["ui_mode"];
+        string btnName;
+        bool btnEnabled;
+        var btn = FindUiModeButton(cand.Doc, target, out btnName, out btnEnabled);
+        if (btn == null) {
+            if (IsCommandTimedOut()) return CommandTimedOutResult("查找模式切换按钮超时。");
+            res["error"] = "mode_button_not_found";
+            return res;
+        }
+        res["button_name"] = btnName;
+        if (IsButtonToggledOn(btn)) {
+            res["ok"] = true;
+            res["already_selected"] = true;
+            res["ui_mode"] = target;
+            res["current_model"] = pre["current_model"];
+            return res;
+        }
+        res["already_selected"] = false;
+        if (btnEnabled) {
+            ActivateUiMode(btn);
+            bool retriedToggle = false;
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 2500 && !IsCommandTimedOut()) {
+                SleepGuardingCloak(120);
+                // Angular may replace both segments when the selection changes.
+                btn = FindUiModeButton(cand.Doc, target, out btnName, out btnEnabled);
+                if (IsButtonToggledOn(btn)) {
+                    res["ok"] = true;
+                    res["ui_mode"] = target;
+                    return res;
+                }
+                if (!retriedToggle && btn != null && btnEnabled && sw.ElapsedMilliseconds >= 900) {
+                    retriedToggle = true;
+                    ActivateUiMode(btn);
+                }
+            }
+            if (IsCommandTimedOut()) return CommandTimedOutResult("切换模式超时。");
+        }
+        res["error"] = "mode_select_failed";
+        return res;
+    }
+
+    static Dictionary<string, object> CmdSetModel(DocCandidate cand, string rawModel) {
+        var res = new Dictionary<string, object>();
+        string target = NormalizeModel(rawModel);
+        if (string.IsNullOrEmpty(target)) {
+            res["ok"] = false;
+            res["error"] = "invalid_model";
+            res["message"] = "不支持的 Gemini 模型为 " + (rawModel ?? "");
+            return res;
+        }
+        if (cand == null || cand.Doc == null || cand.Score < 40) {
+            res["ok"] = false;
+            res["error"] = "no_main_doc";
+            res["message"] = "Gemini 主窗口尚未就绪。";
+            return res;
+        }
+
+        var pre = InspectDoc(cand, false);
+        if (ComposerBlocked(pre, res)) return res;
+
+        string pickerName;
+        var picker = FindModePickerButton(cand.Doc, out pickerName);
+        if (picker == null) {
+            if (IsCommandTimedOut()) return CommandTimedOutResult("查找模型选择按钮超时。");
+            res["ok"] = false;
+            res["error"] = "mode_picker_not_found";
+            res["current_model"] = "";
+            res["target_model"] = target;
+            res["message"] = "未找到模型选择按钮。";
+            return res;
+        }
+
+        string curModel = ParseModelFromLabel(pickerName);
+        if (curModel == target) {
+            res["ok"] = true;
+            res["already_selected"] = true;
+            res["current_model"] = curModel;
+            res["target_model"] = target;
+            res["picker_name"] = pickerName;
+            return res;
+        }
+
+        bool pickerEnabled = false;
+        try { pickerEnabled = picker.Current.IsEnabled; } catch {}
+        if (!pickerEnabled) {
+            res["ok"] = false;
+            res["error"] = "model_select_failed";
+            res["current_model"] = curModel;
+            res["target_model"] = target;
+            res["picker_name"] = pickerName;
+            res["message"] = "模型选择按钮已禁用。";
+            return res;
+        }
+
+        AutomationElement winRoot = null;
+        if (cand.Hwnd != IntPtr.Zero) {
+            try { winRoot = AutomationElement.FromHandle(cand.Hwnd); } catch {}
+        }
+
+        AutomationElement searchScope = winRoot ?? cand.Doc;
+        if (IsCommandTimedOut()) return CommandTimedOutResult("展开模型选择菜单前超时。");
+        bool switched = false;
+        bool expanded = false;
+        try {
+            try {
+                object pat;
+                if (picker.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                    var ecp = (ExpandCollapsePattern)pat;
+                    if (ecp.Current.ExpandCollapseState != ExpandCollapseState.Expanded) {
+                        ecp.Expand();
+                    }
+                    expanded = true;
+                }
+            } catch {}
+            if (!expanded && !IsCommandTimedOut()) {
+                expanded = HasVisibleModelOverlay(cand.Doc) || HasVisibleModelOverlay(searchScope) || InvokeEl(picker);
+            }
+            if (!expanded) {
+                if (IsCommandTimedOut()) return CommandTimedOutResult("展开模型选择菜单超时。");
+                res["ok"] = false;
+                res["error"] = "model_select_failed";
+                res["current_model"] = curModel;
+                res["target_model"] = target;
+                res["picker_name"] = pickerName;
+                res["message"] = "无法展开模型选择菜单。";
+                return res;
+            }
+
+            var seenOptions = new List<string>();
+            AutomationElement option = null;
+            string optName = "";
+            bool optEnabled = false;
+            var openSw = Stopwatch.StartNew();
+            while (openSw.ElapsedMilliseconds < 1500 && option == null && !IsCommandTimedOut()) {
+                option = FindModelOptionDocFirst(cand.Doc, winRoot, target, seenOptions, out optName, out optEnabled,
+                    allowPlainListFallback: openSw.ElapsedMilliseconds >= 350);
+                if (option == null) SleepGuardingCloak(90);
+            }
+
+            if (IsCommandTimedOut() && option == null) return CommandTimedOutResult("等待模型菜单展开超时。");
+            if (option == null) {
+                res["ok"] = false;
+                res["error"] = "model_option_not_found";
+                res["current_model"] = curModel;
+                res["target_model"] = target;
+                res["picker_name"] = pickerName;
+                res["seen_options"] = seenOptions;
+                res["message"] = "模型菜单中未找到 " + target + "。";
+                return res;
+            }
+
+            if (!optEnabled) {
+                res["ok"] = false;
+                res["error"] = "model_select_failed";
+                res["current_model"] = curModel;
+                res["target_model"] = target;
+                res["option_name"] = optName;
+                res["picker_name"] = pickerName;
+                res["message"] = "模型 " + target + " 已禁用。";
+                return res;
+            }
+
+            string[] activationPatterns = new string[] {
+                "SelectionItemPattern.Select",
+                "InvokePattern.Invoke",
+                "TogglePattern.Toggle"
+            };
+            string usedMethod = "";
+            string afterName = pickerName;
+            string afterModel = curModel;
+
+            foreach (string patName in activationPatterns) {
+                if (IsCommandTimedOut()) break;
+                if (!TryActivateOptionPattern(option, patName)) continue;
+                usedMethod = patName;
+                var patSw = Stopwatch.StartNew();
+                while (patSw.ElapsedMilliseconds < 1000 && !IsCommandTimedOut()) {
+                    SleepGuardingCloak(120);
+                    afterName = ReadModePickerName(cand.Doc);
+                    afterModel = ParseModelFromLabel(afterName);
+                    if (afterModel == target) {
+                        switched = true;
+                        break;
+                    }
+                }
+                if (switched || IsCommandTimedOut()) break;
+                if (!IsModePickerExpanded(cand.Doc, picker, searchScope)) break;
+                // Re-locate option before attempting next pattern while menu is still open
+                var refreshed = FindModelOptionDocFirst(cand.Doc, winRoot, target, seenOptions, out optName, out optEnabled);
+                if (refreshed == null || !optEnabled) break;
+                option = refreshed;
+            }
+
+            if (!switched && !IsCommandTimedOut()) {
+                var confirmSw = Stopwatch.StartNew();
+                while (confirmSw.ElapsedMilliseconds < 1800 && !IsCommandTimedOut()) {
+                    afterName = ReadModePickerName(cand.Doc);
+                    afterModel = ParseModelFromLabel(afterName);
+                    if (afterModel == target) {
+                        switched = true;
+                        break;
+                    }
+                    SleepGuardingCloak(150);
+                }
+            }
+
+            if (!switched && IsCommandTimedOut()) return CommandTimedOutResult("切换模型超时。");
+            res["ok"] = switched;
+            res["already_selected"] = false;
+            res["current_model"] = afterModel;
+            res["target_model"] = target;
+            res["picker_name"] = afterName;
+            res["option_name"] = optName;
+            res["method"] = usedMethod;
+            if (!switched) {
+                res["error"] = "model_select_failed";
+                res["seen_options"] = seenOptions;
+                res["message"] = "模型未能切换到 " + target + "，当前为 " + afterModel + "。";
+            }
+            return res;
+        } finally {
+            if (expanded) {
+                if (IsCommandTimedOut()) {
+                    try {
+                        object pat;
+                        if (picker != null && picker.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                            var ecp = (ExpandCollapsePattern)pat;
+                            var state = ecp.Current.ExpandCollapseState;
+                            if (state == ExpandCollapseState.Expanded || state == ExpandCollapseState.PartiallyExpanded) {
+                                ecp.Collapse();
+                            }
+                        }
+                    } catch {}
+                } else if (!switched || IsModePickerExpanded(cand.Doc, picker, searchScope)) {
+                    TryCollapseModePicker(cand.Doc, picker, searchScope);
+                }
+            }
+            ReleaseCloakFocusNow();
+        }
+    }
+
+    static int Main(string[] args) {
+        var sw = Stopwatch.StartNew();
+        _cmdSw = sw;
+        _cmdBudgetMs = 0;
+        try {
+            var filtered = new List<string>(args.Length);
+            int idx = 0;
+            while (idx < args.Length) {
+                long parsedBudget;
+                if (TryParseTimeoutFlag(args[idx], out parsedBudget)) {
+                    if (parsedBudget > 0) _cmdBudgetMs = parsedBudget;
+                    idx++;
+                    continue;
+                }
+                break;
+            }
+            for (; idx < args.Length; idx++) filtered.Add(args[idx]);
+            string cmd = filtered.Count > 0 ? filtered[0] : "";
+            bool watchdog = cmd == "primary_cloak" && filtered.Count > 1 && filtered[1] == "watchdog";
+            if (!watchdog && filtered.Count > 1) {
+                int minFlagIdx = (cmd == "send" || cmd == "open_conv" || cmd == "set_model" || cmd == "set_mode")
+                    ? 2
+                    : (cmd == "primary_cloak" ? (filtered[1] == "end" ? 4 : 2) : 1);
+                var cleaned = new List<string>(filtered.Count);
+                for (int i = 0; i < filtered.Count; i++) {
+                    long parsedBudget;
+                    if (i >= minFlagIdx && TryParseTimeoutFlag(filtered[i], out parsedBudget)) {
+                        if (parsedBudget > 0) _cmdBudgetMs = parsedBudget;
+                        continue;
+                    }
+                    cleaned.Add(filtered[i]);
+                }
+                filtered = cleaned;
+            }
+            string[] cmdArgs = filtered.ToArray();
+            // A detached watchdog may have no console handles.
+            try {
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
+            } catch (IOException) { Console.SetOut(TextWriter.Null); }
+            if (!watchdog) {
+                try {
+                    Console.SetIn(new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false)));
+                } catch (IOException) { Console.SetIn(TextReader.Null); }
+            }
+            if (cmdArgs.Length < 1) {
+                Console.WriteLine("{\"ok\":false,\"error\":\"missing_command\"}");
+                return 1;
+            }
+            EnableDpiAwareness();
+            var result = RunCommand(cmdArgs, cmd, watchdog);
+            result["elapsed_ms"] = sw.ElapsedMilliseconds;
+            var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            Console.WriteLine(ser.Serialize(result));
+            return 0;
+        } catch (Exception ex) {
+            var error = new Dictionary<string, object> {
+                { "ok", false }, { "error", "uia_unhandled_exception" },
+                { "exception_type", ex.GetType().Name }, { "message", ex.Message },
+                { "elapsed_ms", sw.ElapsedMilliseconds }
+            };
+            try { Console.WriteLine(new JavaScriptSerializer().Serialize(error)); }
+            catch (IOException) {}
+            return 1;
+        }
+    }
+
+    static Dictionary<string, object> RunCommand(string[] args, string cmd, bool watchdog) {
+        Dictionary<string, object> result;
+        if (watchdog) {
+            uint ownerPid;
+            if (args.Length >= 5 && uint.TryParse(args[2], out ownerPid) && ownerPid > 0) {
+                string cloakJsonPath = args[3];
+                int maxLeaseSec;
+                if (!int.TryParse(args[4], out maxLeaseSec)) maxLeaseSec = 90;
+                string expectedToken = args.Length > 5 ? args[5] : "";
+                result = CmdPrimaryCloakWatchdog(ownerPid, cloakJsonPath, maxLeaseSec, expectedToken);
+            } else {
+                result = new Dictionary<string, object> { { "ok", false }, { "error", "invalid_cloak_args" } };
+            }
+        } else if (cmd == "find_primary_pids") {
+            result = FindPrimaryProcs();
+        } else {
+            string arg1 = "";
+            int pidStart = 1;
+            if (cmd == "send" || cmd == "open_conv" || cmd == "set_model"
+                || cmd == "set_mode" || cmd == "primary_cloak") {
+                arg1 = args.Length >= 2 ? args[1] : "";
+                pidStart = cmd == "primary_cloak" && arg1 == "end" ? 4 : 2;
+            }
+            string expectedId = "";
+            const string convFlag = "--conversation=";
+            if ((cmd == "send" || cmd == "stop_gen") && pidStart < args.Length
+                    && args[pidStart].StartsWith(convFlag, StringComparison.Ordinal)) {
+                expectedId = args[pidStart++].Substring(convFlag.Length);
+            }
+            bool wasIconic = false;
+            bool wasVisible = true;
+            bool wasTopmost = false, restoreMaximized = false;
+            long targetHwndVal = 0, origPrevHwnd = 0;
+            if (cmd == "primary_cloak" && arg1 == "end") {
+                while (pidStart < args.Length) {
+                    string flag = args[pidStart].ToLowerInvariant();
+                    if (flag == "--was-iconic") {
+                        wasIconic = true;
+                    } else if (flag == "--was-hidden") {
+                        wasVisible = false;
+                    } else if (flag.StartsWith("--hwnd=")) {
+                        long.TryParse(flag.Substring(flag.IndexOf('=') + 1), out targetHwndVal);
+                    } else if (!ParsePlacementFlag(flag, ref wasTopmost, ref restoreMaximized, ref origPrevHwnd)) {
+                        break;
+                    }
+                    pidStart++;
+                }
+            }
+            var pids = new HashSet<uint>();
+            for (int i = pidStart; i < args.Length; i++) {
+                uint p;
+                if (uint.TryParse(args[i], out p) && p > 0) pids.Add(p);
+            }
+
+            if (cmd == "primary_cloak") {
+                long origEx, prev;
+                if (arg1 == "begin") {
+                    result = CmdPrimaryCloak(arg1, pids, 0, IntPtr.Zero);
+                } else if (arg1 == "end" && args.Length >= 4 && long.TryParse(args[2], out origEx) && long.TryParse(args[3], out prev)) {
+                    result = CmdPrimaryCloak(arg1, pids, origEx, new IntPtr(prev), wasIconic,
+                        targetHwndVal > 0 ? new IntPtr(targetHwndVal) : IntPtr.Zero, wasVisible,
+                        wasTopmost, restoreMaximized, origPrevHwnd > 0 ? new IntPtr(origPrevHwnd) : IntPtr.Zero);
+                } else {
+                    result = new Dictionary<string, object> { { "ok", false }, { "error", "invalid_cloak_args" } };
+                }
+            } else {
+                if (IsCommandTimedOut()) return CommandTimedOutResult("等待界面自动化助手响应超时。");
+                IntPtr primaryHwnd;
+                List<DocCandidate> docCandidates = null;
+                var cand = cmd == "diagnose_uia"
+                    ? FindMainDocWithCandidates(pids, out primaryHwnd, out docCandidates, stopOnBestVisible: false)
+                    : FindMainDoc(pids, out primaryHwnd);
+                if (IsCommandTimedOut()) return CommandTimedOutResult("查找 Gemini 主窗口超时。");
+                if (cmd == "diagnose_uia") {
+                    // Strictly read-only: never alters focus, cloak, foreground lock, or UI state.
+                    return CmdDiagnoseUia(cand, docCandidates, primaryHwnd);
+                }
+                IntPtr prevFg = GetForegroundWindow();
+                uint prevFgPid = GetWindowPid(prevFg);
+                bool wasCloaked = IsCloakedPrimaryWindow(primaryHwnd);
+                bool isMutating = (cmd == "send" || cmd == "new_chat" || cmd == "open_conv" || cmd == "stop_gen" || cmd == "set_model" || cmd == "set_mode");
+                if (wasCloaked && isMutating) {
+                    _cloakHwnd = primaryHwnd;
+                    _cloakPrevFg = prevFg;
+                    _cloakPids = pids;
+                }
+                bool fgLocked = false;
+                if (wasCloaked && isMutating && prevFg != IntPtr.Zero && prevFgPid != 0 && !pids.Contains(prevFgPid)) {
+                    fgLocked = LockSetForegroundWindow(LSFW_LOCK);
+                    AllowSetForegroundWindow(prevFgPid);
+                }
+                _cloakFgLocked = fgLocked;
+                try {
+                    if (cmd == "inspect" || cmd == "poll") {
+                        result = InspectDoc(cand, cmd == "poll", primaryHwnd);
+                    } else if (cmd == "send") {
+                        string payload = (arg1 == "-") ? Console.In.ReadToEnd() : DecodeB64(arg1);
+                        result = CmdSend(cand, payload, expectedId);
+                    } else if (cmd == "new_chat") {
+                        result = CmdNewChat(cand);
+                    } else if (cmd == "open_conv") {
+                        result = CmdOpenConv(cand, DecodeB64(arg1));
+                    } else if (cmd == "stop_gen") {
+                        result = CmdStopGen(cand, expectedId);
+                    } else if (cmd == "set_model") {
+                        result = CmdSetModel(cand, arg1);
+                    } else if (cmd == "set_mode") {
+                        result = CmdSetMode(cand, arg1);
+                    } else {
+                        result = new Dictionary<string, object> { { "ok", false }, { "error", "unknown_command" } };
+                    }
+                } finally {
+                    IntPtr effectivePrevFg = _cloakPrevFg != IntPtr.Zero ? _cloakPrevFg : prevFg;
+                    _cloakFgLocked = false;
+                    _cloakHwnd = IntPtr.Zero;
+                    _cloakPrevFg = IntPtr.Zero;
+                    _cloakPids = null;
+                    if (fgLocked) LockSetForegroundWindow(LSFW_UNLOCK);
+                    if (wasCloaked && isMutating) GuardCloakAfterAction(primaryHwnd, effectivePrevFg, pids);
+                }
+            }
+        }
+        return result;
+    }
+}

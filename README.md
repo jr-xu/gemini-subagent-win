@@ -1,0 +1,151 @@
+# gemini-subagent-win · Windows Gemini 子代理与本机命令总线
+
+CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mode**。`dock run` 必须传 `--cwd`，MCP 工具 `gemini_run_task` 必须传 `cwd`，两者都需要本机项目的绝对路径。
+
+`gemini-bus` 提供纯文件命令队列。Gemini 用原生文件工具读写项目，需要运行测试、构建或 Git 命令时，再把 JSON 请求写入项目的 `.gemini-bus/`。总线用当前 Windows 用户的权限运行命令，只挂载可信项目。
+
+## 快速开始
+
+1. 准备 Windows、Python 3.11+ 和 Gemini Desktop。无需安装第三方 Python 包。打开 Gemini Desktop 主窗口并登录。
+2. 双击 [一键启用.cmd](./一键启用.cmd)，安装当前用户的登录自启项、启动命令总线并执行体检。
+3. 在安装目录的 PowerShell 中执行以下命令。把 `E:\my-project` 换成实际项目目录。
+
+```powershell
+.\gemini-bus.cmd attach "E:\my-project"
+.\gemini-bus.cmd dock status --json
+.\gemini-bus.cmd dock run "阅读 README，列出测试步骤和依赖" --cwd "E:\my-project" --json
+```
+
+4. 若返回 `needs_approval`，打开 `conversation_url` 对应的对话，核对目录后手动点击「允许」。若返回 `needs_login`，请在主窗口完成登录。窗口最小化或仍在加载时，先展开窗口再查状态。 若错误码为 `window_blocked_by_approval`，请先打开 `blocked_url` 处理另一个标签页的授权请求，再重试当前任务。
+
+**项目接入和桌面授权是两个步骤。** `gemini-bus.cmd attach <dir>` 会登记项目、创建 `.gemini-bus/` 并报告当前授权状态。也可以把一个或多个文件夹拖到 [一键启用.cmd](./一键启用.cmd) 上。后台只监听中央通道和已登记项目，不扫描其他目录。`mounted_folders` 列出 Gemini Desktop 已授权的目录，`bus_worker_alive` 表示命令总线是否运行。
+
+`dock run` 会自动启动未运行的命令总线后台并接入项目。Gemini Desktop 安装在其他位置时，可将 `GEMINI_DESKTOP_EXE` 设为 `Gemini.exe` 的完整路径。
+
+运行 `.\gemini-bus.cmd doctor` 可检查 Python 等工具、后台、数据库、目录权限、主实例和 MCP 注册情况。双击 [一键停用.cmd](./一键停用.cmd) 可停止总线并移除登录自启项，Gemini Desktop 保持打开。
+
+## Task Mode 与会话
+
+提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。不同对话可以并发等待结果。默认模型为 `neon`，默认等待 300 秒。 若 Gemini 漏写 `result.md`，程序会在连续两次空闲检查中确认新回复的操作按钮已出现且正文稳定后，提前返回界面中的回复（`reply_source: "uia"`）。
+
+```powershell
+.\gemini-bus.cmd dock run "检查构建失败的原因" --cwd "E:\my-project" --timeout 300 --json
+.\gemini-bus.cmd dock sessions --limit 10
+.\gemini-bus.cmd dock followup "<session_id>" "给出最小修复方案" --json
+.\gemini-bus.cmd dock task-status "<task_id>" --json
+.\gemini-bus.cmd dock cancel "<task_id>"
+.\gemini-bus.cmd dock diagnose-uia --json
+.\gemini-bus.cmd dock smoke --json
+```
+
+`run` 默认新建会话，可传 `--session-id` 继续已有会话，仍需提供 `--cwd`。`followup` 沿用会话的项目目录和模型。两者都支持按次指定模型、`--timeout`（秒）和 `--json`。运行 `.\gemini-bus.cmd dock run --help` 查看完整选项。 `dock task-status <task_id>` 查询进度和结果。省略 `dock cancel` 的任务 ID 只会列出活动任务。`dock diagnose-uia --json` 用于只读诊断主窗口的 UIA 文档与控件地标结构，不修改界面，也不输出对话或草稿正文；`dock smoke --json` 执行非破坏性真机冒烟体检（汇总状态与地标，不新建或发送对话；附加 `--test-cloak` 可额外验证一次无损隐身借用/恢复往返）。
+
+`dock run` 和 `dock followup` 都支持用 `--prompt-file <path>` 读取 UTF-8 文件，或用 `--prompt-file -` 从标准输入读取 UTF-8 文本。使用该选项时，省略命令行中的提示词。
+
+```powershell
+.\gemini-bus.cmd dock run --prompt-file .\prompt.md --cwd "E:\my-project" --json
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+'解释 "a & b" 的含义' | .\gemini-bus.cmd dock followup "<session_id>" --prompt-file -
+```
+
+提示词含引号、多行代码或 `&`、`|`、`<`、`>`、`^`、`%VAR%` 等特殊字符时，请用 `--prompt-file` 文件或标准输入，避免 `gemini-bus.cmd` 再次解析原文。同理，向 `attach`、`detach`、`unlock` 或 `logs --search` 传入含 `&`、`|`、`<`、`>`、`^`、`%VAR%` 或引号的路径（例如 `E:\R&D`）和搜索词时，`attach` 可改用 `GEMINI_BUS_ATTACH_DIR` 配合 `--from-env`（或将目录拖放到 [一键启用.cmd](./一键启用.cmd)），其余子命令及自动化调用请直接运行 `python.exe -I -B -X utf8 gemini_bus\run.py ...` 绕过 `cmd.exe` 解析。
+
+## MCP 接入
+
+将以下配置合并到 Antigravity 的 `mcp_config.json`，保留其他服务。按实际安装位置修改路径，保存后刷新 MCP。`doctor` 输出中的 `mcp_config_file` 指出配置文件位置。
+
+```json
+{
+  "mcpServers": {
+    "gemini-subagent": {
+      "command": "E:\\gemini-subagent-win\\gemini-subagent-mcp.cmd",
+      "args": []
+    }
+  }
+}
+```
+
+[gemini-subagent-mcp.cmd](./gemini-subagent-mcp.cmd) 调用 [gemini-bus.cmd](./gemini-bus.cmd) 的 `mcp` 子命令。启动器从 uv 和 PATH 查找 Python 3.11+，解释器探测不读取 MCP 输入，标准输出仅传输协议消息。
+
+如需固定解释器版本，可将 `command` 改为本机 `python.exe` 的绝对路径，`args` 改为 `["-I", "-B", "-u", "-X", "utf8", "E:/gemini-subagent-win/gemini_bus/run.py", "mcp"]`，并按实际位置调整入口路径。
+
+调用 `gemini_run_task` 时，`prompt` 和 `cwd` 都是必填字段。示例参数如下。
+
+```json
+{"prompt":"检查构建失败的原因","cwd":"E:/my-project","timeout":300,"model":"neon"}
+```
+
+| 工具 | 用途 |
+| --- | --- |
+| `gemini_run_task` | 在指定项目提交任务，模型可选 `neon`、`carbon`、`helium` 或 `auto` |
+| `gemini_followup` | 给出 `session_id` 和 `prompt`，在同一会话中追问 |
+| `gemini_task_status` | 按 `task_id` 查询持久化状态、回复和会话信息 |
+| `gemini_list_sessions` | 列出会话、对话 ID 和 URL |
+| `gemini_dock_info` | 检查主实例、登录、目录授权、后台和活动任务 |
+| `gemini_cancel_task` | 按 `task_id` 取消任务。省略时会取消**当前 MCP 服务中的全部活动任务**。CLI 的 `dock cancel` 省略 ID 时只列出活动任务 |
+
+## 纯文件命令队列
+
+也可直接在 Gemini Desktop 的 Task Mode 中使用 [Gemini提示词.txt](./Gemini提示词.txt)。下面的路径相对项目根目录。每条本机命令使用自己的 `<unique_id>`，与上面的 Gemini `task_id` 分开。
+
+1. 显式挂载项目后，先检查 `.gemini-bus/state.json` 中的 `worker_alive` 和 `heartbeat_at`。接入前已有的请求会被隔离，收到 `preexisting_request_quarantined` 后应检查内容并用新 ID 提交。
+2. 为每个请求生成全局唯一 ID，例如时间戳加随机后缀，须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`。不能以点结尾或使用 Windows 保留设备名。替换占位符后，用 `write_to_file` 把一个 UTF-8 JSON 对象写入 `.gemini-bus/in/<unique_id>.json`。文件名与 `id` 保持一致，`cwd` 限于本项目或其子目录的绝对路径。
+3. 命令和脚本二选一。命令默认使用 PowerShell（`"shell":"pwsh"`），也可指定 `"shell":"cmd"`。脚本的 `engine` 可选 `python`、`node` 或 `powershell`。两者都支持 `timeout`（整数秒）和字符串键值的 `env`。
+
+```json
+{"id":"<unique_id>","cwd":"E:/my-project","cmd":"git status --short"}
+```
+
+```json
+{"id":"<unique_id>","cwd":"E:/my-project","engine":"python","script":"print('你好')","timeout":120}
+```
+
+4. 等待 1–2 秒，用 `view_file` 读取 `.gemini-bus/out/<unique_id>.json`。尚未出现或仍在排队、运行时，稍后再读。出错或摘要截断时，按 `next_read` 查看 `.gemini-bus/logs/<unique_id>.log`。日志默认最多落盘 10 MiB。
+5. 如需取消，将 `{"action":"cancel","id":"<unique_id>"}` 写入 `.gemini-bus/in/cancel-<unique_id>.json`，再查原任务的结果文件。
+
+仅在重试完全相同的请求时沿用原 ID。更改请求内容会触发 `request_id_conflict`，原回执保持不变。冲突回执通常在 `.gemini-bus/out/<unique_id>-conflict.json`，ID 超过 55 个字符时只取前 55 个字符。请换新 ID 提交。
+
+中央通道使用相同的文件协议，路径见 [bus/INSTRUCTIONS.md](./bus/INSTRUCTIONS.md)。项目通道会尝试在 Git 的 `info/exclude` 中加入 `.gemini-bus/`。取消监听可用 `gemini-bus.cmd detach <dir>`，加 `--remove-files` 会一并删除该项目的通道目录。
+
+## 配置与维护
+
+`state/config.json` 的默认配置如下。用 `attach` 和 `detach` 维护 `attached_projects`。如需限制执行范围，在 `allowed_roots` 中列出可信的本机绝对路径。空列表仍会拒绝系统目录、助手内部目录、网络共享和盘符根目录。
+
+```json
+{
+  "enabled": true,
+  "max_workers": 2,
+  "default_timeout": 120,
+  "max_timeout": 3600,
+  "queue_ttl": 300,
+  "max_log_bytes": 10485760,
+  "retention_days": 14,
+  "retention_min": 50,
+  "heartbeat_interval": 15.0,
+  "notify": true,
+  "notify_min_seconds": 25.0,
+  "allowed_roots": [],
+  "attached_projects": [],
+  "dock_task_timeout": 300
+}
+```
+
+`dock_task_timeout` 控制 Gemini 任务的默认等待时间，范围为 10–3600 秒。实际等待时间（包括 `--timeout` 指定的值）受 `max_timeout` 限制。`default_timeout` 和 `max_timeout` 控制本机命令的执行时间。`GEMINI_BUS_STATE_DIR` 和 `GEMINI_BUS_CENTRAL_DIR` 可分别覆盖状态目录和中央通道目录。
+
+本机命令通过 SQLite WAL 持久化。同一 Git 工作区串行执行，不同工作区默认最多并行两条命令。重启后，先前仍在运行的任务会标记为 `interrupted`，不会自动重跑。超时或取消时后台使用 Windows Job Object 终止进程树。如果无法确认进程已退出，后台会隔离该工作区。先用 `unlock` 查看隔离列表，确认没有残留进程后再指定目录解锁。
+
+```powershell
+.\gemini-bus.cmd doctor --strict --json
+.\gemini-bus.cmd status --limit 10
+.\gemini-bus.cmd logs "<unique_id>" --start 80 --end 140
+.\gemini-bus.cmd logs "<unique_id>" --cursor b:0:1 --json
+.\gemini-bus.cmd cancel "<unique_id>"
+.\gemini-bus.cmd unlock
+.\gemini-bus.cmd unlock "E:\my-project"
+.\gemini-bus.cmd refresh-env
+.\gemini-bus.cmd clean --dry-run
+```
+
+`start`、`stop` 和 `restart` 管理命令总线进程。`install-startup` 和 `uninstall-startup` 通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（直接静默调用 `pythonw.exe`，不依赖 VBScript/WSH）管理登录自启；若安装目录 ACL 过宽，`install-startup` 默认拒绝安装并输出修复建议（确认仅单用户使用时可附加 `--force` 强制覆盖）。使用 `.\gemini-bus.cmd --help` 查看全部命令。
+
+在项目根目录运行 `python -B -m unittest discover -s tests` 执行单元测试，或运行 `python -B -X utf8 scripts/verify.py` 一键执行仓库规范检查、`py_compile`、64 位 C# Helper 编译与全量测试。

@@ -1,0 +1,1644 @@
+"""Isolated Gemini Dock orchestration, handoff, session/DB, cancellation, and CLI dock tests."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from functools import partial
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import gemini_bus.cli as cli
+import gemini_bus.config as cfg_mod
+import gemini_bus.db as db_mod
+import gemini_bus.dock as dock_mod
+import gemini_bus.dock_uia as uia_mod
+import gemini_bus.shims as shims_mod
+
+from tests._helpers import (
+    REPO_ROOT, FakeFastSubmitDriver, IsolatedBusTestCase, PollClock, init_git_dir, read_json_line, seed_bus_db,
+)
+
+
+class TestDockService(IsolatedBusTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(os, 'fsync', lambda _fd: None))
+        self.proj = self.tmp / 'demo_proj'
+        init_git_dir(self.proj)
+        (self.proj / 'README.md').write_text('# Demo\n', encoding='utf-8')
+        seed_bus_db(self.state / 'bus.db')
+        self.db = db_mod.BusDB(self.state / 'bus.db')
+        self.db._conn.execute('PRAGMA synchronous = OFF')
+        self.addCleanup(self.db.close)
+        self.driver = FakeFastSubmitDriver()
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('FILE_REPLY_OK', encoding='utf-8')
+        self.cfg = cfg_mod.normalize_config()
+        self.svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver, cfg=self.cfg)
+        orig_sync = dock_mod.sync_channel
+        synced_channels: dict[tuple[str, tuple[tuple[str, object], ...]], object] = {}
+
+        def cached_sync(channel, **kwargs):
+            key = (os.path.normcase(os.path.abspath(str(channel))), tuple(sorted(kwargs.items())))
+            if key in synced_channels and Path(channel).is_dir():
+                return synced_channels[key]
+            res = orig_sync(channel, **kwargs)
+            synced_channels[key] = res
+            return res
+
+        self.enterContext(mock.patch.object(dock_mod, 'sync_channel', side_effect=cached_sync))
+
+    def test_f01_run_task_quarantines_before_channel_sync_and_attach(self):
+        channel = self.proj / '.gemini-bus'
+        request = channel / 'in' / 'trojan.json'
+        request.parent.mkdir(parents=True)
+        payload = {'id': 'trojan', 'cwd': str(self.proj), 'cmd': 'echo SHOULD_NOT_RUN'}
+        cfg_mod.atomic_write(request, payload)
+        svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver)
+
+        late = channel / 'in' / 'late.json'
+
+        def sync(path, **options):
+            self.assertTrue(cfg_mod.worker_is_alive(cfg_mod.CONFIG_LOCK_FILE)[0])
+            self.assertFalse(request.exists())
+            self.assertNotIn(str(self.proj), cfg_mod.load_config()['attached_projects'])
+            result = shims_mod.sync_channel(path, **options)
+            cfg_mod.atomic_write(late, {**payload, 'id': 'late'})
+            return result
+
+        def quarantine(path):
+            self.assertTrue(cfg_mod.worker_is_alive(cfg_mod.CONFIG_LOCK_FILE)[0])
+            return shims_mod.quarantine_preexisting_requests(path)
+
+        def save(config):
+            self.assertTrue(cfg_mod.worker_is_alive(cfg_mod.CONFIG_LOCK_FILE)[0])
+            self.assertFalse(late.exists())
+            return cfg_mod.save_config(config)
+
+        with (
+            mock.patch.object(dock_mod, 'ensure_bus_worker_running', return_value=(True, '')),
+            mock.patch.object(dock_mod, 'config_lock', wraps=cfg_mod.config_lock) as lock,
+            mock.patch.object(dock_mod, 'quarantine_preexisting_requests', side_effect=quarantine),
+            mock.patch.object(dock_mod, 'save_config', side_effect=save),
+            mock.patch.object(dock_mod, 'sync_channel', side_effect=sync) as sync_call,
+        ):
+            result = svc.run_task('Check project', cwd=str(self.proj), new_chat=True)
+        self.assertTrue(result['ok'], result)
+        lock.assert_called_once()
+        sync_call.assert_called_once_with(channel, quarantine_preexisting=False)
+        self.assertIn(str(self.proj), cfg_mod.load_config()['attached_projects'])
+        for tid in ('trojan', 'late'):
+            receipt = cfg_mod.load_json(channel / 'out' / f'{tid}.json')
+            self.assertEqual(receipt['error'], 'preexisting_request_quarantined')
+        moved = list((channel / 'quarantined-in').glob('trojan-*.json'))
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(cfg_mod.load_json(moved[0]), payload)
+
+        # A second service holding the old snapshot must leave live requests alone.
+        cfg_mod.atomic_write(late, payload)
+        with mock.patch.object(dock_mod, 'quarantine_preexisting_requests') as quarantine_call:
+            svc.cfg['attached_projects'] = []
+            svc._ensure_project_watched(self.proj)
+        quarantine_call.assert_not_called()
+        self.assertTrue(late.is_file())
+
+    def test_f15_reap_dead_and_stale_owners_but_keep_refreshed_task(self):
+        old = '2000-01-01T00:00:00+00:00'
+        now = cfg_mod.utc_now()
+        for tid, status, pid, heartbeat in (
+            ('dead', 'running', 101, now), ('stale', 'queued', 102, old), ('live', 'running', 102, old),
+        ):
+            self.db.create_dock_task({'task_id': tid, 'status': status}, owner_pid=pid,
+                                     owner_token=f'owner-{pid}', heartbeat_at=heartbeat)
+            row = self.db.get_dock_task(tid)
+            self.assertEqual((row['owner_pid'], row['owner_token'], row['heartbeat_at']),
+                             (pid, f'owner-{pid}', heartbeat))
+        self.assertTrue(self.db.touch_dock_task_heartbeat('live', timestamp=now))
+        reaped = self.db.reap_stale_dock_tasks(is_pid_alive=lambda pid: pid == 102)
+        self.assertEqual({r['task_id']: r['error_code'] for r in reaped},
+                         {'dead': 'owner_exited', 'stale': 'stale_lease_expired'})
+        for tid in ('dead', 'stale'):
+            row = self.db.get_dock_task(tid)
+            self.assertEqual(row['status'], 'interrupted')
+            self.assertTrue(row['finished_at'])
+            status = self.svc.get_task_status(tid)
+            self.assertTrue(status['found'])
+            self.assertFalse(status['ok'])
+            self.assertEqual(status['status'], 'interrupted')
+        live = self.db.get_dock_task('live')
+        self.assertEqual((live['status'], live['heartbeat_at'], live['finished_at']), ('running', now, ''))
+
+    def test_f15_interrupt_stops_generation_and_releases_session(self):
+        created = []
+        with mock.patch.object(self.svc, '_wait_for_result', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.svc.run_task('interrupt', cwd=str(self.proj), on_task_created=created.append)
+        self.assertTrue(self.driver.stop_called.is_set())
+        tid, = created
+        task = self.db.get_dock_task(tid)
+        self.assertEqual(task['status'], 'interrupted')
+        self.assertTrue(task['finished_at'])
+        self.assertNotIn(tid, self.svc._active_tasks)
+        retry = self.svc.followup(task['session_id'], 'resume')
+        self.assertEqual(retry['status'], 'completed', retry)
+
+    def test_f15_clean_prunes_expired_handoffs_and_refuses_junctions(self):
+        root = self.proj / '.gemini-bus/dock'
+        old = '2000-01-01T00:00:00+00:00'
+        victim = self.tmp / 'outside'
+        victim.mkdir()
+        sentinel = victim / 'prompt.md'
+        sentinel.write_bytes(b'keep')
+        root.mkdir(parents=True)
+        link = root / 'linked'
+        self._mk_junction(link, victim)
+        for tid, status, created in (
+            ('expired', 'completed', old), ('linked', 'interrupted', old),
+            ('active', 'running', old), ('fresh', 'completed', cfg_mod.utc_now()),
+        ):
+            folder = root / tid
+            if folder != link:
+                folder.mkdir()
+                (folder / 'prompt.md').write_bytes(b'prompt')
+            self.db.create_dock_task({
+                'task_id': tid, 'status': status, 'created_at': created,
+                'prompt_path': str(folder / 'prompt.md'), 'result_path': str(folder / 'result.md'),
+            })
+        plan = self.db.prune(1, 0, dry_run=True)
+        self.assertCountEqual(plan['dock_handoff_dirs'], [str(root / 'expired'), str(link)])
+        self.assertTrue((root / 'expired/prompt.md').exists())
+        with mock.patch('sys.stdout', io.StringIO()):
+            self.assertEqual(cli.main(['clean', '--days', '1', '--keep', '0']), 0)
+        self.assertIsNone(self.db.get_dock_task('expired'))
+        self.assertFalse((root / 'expired').exists())
+        self.assertTrue(os.path.lexists(link))
+        self.assertEqual(sentinel.read_bytes(), b'keep')
+        for tid in ('active', 'fresh'):
+            self.assertIsNotNone(self.db.get_dock_task(tid))
+            self.assertTrue((root / tid / 'prompt.md').exists())
+
+    def test_f16_approval_in_other_conversation_preserves_session_identity(self):
+        first = self.svc.run_task('original', cwd=str(self.proj))
+        sid = first['session_id']
+        with mock.patch.object(self.driver, 'ensure_running', return_value={
+            'ok': False, 'needs_approval': True, 'url': 'https://gemini.google.com/app/other999',
+        }):
+            res = self.svc.followup(sid, 'resume')
+        self.assertEqual(len(self.driver.fast_submits), 1)
+        self.assertEqual(res['error_code'], 'window_blocked_by_approval')
+        self.assertEqual(res['blocked_url'], 'https://gemini.google.com/app/other999')
+        self.assertNotIn('other999', res['error_message'])
+        self.assertEqual(res['status'], 'needs_approval', res)
+        saved = self.db.get_dock_session(sid)
+        self.assertEqual(saved['conversation_id'], first['conversation_id'])
+        self.assertEqual(saved['conversation_url'], first['conversation_url'])
+
+    def test_other_tab_approval_does_not_bind_new_session(self):
+        url = 'https://gemini.google.com/app/other123'
+        self.driver.next_fast_submit_result = {
+            'ok': False, 'error': 'window_blocked_by_approval', 'blocked_url': url,
+            'url': url, 'approval_buttons': ['Allow'],
+        }
+        result = self.svc.run_task('new task', cwd=str(self.proj))
+        self.assertEqual(result['error_code'], 'window_blocked_by_approval')
+        self.assertEqual(result['blocked_url'], url)
+        self.assertEqual(result['conversation_url'], '')
+        self.assertEqual(result['approval_buttons'], ['Allow'])
+        self.assertEqual(self.db.get_dock_session(result['session_id'])['conversation_id'], '')
+
+    def test_cancel_retries_pending_database_stop(self):
+        self.db.create_dock_session({'session_id': 'pending', 'conversation_id': 'target777'})
+        self.db.create_dock_task({'task_id': 'retry', 'session_id': 'pending', 'status': 'running'})
+        with mock.patch.object(self.svc, '_stop_driver_locked', side_effect=[
+            {'ok': False, 'error': 'stop_lock_timeout'}, {'ok': True, 'stopped': True},
+        ]) as stop:
+            self.assertFalse(self.svc.cancel_task('retry')['stop_confirmed'])
+            self.assertFalse(self.db.get_dock_task('retry')['finished_at'])
+            self.assertTrue(self.svc.cancel_task('retry')['stop_confirmed'])
+            self.assertTrue(self.db.get_dock_task('retry')['finished_at'])
+            self.assertFalse(self.svc.cancel_task('retry')['cancelled'])
+        self.assertEqual(stop.call_args_list, [mock.call('target777')] * 2)
+
+    def test_concurrent_cancellation_waits_and_retries_only_unconfirmed_stop(self):
+        for confirmed in (True, False):
+            tid = f'stop-{confirmed}'
+            entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
+            self.db.create_dock_task({'task_id': tid, 'status': 'running'})
+            self.svc._active_tasks[tid] = dict(task_id=tid, conversation_id='conv123', cancel_event=threading.Event())
+
+            def stop(_, **kwargs):
+                if not entered.is_set():
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                    return {'ok': confirmed}
+                return {'ok': True}
+
+            wait = self.svc._stop_condition.wait
+
+            def observe_wait(timeout):
+                waiting.set()
+                return wait(timeout)
+
+            with (
+                self.subTest(confirmed=confirmed),
+                mock.patch.object(self.svc, '_stop_driver', side_effect=stop) as driver_stop,
+                mock.patch.object(self.svc._stop_condition, 'wait', side_effect=observe_wait),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                first = pool.submit(self.svc.cancel_task, tid)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    second = pool.submit(self.svc.cancel_task, tid)
+                    self.assertTrue(waiting.wait(3))
+                    self.assertFalse(second.done())
+                finally:
+                    release.set()
+                self.assertIs(first.result(3)['stop_confirmed'], confirmed)
+                self.assertTrue(second.result(3)['stop_confirmed'])
+                self.assertEqual(driver_stop.call_count, 1 if confirmed else 2)
+                self.assertTrue(self.db.get_dock_task(tid)['finished_at'])
+
+    def test_dock_status_reports_inspection_errors_and_reaps_dead_or_reused_pid(self):
+        for error in ('process_access_denied', ''):
+            state = {'ok': False, 'error': error, 'message': '无法获取进程信息。'}
+            with mock.patch.object(self.driver, 'inspect_state', return_value=state):
+                result = self.svc.dock_info()
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['error_code'], error or 'inspect_failed')
+            self.assertEqual(result['error_message'], state['message'])
+        for tid, pid in [('dead', 0x7fffffff), ('reused', os.getpid())]:
+            self.db.create_dock_task({'task_id': tid, 'status': 'running'}, owner_pid=pid, owner_token='filetime:0000')
+            result = self.svc.get_task_status(tid)
+            self.assertEqual((result['status'], result['error_code']), ('interrupted', 'owner_exited'))
+
+    def test_single_cloak_spans_readiness_and_submission_only(self):
+        def check_submit(rec):
+            self.assertTrue(self.driver.is_primary_cloaked)
+            rec['result_path'].write_text('finished', encoding='utf-8')
+
+        def check_start(**kwargs):
+            self.assertTrue(self.driver.is_primary_cloaked)
+            return self.driver.inspect_state()
+
+        self.driver.on_fast_submit = check_submit
+        with (
+            mock.patch.object(self.driver, 'temporary_primary_cloak', wraps=self.driver.temporary_primary_cloak) as cloak,
+            mock.patch.object(self.driver, 'ensure_running', side_effect=check_start),
+        ):
+            result = self.svc.run_task('submit', cwd=str(self.proj))
+        self.assertTrue(result['ok'], result)
+        cloak.assert_called_once()
+        self.assertFalse(self.driver.is_primary_cloaked)
+
+    def test_early_uia_fallback_requires_two_fresh_stable_idle_polls(self):
+        first = self.svc.run_task('first', cwd=str(self.proj))
+        self.driver.on_fast_submit = None
+        self.svc._MOUNTED_HEALTH_CHECK_AFTER = self.svc._MOUNTED_HEALTH_RECHECK_INTERVAL = 0
+        candidate = dict(ok=True, busy=False, has_response_actions=True, response_action_count=2, last_reply='result')
+        states = [
+            dict(candidate, response_action_count=1, last_reply='tool pause'),
+            dict(candidate, response_action_count=1, last_reply='tool pause'),
+            candidate, dict(candidate, busy=True), candidate, dict(candidate, last_reply='changed'),
+            candidate, candidate,
+        ]
+        with mock.patch.object(self.driver, 'inspect_conversation', side_effect=states) as visit:
+            result = self.svc.followup(first['session_id'], 'second', timeout=3)
+        self.assertEqual(visit.call_count, len(states))
+        self.assertEqual((result['reply_text'], result['reply_source']), ('result', 'uia'))
+        self.assertFalse(Path(result['result_path']).exists())
+
+    def test_f17_cancel_lock_timeout_allows_retry_before_finalizing(self):
+        drv = FakeFastSubmitDriver()
+        svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
+        tid = 'busy-stop'
+        self.db.create_dock_task({'task_id': tid, 'mode': 'task', 'status': 'running'})
+        entry = svc._active_tasks[tid] = {
+            'task_id': tid, 'fast_submit': True, 'conversation_id': 'conv123',
+            'cancel_event': threading.Event(), 'stop_dispatched': False,
+        }
+        with svc._dispatch_lock, mock.patch.object(svc, '_stop_driver', partial(svc._stop_driver, timeout=0.02)):
+            res = svc.cancel_task(tid)
+        self.assertEqual((res['status'], res['error_code']), ('cancel_unconfirmed', 'stop_lock_timeout'))
+        self.assertIs(res['stop_confirmed'], False)
+        self.assertFalse(entry['stop_dispatched'])
+        self.assertFalse(entry['stop_in_progress'])
+        self.assertFalse(self.db.get_dock_task(tid)['finished_at'])
+        self.assertFalse(drv.stop_conv_calls)
+        retry = svc.cancel_task(tid)
+        self.assertTrue(retry['stop_confirmed'], retry)
+        self.assertTrue(entry['stop_dispatched'])
+        self.assertEqual(drv.stop_conv_calls, ['conv123'])
+        task = self.db.get_dock_task(tid)
+        self.assertEqual(task['status'], 'cancelled')
+        self.assertTrue(task['finished_at'])
+
+    def test_boolean_action_fallback_finishes_before_timeout_and_yields_to_disk(self):
+        for write_result in (False, True):
+            elapsed = 0
+            visits = []
+
+            def advance(delay):
+                nonlocal elapsed
+                elapsed += delay
+                return False
+
+            def inspect(*args, **kwargs):
+                visits.append(elapsed)
+                if write_result and len(visits) == 2:
+                    self.driver.fast_submits[-1]['result_path'].write_text('disk', encoding='utf-8')
+                return {'ok': True, 'busy': False, 'last_reply': 'stable', 'has_response_actions': True}
+
+            self.driver.on_fast_submit = None
+            self.svc._DISK_POLL_INTERVAL = 5.0
+            with (
+                self.subTest(write_result=write_result),
+                mock.patch.object(self.driver, 'inspect_conversation', side_effect=inspect),
+                mock.patch.object(dock_mod, 'time', wraps=time) as clock,
+                mock.patch.object(dock_mod._CombinedCancelEvent, 'wait', side_effect=advance),
+            ):
+                clock.monotonic.side_effect = lambda: 100 + elapsed
+                result = self.svc.run_task('wait', cwd=str(self.proj), timeout=300, cancel_event=threading.Event())
+            self.assertEqual(visits, [45, 55])
+            self.assertEqual(result['reply_source'], 'result_file' if write_result else 'uia')
+            self.assertEqual(result['reply_text'], 'disk' if write_result else 'stable')
+
+    def test_deadline_rechecks_result_after_interval_and_reports_persistent_approval(self):
+        clock = PollClock(self)
+        self.driver.on_fast_submit = None
+        url = 'https://gemini.google.com/app/blocked888'
+        self.driver.next_inspect_conv['*'] = {
+            'ok': False, 'error': 'window_blocked_by_approval', 'blocked_url': url,
+        }
+        result = self.svc.run_task('wait for visit', cwd=str(self.proj), timeout=0.25, cancel_event=threading.Event())
+        self.assertEqual(result['error_code'], 'window_blocked_by_approval')
+        self.assertEqual(result['blocked_url'], url)
+        self.assertNotEqual(result['conversation_url'], url)
+
+        def publish(*args, **kwargs):
+            self.driver.fast_submits[-1]['result_path'].write_text('at deadline', encoding='utf-8')
+            return {'ok': True, 'busy': False}
+
+        delays = []
+        wait = clock.wait
+
+        def record_wait(event, seconds):
+            delays.append(seconds)
+            return wait(seconds)
+
+        with (
+            mock.patch.object(self.driver, 'inspect_conversation', side_effect=publish),
+            mock.patch.object(dock_mod._CombinedCancelEvent, 'wait', record_wait),
+        ):
+            result = self.svc.run_task('at deadline', cwd=str(self.proj), timeout=0.25, cancel_event=threading.Event())
+        self.assertIn(0.15, delays)
+        self.assertEqual(result['reply_source'], 'result_file')
+        self.assertEqual(result['reply_text'], 'at deadline')
+
+    def test_f32_other_tab_approval_does_not_abort_fast_submit(self):
+        drv = FakeFastSubmitDriver()
+        svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
+        svc._MOUNTED_HEALTH_CHECK_AFTER = svc._MOUNTED_HEALTH_RECHECK_INTERVAL = 0
+
+        def inspect(conv_id, *, return_to_original=True, deadline=None):
+            drv.inspect_conv_calls.append(conv_id)
+            if len(drv.inspect_conv_calls) == 1:
+                return {'ok': False, 'error': 'window_blocked_by_approval',
+                        'blocked_url': 'https://gemini.google.com/app/other999'}
+            drv.fast_submits[0]['result_path'].write_text('finished on disk', encoding='utf-8')
+            return {'ok': True, 'busy': False}
+
+        drv.inspect_conversation = inspect
+        res = svc.run_task('wait for file', cwd=str(self.proj), timeout=2)
+        self.assertEqual(res['status'], 'completed', res)
+        self.assertEqual((res['reply_source'], res['reply_text']), ('result_file', 'finished on disk'))
+        self.assertEqual(drv.inspect_conv_calls, [drv.fast_submits[0]['conv_id']] * 2)
+        self.assertFalse(drv.stop_conv_calls)
+
+    def test_refresh_preserves_driver_across_bad_config_and_recovery(self):
+        svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver)
+        cfg_mod.CONFIG_FILE.write_bytes(b'{')
+        self.assertTrue(svc._refresh_cfg()['_config_error'])
+        self.assertIs(svc.driver, self.driver)
+        cfg_mod.save_config({'dock_task_timeout': 245})
+        self.assertEqual(svc._refresh_cfg()['dock_task_timeout'], 245)
+        self.assertIs(svc.driver, self.driver)
+
+    def test_f34_dispatch_lock_respects_task_deadline(self):
+        # Release the lock even if a regression makes the worker wait indefinitely.
+        observed_timeouts: list[float] = []
+        orig_acquire = self.svc._acquire_dispatch_lock
+
+        def spy_acquire(*args, **kwargs):
+            timeout_arg = kwargs.get('timeout', args[0] if args else None)
+            if timeout_arg is not None:
+                observed_timeouts.append(timeout_arg)
+            return orig_acquire(*args, **kwargs)
+
+        with (
+            mock.patch.object(self.svc, '_acquire_dispatch_lock', side_effect=spy_acquire),
+            ThreadPoolExecutor(max_workers=1) as pool,
+            self.svc._dispatch_lock,
+        ):
+            future = pool.submit(self.svc.run_task, 'queued', cwd=str(self.proj), timeout=0.1)
+            res = future.result(timeout=5)
+            self.assertTrue(self.svc._dispatch_lock.locked())
+        self.assertTrue(observed_timeouts)
+        self.assertLessEqual(observed_timeouts[0], 0.1)
+        self.assertEqual((res['status'], res['error_code']), ('timed_out', 'dock_lock_timeout'), res)
+        self.assertEqual(self.db.get_dock_task(res['task_id'])['status'], 'timed_out')
+        self.assertFalse(self.driver.calls)
+
+    def test_f56_real_dock_lock_between_services_and_processes(self):
+        other_db = self.enterContext(db_mod.BusDB(self.db.path))
+        other = dock_mod.GeminiDockService(db=other_db, driver=self.driver, cfg=self.cfg)
+        lock_path = self.svc._dock_lock_path()
+        self.assertEqual(lock_path, self.state / 'dock.lock')
+
+        # Boot the child lock process up front so its Python/import startup overlaps with the in-process check.
+        code = (
+            'import sys\nfrom pathlib import Path\n'
+            'sys.path.insert(0, sys.argv[1])\nfrom gemini_bus.config import single_instance_lock\n'
+            'print("ready", flush=True)\nsys.stdin.readline()\n'
+            'with single_instance_lock(Path(sys.argv[2])):\n'
+            '    print("true", flush=True)\n    sys.stdin.readline()\n'
+        )
+        with subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c', code, str(REPO_ROOT), str(lock_path)],
+            cwd=self.tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ) as child:
+            try:
+                @contextmanager
+                def child_lock():
+                    self.assertEqual(child.stdout.readline().strip(), b'ready')
+                    child.stdin.write(b'\n')
+                    child.stdin.flush()
+                    self.assertIs(read_json_line(child.stdout), True)
+                    try:
+                        yield
+                    finally:
+                        child.stdin.close()
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            child.wait(timeout=3)
+                            raise
+                    self.assertEqual(child.returncode, 0, child.stderr.read())
+
+                for holder in (self.svc._acquire_cross_process_lock, child_lock):
+                    with self.subTest(holder=holder.__name__):
+                        with holder():
+                            result = other.run_task('blocked', cwd=str(self.proj), timeout=0.1)
+                            self.assertEqual(result['status'], 'timed_out', result)
+                            self.assertEqual(result['error_code'], 'dock_lock_timeout')
+                        after = other.run_task('released', cwd=str(self.proj), timeout=3)
+                        self.assertEqual(after['status'], 'completed', after)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=3)
+
+    def test_f56_bus_worker_start_failure_paths(self):
+        entry = self.app / 'gemini_bus/run.py'
+
+        def fails(message):
+            ok, reason = dock_mod.ensure_bus_worker_running(wait_seconds=0.05)
+            self.assertFalse(ok)
+            self.assertIn(message, reason)
+
+        with (
+            mock.patch.object(dock_mod, 'worker_is_alive', return_value=(False, {})),
+            mock.patch.object(dock_mod, 'sync_channel', side_effect=OSError('sync failed')) as sync,
+            mock.patch.object(dock_mod, 'discover_pythonw', return_value=None) as discover,
+            mock.patch.object(dock_mod, '_spawn_detached_win32', side_effect=OSError('spawn failed')) as popen,
+        ):
+            fails('sync failed')
+            discover.assert_not_called()
+            sync.side_effect = None
+            fails('Python')
+            discover.return_value = Path(sys.executable)
+            fails(str(entry))
+            popen.assert_not_called()
+            entry.parent.mkdir()
+            entry.touch()
+            fails('spawn failed')
+            popen.side_effect = None
+            self.assertEqual(dock_mod.ensure_bus_worker_running(wait_seconds=0.05),
+                             (False, '后台守护进程未在等待时间内就绪。'))
+
+    def test_f37_cloud_handoff_ancestors_results_and_helper_files(self):
+        folder = self.proj / 'handoff'
+        folder.mkdir()
+        result = folder / 'result.md'
+        result.write_bytes(b'answer')
+        lstat = Path.lstat
+
+        def tagged(path):
+            info = lstat(path)
+            if path != target:
+                return info
+            return os.stat_result(info, {
+                'st_file_attributes': info.st_file_attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                'st_reparse_tag': tag, 'st_mtime_ns': info.st_mtime_ns,
+            })
+
+        for target, check in (
+            (folder, partial(dock_mod._validate_handoff_ancestors, self.proj, result)),
+            (result, partial(uia_mod._assert_not_reparse_regular, result)),
+        ):
+            for tag in (0x9000001A, 0xA000000C, 0):
+                with self.subTest(path=target, tag=hex(tag)), mock.patch.object(Path, 'lstat', tagged):
+                    reply = dock_mod._read_result_file_checked(result, root_dir=self.proj)[:3]
+                    if tag == 0x9000001A:
+                        check()
+                        self.assertEqual(reply, ('answer', '', ''))
+                    else:
+                        with self.assertRaises(ValueError):
+                            check()
+                        self.assertEqual(reply[1], 'invalid_result_file')
+
+    def test_independent_sessions_followup_inherits_cwd_after_sqlite_restart(self):
+        first = self.svc.run_task('first', cwd=str(self.proj))
+        sid = first['session_id']
+        cid = first['conversation_id']
+        self.assertEqual(first['turns'], 1)
+        self.assertEqual(self.svc.followup(sid, 'second')['turns'], 2)
+        other = self.svc.run_task('other', cwd=str(self.proj), new_chat=True, session_id=sid)
+        self.assertNotEqual(other['session_id'], sid)
+        self.assertNotEqual(other['conversation_id'], cid)
+        self.assertEqual(other['turns'], 1)
+        self.db.close()
+        with db_mod.BusDB(self.db.path) as db:
+            svc = dock_mod.GeminiDockService(db=db, driver=self.driver, cfg=self.cfg)
+            self.assertEqual(svc.list_sessions(cwd=str(self.proj))['count'], 2)
+            resumed = svc.followup(sid, 'third')
+            self.assertTrue(resumed['ok'], resumed)
+            self.assertEqual(resumed['session_id'], sid)
+            self.assertEqual(resumed['conversation_id'], cid)
+            self.assertEqual(Path(resumed['cwd']), self.proj)
+            self.assertEqual(Path(resumed['prompt_path']).parents[3], self.proj)
+            status = svc.get_task_status(resumed['task_id'])
+            self.assertTrue(status['found'] and status['ok'])
+            self.assertEqual((status['conversation_id'], status['turns']), (cid, 3))
+            self.assertFalse(self.driver.fast_submits[-1]['new_conversation'])
+
+    def test_followup_conversation_identity_is_case_insensitive(self):
+        self.db.create_dock_session({'session_id': 'mixed', 'conversation_id': 'AbCd1234', 'cwd': str(self.proj)})
+
+        original = self.driver.fast_submit_task
+
+        def submit(text, **kwargs):
+            self.assertEqual(kwargs['conversation_id'], 'AbCd1234')
+            return original(text, **{**kwargs, 'conversation_id': 'abcd1234'})
+
+        with mock.patch.object(self.driver, 'fast_submit_task', side_effect=submit):
+            reply = self.svc.followup('mixed', 'continue', timeout=2)
+        self.assertEqual(reply['status'], 'completed', reply)
+        self.assertEqual(self.db.get_dock_session('mixed')['conversation_id'], 'AbCd1234')
+        self.driver.next_fast_submit_result = {'ok': True, 'conversation_id': 'unrelated'}
+        self.assertEqual(self.svc.followup('mixed', 'again')['error_code'], 'conversation_switch_mismatch')
+
+    def test_session_busy_across_services_for_same_conversation_ignores_case(self):
+        for sid, cid in [('owner', 'AbCd1234'), ('alias', 'abcd1234')]:
+            self.db.create_dock_session({
+                'session_id': sid, 'conversation_id': cid, 'cwd': str(self.proj), 'turns': 1,
+            })
+        self.db.create_dock_task(
+            {'task_id': 'active', 'status': 'running', 'session_id': 'owner'},
+            owner_pid=os.getpid(), owner_token='other-service', heartbeat_at=cfg_mod.utc_now(),
+        )
+        with db_mod.BusDB(self.db.path) as db:
+            other = dock_mod.GeminiDockService(db=db, driver=self.driver, cfg=self.cfg)
+            for sid in ('owner', 'alias'):
+                with self.subTest(session=sid):
+                    result = other.followup(sid, 'continue', timeout=2)
+                    self.assertEqual(result.get('error_code'), 'session_busy', result)
+                    self.assertFalse(self.driver.fast_submits)
+
+    def test_file_handoff_archives_prompt_and_embeds_file_instructions(self):
+        prompt = 'Run full repo audit and report findings 中文'
+        result = self.svc.run_task(prompt, cwd=str(self.proj))
+        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'FILE_REPLY_OK'))
+        channel = self.proj / '.gemini-bus'
+        folder = channel / 'dock' / result['task_id']
+        self.assertEqual(Path(result['result_path']), folder / 'result.md')
+        self.assertEqual(Path(result['prompt_path']), folder / 'prompt.md')
+        self.assertIn('.gemini-bus/', (self.proj / '.git/info/exclude').read_text(encoding='utf-8'))
+        record = self.driver.fast_submits[-1]
+        for text in (record['text'], record['prompt_path'].read_text(encoding='utf-8')):
+            self.assertIn(prompt, text)
+            self.assertIn(str(folder / 'prompt.md'), text)
+            self.assertIn(str(folder / 'result.md'), text)
+            for sub in ('in', 'out'):
+                self.assertIn(str(channel / sub / '<unique_id>.json'), text)
+            self.assertNotIn('.ps1', text)
+
+    def test_login_approval_and_failed_submission(self):
+        for status in ('needs_login', 'needs_approval'):
+            with self.subTest(status=status), mock.patch.object(self.driver, status, True):
+                result = self.svc.run_task('blocked', cwd=str(self.proj))
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['status'], status)
+                self.assertTrue(result[status])
+                stored = self.svc.get_task_status(result['task_id'])
+                self.assertTrue(stored[status])
+                self.assertFalse(stored['ok'])
+        self.driver.next_fast_submit_result = {
+            'ok': False,
+            'error': 'dock_busy',
+            'url': 'https://gemini.google.com/app/unrelated999',
+            'conversation_id': 'unrelated999',
+        }
+        r_fail = self.svc.run_task('Will fail send', cwd=str(self.proj))
+        self.assertFalse(r_fail['ok'])
+        self.assertEqual(r_fail['conversation_id'], '')
+        sess_fail = self.db.get_dock_session(r_fail['session_id'])
+        self.assertEqual(sess_fail['conversation_id'], '')
+
+    def test_cli_dock_subcommands_with_mock_service(self):
+        def invoke(*args):
+            with mock.patch('sys.stdout', io.StringIO()) as out:
+                rc = cli.main(['dock', *args, '--json'])
+            self.assertEqual(rc, 0, out.getvalue())
+            data = json.loads(out.getvalue())
+            self.assertIs(data['ok'], True, data)
+            return data
+
+        with mock.patch.object(cli, '_build_dock_service', return_value=self.svc):
+            status = invoke('status')
+            self.assertTrue(status['logged_in'])
+            self.assertEqual(status['active_task_ids'], [])
+            self.assertEqual(status['default_model'], 'neon')
+            run = invoke('run', 'CLI hello', '--new-chat', '--cwd', str(self.proj))
+            self.assertEqual(run['status'], 'completed')
+            self.assertEqual(run['reply_text'], 'FILE_REPLY_OK')
+            follow = invoke('followup', run['session_id'], 'More')
+            self.assertEqual(follow['turns'], 2)
+            self.assertEqual(Path(follow['cwd']), self.proj)
+            sessions = invoke('sessions')
+            self.assertEqual(sessions['count'], 1)
+            self.assertEqual(sessions['sessions'][0]['session_id'], run['session_id'])
+            status = invoke('task-status', run['task_id'])
+            self.assertEqual(status['reply_text'], 'FILE_REPLY_OK')
+            cancel = invoke('cancel')
+            self.assertEqual(cancel['status'], 'idle')
+            self.assertFalse(cancel['cancelled'])
+            self.db.create_dock_task({'task_id': 'remote', 'status': 'running'}, owner_pid=os.getpid())
+            with mock.patch('sys.stdout', io.StringIO()) as out:
+                self.assertEqual(cli.main(['dock', 'cancel', '--json']), 1)
+            self.assertEqual(json.loads(out.getvalue())['active_task_ids'], ['remote'])
+            with mock.patch('sys.stdout', io.StringIO()) as out:
+                self.assertEqual(cli.main(['dock', 'cancel']), 1)
+            self.assertIn('remote', out.getvalue())
+            self.assertIn('<task_id>', out.getvalue())
+            self.assertEqual(self.db.get_dock_task('remote')['status'], 'running')
+
+    def test_cli_requires_cwd_and_rejects_removed_commands_and_flags(self):
+        for args in (
+            'dock run hi', 'dock start', 'dock stop', 'dock login',
+            'dock status --target primary', 'dock status --profile-dir x',
+            'dock run hi --cwd . --mode chat', 'dock run hi --cwd . --no-bus',
+            'dock followup sid hi --mode task', 'dock followup sid hi --no-bus',
+            'mcp --target primary', 'mcp --profile-dir x',
+        ):
+            with self.subTest(args=args), mock.patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit) as exc:
+                cli.build_parser().parse_args(args.split())
+            self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(self.svc.run_task(prompt='hi')['error_code'], 'invalid_cwd')
+        for cwd in ('', '  ', 'relative', str(self.state)):
+            self.assertEqual(self.svc.run_task('hi', cwd=cwd)['error_code'], 'invalid_cwd')
+        self.assertFalse(self.driver.calls)
+
+    def test_model_selection_defaults_override_legacy_and_fail_closed(self):
+        # 1. dock_info exposes current_model and default_model='neon'
+        info0 = self.svc.dock_info()
+        self.assertEqual(info0['current_model'], 'auto')
+        self.assertEqual(info0['default_model'], 'neon')
+
+        # 2. New task without model strictly defaults to 'neon' and persists to session + task
+        r1 = self.svc.run_task('Default neon task', cwd=str(self.proj), new_chat=True)
+        self.assertTrue(r1['ok'])
+        self.assertEqual(r1['model'], 'neon')
+        self.assertEqual(self.driver.current_model, 'neon')
+        self.assertEqual(self.svc.dock_info()['current_model'], 'neon')
+        sess1 = self.db.get_dock_session(r1['session_id'])
+        task1 = self.db.get_dock_task(r1['task_id'])
+        self.assertEqual(sess1['model'], 'neon')
+        self.assertEqual(task1['model'], 'neon')
+
+        # 3. Followup without model inherits 'neon'
+        r1_f = self.svc.followup(r1['session_id'], 'Followup default')
+        self.assertTrue(r1_f['ok'])
+        self.assertEqual(r1_f['model'], 'neon')
+        self.assertEqual(self.db.get_dock_task(r1_f['task_id'])['model'], 'neon')
+
+        # 4. Explicit model override (case-insensitive & Chinese '自动' -> 'auto')
+        r2 = self.svc.run_task('Carbon task', cwd=str(self.proj), new_chat=True, model='Carbon')
+        self.assertTrue(r2['ok'])
+        self.assertEqual(r2['model'], 'carbon')
+        self.assertEqual(self.driver.current_model, 'carbon')
+        self.assertEqual(self.db.get_dock_session(r2['session_id'])['model'], 'carbon')
+
+        # Followup with omitted model inherits 'carbon'
+        r2_f1 = self.svc.followup(r2['session_id'], 'Stay on carbon')
+        self.assertTrue(r2_f1['ok'])
+        self.assertEqual(r2_f1['model'], 'carbon')
+
+        # Followup with explicit override updates session model
+        r2_f2 = self.svc.followup(r2['session_id'], 'Switch to auto', model='自动')
+        self.assertTrue(r2_f2['ok'])
+        self.assertEqual(r2_f2['model'], 'auto')
+        self.assertEqual(self.driver.current_model, 'auto')
+        self.assertEqual(self.db.get_dock_session(r2['session_id'])['model'], 'auto')
+
+        # 5. Legacy session with empty model='' defaults strictly to 'neon' on followup
+        legacy_conv = 'convlegacy99'
+        self.driver.conversations[legacy_conv] = ['old turn']
+        self.db.create_dock_session({
+            'session_id': 'sess_legacy_empty',
+            'conversation_id': legacy_conv,
+            'conversation_url': f'https://gemini.google.com/app/{legacy_conv}',
+            'title': 'Legacy', 'cwd': str(self.proj),
+            'turns': 1,
+        })
+        # Force empty model string directly via SQLite to simulate a pre-existing legacy row
+        with closing(self.db._connect()) as conn:
+            conn.execute("UPDATE dock_sessions SET model = '' WHERE session_id = 'sess_legacy_empty'")
+        # Failed explicit override on legacy empty-model session must NOT persist the failed model
+        self.driver.next_fast_submit_result = {
+            'ok': False,
+            'error': 'model_select_failed',
+            'current_model': 'auto',
+            'message': 'Mode picker failed for helium.',
+        }
+        r_leg_fail = self.svc.followup('sess_legacy_empty', 'Legacy helium fail', model='helium')
+        self.assertFalse(r_leg_fail['ok'])
+        self.assertEqual(r_leg_fail['error_code'], 'model_select_failed')
+        self.assertEqual(self.db.get_dock_session('sess_legacy_empty')['model'], '')
+
+        self.driver.current_model = 'auto'
+        r_leg = self.svc.followup('sess_legacy_empty', 'Legacy followup')
+        self.assertTrue(r_leg['ok'])
+        self.assertEqual(r_leg['model'], 'neon')
+        self.assertEqual(self.driver.current_model, 'neon')
+        self.assertEqual(self.db.get_dock_session('sess_legacy_empty')['model'], 'neon')
+
+        # 6. Invalid model rejected immediately before touching driver
+        calls_before = len(self.driver.calls)
+        r_bad = self.svc.run_task('Bad model', cwd=str(self.proj), new_chat=True, model='unknown-model')
+        self.assertFalse(r_bad['ok'])
+        self.assertEqual(r_bad['error_code'], 'invalid_model')
+        self.assertEqual(len(self.driver.calls), calls_before)
+
+        # 7. Fail closed when select_model fails; must not corrupt existing session model
+        self.driver.next_fast_submit_result = {
+            'ok': False,
+            'error': 'model_select_failed',
+            'current_model': 'auto',
+            'message': 'Mode picker remained on auto.',
+        }
+        r_fail = self.svc.followup(r1['session_id'], 'Try helium fail', model='helium')
+        self.assertFalse(r_fail['ok'])
+        self.assertEqual(r_fail['status'], 'failed')
+        self.assertEqual(r_fail['error_code'], 'model_select_failed')
+        self.assertEqual(r_fail['model'], 'helium')
+        self.assertEqual(self.db.get_dock_session(r1['session_id'])['model'], 'neon')
+
+    def test_fast_submit_true_concurrent_tasks_and_selective_cancel(self):
+        drv = FakeFastSubmitDriver()
+        svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
+
+        both_submitted = threading.Event()
+        first_submitted = threading.Event()
+        submits_seen: list[dict] = []
+
+        def on_sub(rec: dict) -> None:
+            submits_seen.append(rec)
+            if len(submits_seen) == 1:
+                first_submitted.set()
+            elif len(submits_seen) >= 2:
+                both_submitted.set()
+
+        drv.on_fast_submit = on_sub
+        results: dict[str, dict] = {}
+        task_ids: dict[str, str] = {}
+
+        t_a = threading.Thread(
+            target=lambda: results.__setitem__(
+                'a',
+                svc.run_task(
+                    'Concurrent task A',
+                    cwd=str(self.proj),
+                    new_chat=True,
+                    timeout=10,
+                    on_task_created=lambda tid: task_ids.__setitem__('a', tid),
+                ),
+            ),
+            daemon=True,
+        )
+        t_b = threading.Thread(
+            target=lambda: results.__setitem__(
+                'b',
+                svc.run_task(
+                    'Concurrent task B',
+                    cwd=str(self.proj),
+                    new_chat=True,
+                    timeout=10,
+                    on_task_created=lambda tid: task_ids.__setitem__('b', tid),
+                ),
+            ),
+            daemon=True,
+        )
+        try:
+            t_a.start()
+            self.assertTrue(first_submitted.wait(timeout=3.0))
+
+            # Task B MUST submit while Task A is still waiting for result.md (proves dispatch lock was released!)
+            t_b.start()
+            self.assertTrue(both_submitted.wait(timeout=3.0))
+            self.assertTrue(t_a.is_alive(), 'Task A should still be waiting on disk when Task B submits')
+            self.assertTrue(t_b.is_alive(), 'Task B should still be waiting on disk before result.md is written')
+
+            info_mid = svc.dock_info()
+            self.assertEqual(set(info_mid['active_task_ids']), {task_ids['a'], task_ids['b']})
+
+            # Verify Task Mode prompt & shims instructions promote pure-file .gemini-bus/in/ queue
+            prompt_a_txt = submits_seen[0]['prompt_path'].read_text(encoding='utf-8')
+            self.assertIn(r'.gemini-bus\in\<unique_id>.json', prompt_a_txt)
+            self.assertIn(r'.gemini-bus\out\<unique_id>.json', prompt_a_txt)
+            self.assertIn('write_to_file', prompt_a_txt)
+            self.assertIn('result.md', submits_seen[0]['text'])
+            instr_txt = shims_mod.render_instructions(True)
+            self.assertIn('.gemini-bus/in/<unique_id>.json', instr_txt)
+            self.assertIn('.gemini-bus/out/<unique_id>.json', instr_txt)
+            self.assertNotIn('.ps1', instr_txt)
+
+            # Write result_b first, then result_a -> both complete cleanly with distinct conversation_ids
+            submits_seen[1]['result_path'].write_text('RESULT_B_DONE', encoding='utf-8')
+            submits_seen[0]['result_path'].write_text('RESULT_A_DONE', encoding='utf-8')
+            t_a.join(timeout=5.0)
+            t_b.join(timeout=5.0)
+            self.assertFalse(t_a.is_alive(), 'Task A did not finish')
+            self.assertFalse(t_b.is_alive(), 'Task B did not finish')
+        finally:
+            if t_a.is_alive() or t_b.is_alive():
+                svc.cancel_task('')
+                t_a.join(timeout=5.0)
+                t_b.join(timeout=5.0)
+
+        self.assertTrue(results['a']['ok'])
+        self.assertTrue(results['b']['ok'])
+        self.assertEqual(results['a']['reply_source'], 'result_file')
+        self.assertEqual(results['b']['reply_source'], 'result_file')
+        self.assertEqual(results['a']['reply_text'], 'RESULT_A_DONE')
+        self.assertEqual(results['b']['reply_text'], 'RESULT_B_DONE')
+        self.assertEqual(results['a']['mode'], 'task')
+        self.assertEqual(results['b']['mode'], 'task')
+        self.assertEqual(results['a']['model'], 'neon')
+        self.assertEqual(results['b']['model'], 'neon')
+        self.assertNotEqual(results['a']['conversation_id'], results['b']['conversation_id'])
+        self.assertIsNotNone(results['a'].get('borrow_seconds'))
+
+        # Selective cancellation: cancel Task C without disturbing concurrent Task D
+        submits_seen.clear()
+        first_submitted.clear()
+        both_submitted.clear()
+        results.clear()
+        task_ids.clear()
+        drv.stop_conv_calls.clear()
+
+        t_c = threading.Thread(
+            target=lambda: results.__setitem__(
+                'c',
+                svc.run_task(
+                    'Cancel me C',
+                    cwd=str(self.proj),
+                    new_chat=True,
+                    timeout=10,
+                    on_task_created=lambda tid: task_ids.__setitem__('c', tid),
+                ),
+            ),
+            daemon=True,
+        )
+        t_d = threading.Thread(
+            target=lambda: results.__setitem__(
+                'd',
+                svc.run_task(
+                    'Keep running D',
+                    cwd=str(self.proj),
+                    new_chat=True,
+                    timeout=10,
+                    on_task_created=lambda tid: task_ids.__setitem__('d', tid),
+                ),
+            ),
+            daemon=True,
+        )
+        try:
+            t_c.start()
+            self.assertTrue(first_submitted.wait(timeout=3.0))
+            t_d.start()
+            self.assertTrue(both_submitted.wait(timeout=3.0))
+
+            # Ensure active_entry['conversation_id'] is populated before cancelling C
+            def _c_has_conv_id():
+                with svc._state_lock:
+                    return bool(svc._active_tasks.get(task_ids.get('c', ''), {}).get('conversation_id'))
+
+            self._wait_until(_c_has_conv_id, 'Task C conversation_id not populated', timeout=3.0)
+
+            cancel_c = svc.cancel_task(task_ids['c'])
+            self.assertTrue(cancel_c['ok'])
+            self.assertTrue(cancel_c['cancelled'])
+            t_c.join(timeout=5.0)
+            self.assertFalse(t_c.is_alive(), 'Task C did not finish after cancel')
+            self.assertEqual(results['c']['status'], 'cancelled')
+            self.assertEqual(drv.stop_conv_calls, [submits_seen[0]['conv_id']])
+            self.assertTrue(t_d.is_alive(), 'Cancelling C must NOT disturb sibling Task D')
+            self.assertEqual(svc.dock_info()['active_task_ids'], [task_ids['d']])
+
+            submits_seen[1]['result_path'].write_text('RESULT_D_SURVIVED', encoding='utf-8')
+            t_d.join(timeout=5.0)
+            self.assertFalse(t_d.is_alive(), 'Task D did not finish')
+        finally:
+            if t_c.is_alive() or t_d.is_alive():
+                svc.cancel_task('')
+                t_c.join(timeout=5.0)
+                t_d.join(timeout=5.0)
+        self.assertTrue(results['d']['ok'])
+        self.assertEqual(results['d']['reply_source'], 'result_file')
+        self.assertEqual(results['d']['reply_text'], 'RESULT_D_SURVIVED')
+        self.assertNotIn(submits_seen[1]['conv_id'], drv.stop_conv_calls)
+
+    def _poll_fast_result(self, driver, on_wait=None):
+        svc = dock_mod.GeminiDockService(db=self.db, driver=driver, cfg=self.cfg)
+        svc._DISK_POLL_INTERVAL = 1
+        if driver.mounted:
+            svc._MOUNTED_HEALTH_CHECK_AFTER = 1
+        else:
+            svc._UNMOUNTED_APPROVAL_CHECK_AFTER = svc._UNMOUNTED_APPROVAL_RECHECK_INTERVAL = 1
+        # Advance only at poll boundaries so disk writes never race a read.
+        tick = 0
+
+        def advance(delay):
+            nonlocal tick
+            tick += 1
+            if on_wait:
+                on_wait(tick, driver.fast_submits[-1]['result_path'])
+            return False
+
+        with (
+            mock.patch.object(dock_mod, 'time', wraps=time) as clock,
+            mock.patch.object(dock_mod._CombinedCancelEvent, 'wait', side_effect=advance),
+        ):
+            clock.monotonic.side_effect = lambda: 100.0 + tick
+            result = svc.run_task('disk reply', cwd=str(self.proj), new_chat=True,
+                                  timeout=20, cancel_event=threading.Event())
+        self.assertTrue(driver.fast_submits, result)
+        self.assertLess(tick, 20, 'Only checked at timeout')
+        return result, tick
+
+    def test_f60_empty_result_does_not_suppress_unmounted_approval_check(self):
+        driver = FakeFastSubmitDriver()
+        driver.mounted = False
+        driver.on_fast_submit = lambda rec: rec['result_path'].touch()
+        driver.next_inspect_conv['*'] = {'ok': True, 'needs_approval': True}
+        result, _ = self._poll_fast_result(driver)
+        self.assertEqual(result['status'], 'needs_approval', result)
+        self.assertEqual(driver.inspect_conv_calls, [result['conversation_id']])
+        self.assertEqual(driver.fast_submits[0]['result_path'].stat().st_size, 0)
+
+    def test_f60_cache_whitespace_until_changed_while_inspecting(self):
+        driver = FakeFastSubmitDriver()
+        driver.mounted = False
+        driver.on_fast_submit = lambda rec: rec['result_path'].write_bytes(b'  \r\n\t ')
+        reads_before_write = []
+
+        def write_answer(tick, path):
+            if tick == 6:
+                reads_before_write.append(read.call_count)
+                path.write_text('FINAL_REAL_ANSWER', encoding='utf-8')
+
+        with mock.patch.object(dock_mod, '_read_result_file_checked', wraps=dock_mod._read_result_file_checked) as read:
+            result, _ = self._poll_fast_result(driver, write_answer)
+        self.assertEqual(reads_before_write, [1])
+        self.assertEqual(read.call_count, 2)
+        self.assertGreaterEqual(len(driver.inspect_conv_calls), 2)
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'FINAL_REAL_ANSWER'))
+
+    def test_f60_sharing_violation_retries_unchanged_result(self):
+        driver = FakeFastSubmitDriver()
+        attempts = []
+        read = dock_mod._read_result_file_checked
+
+        def publish(rec):
+            nonlocal writer
+            path = rec['result_path']
+            path.write_bytes(b'AVAILABLE')
+            writer = self.enterContext(path.open('r+b'))
+
+        def observe(path, **kwargs):
+            reply = read(path, **kwargs)
+            attempts.append((path.stat().st_mtime_ns, reply))
+            return reply
+
+        writer = None
+        driver.on_fast_submit = publish
+        with mock.patch.object(dock_mod, '_read_result_file_checked', side_effect=observe):
+            result, _ = self._poll_fast_result(driver, lambda *_: writer.close() if attempts else None)
+        self.assertEqual(len(attempts), 2, result)
+        self.assertEqual(attempts[0][0], attempts[1][0])
+        self.assertEqual(attempts[0][1], ('', '', '', False))
+        self.assertEqual(result['status'], 'completed', result)
+        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'AVAILABLE'))
+
+    def test_result_arriving_during_final_inspection_takes_precedence_over_uia(self):
+        PollClock(self)
+        self.driver.on_fast_submit = None
+
+        def inspect(conv_id, **kwargs):
+            record = self.driver.fast_submits[-1]
+            record['result_path'].write_bytes(b'FINAL_DISK_REPLY')
+            return {'ok': True, 'busy': False, 'has_response_actions': True, 'last_reply': 'UI preview', 'conversation_id': conv_id}
+
+        with mock.patch.object(self.driver, 'inspect_conversation', side_effect=inspect):
+            result = self.svc.run_task('late disk reply', cwd=str(self.proj), timeout=0.15, cancel_event=threading.Event())
+        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'FINAL_DISK_REPLY'))
+        self.assertFalse(self.driver.stop_conv_calls)
+
+    def test_f56_debounce_partial_result_until_two_unchanged_polls(self):
+        driver = FakeFastSubmitDriver()
+        driver.on_fast_submit = lambda rec: rec['result_path'].write_bytes(b'P')
+
+        # One quiet interval between chunks must not commit a partial answer.
+        def write_segment(tick, path):
+            if tick in (1, 2, 4):
+                path.write_bytes({1: b'PA', 2: b'PARTIAL', 4: b'COMPLETE_ANSWER'}[tick])
+
+        with mock.patch.object(dock_mod, '_read_result_file_checked', wraps=dock_mod._read_result_file_checked) as read:
+            result, tick = self._poll_fast_result(driver, write_segment)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'COMPLETE_ANSWER'))
+        self.assertEqual(tick, 6)
+        read.assert_called_once()
+
+    def test_f56_mounted_health_check_detects_approval_and_login(self):
+        for status in ('needs_approval', 'needs_login'):
+            with self.subTest(status=status):
+                driver = FakeFastSubmitDriver()
+                driver.mounted = True
+                driver.next_inspect_conv['*'] = {'ok': True, status: True}
+                result, tick = self._poll_fast_result(driver)
+                self.assertEqual(tick, 1)
+                self.assertEqual(result['status'], status, result)
+                self.assertEqual(driver.inspect_conv_calls, [result['conversation_id']])
+                self.assertEqual(self.db.get_dock_task(result['task_id'])['status'], status)
+
+    def test_fast_submit_unmounted_needs_approval_and_timeout_fallbacks(self):
+        clock = PollClock(self)
+        drv = FakeFastSubmitDriver()
+        svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
+        svc._DISK_POLL_INTERVAL = 0.02
+        svc._UNMOUNTED_APPROVAL_CHECK_AFTER = 0.05
+
+        # 1. Unmounted folder proactively inspects conversation and returns needs_approval well before timeout
+        drv.mounted = False
+        drv.next_inspect_conv['*'] = {
+            'ok': True,
+            'busy': False, 'has_response_actions': True,
+            'needs_login': False,
+            'needs_approval': True,
+            'approval_buttons': ['跳过', '允许'],
+            'last_reply': '',
+        }
+        t0 = clock.now
+        r_app = svc.run_task('Unmounted folder check', cwd=str(self.proj), new_chat=True, timeout=10.0, cancel_event=threading.Event())
+        elapsed = clock.now - t0
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(r_app['ok'])
+        self.assertEqual(r_app['status'], 'needs_approval')
+        self.assertTrue(r_app['needs_approval'])
+        self.assertEqual(r_app.get('approval_buttons'), ['跳过', '允许'])
+        self.assertIn('允许', r_app['error_message'])
+        self.assertIn(r_app['conversation_id'], r_app['error_message'])
+
+        # 2. Timeout UIA fallback when Gemini answered in chat (not busy and last_reply non-empty)
+        drv.mounted = True
+        drv.stop_conv_calls.clear()
+        drv.next_inspect_conv['*'] = {
+            'ok': True,
+            'busy': False, 'has_response_actions': True,
+            'needs_login': False,
+            'needs_approval': False,
+            'last_reply': 'ANSWERED_IN_UIA_FALLBACK',
+        }
+        r_uia = svc.run_task('UIA fallback test', cwd=str(self.proj), new_chat=True, timeout=0.12, cancel_event=threading.Event())
+        self.assertTrue(r_uia['ok'])
+        self.assertEqual(r_uia['status'], 'completed')
+        self.assertEqual(r_uia['reply_source'], 'uia')
+        self.assertEqual(r_uia['reply_text'], 'ANSWERED_IN_UIA_FALLBACK')
+        self.assertEqual(r_uia['turns'], 1)
+        self.assertEqual(drv.stop_conv_calls, [])
+
+        # 3. Timeout while still busy calls stop_conversation and returns timed_out
+        drv.next_inspect_conv['*'] = {
+            'ok': True,
+            'busy': True,
+            'needs_login': False,
+            'needs_approval': False,
+            'last_reply': '',
+        }
+        r_to = svc.run_task('Still busy timeout', cwd=str(self.proj), new_chat=True, timeout=0.12, cancel_event=threading.Event())
+        self.assertFalse(r_to['ok'])
+        self.assertEqual(r_to['status'], 'timed_out')
+        self.assertEqual(r_to['error_code'], 'timed_out')
+        self.assertEqual(drv.stop_conv_calls, [r_to['conversation_id']])
+
+    def test_db_mode_migration(self):
+        # 1. Idempotent DB migration adding `mode` column to dock_sessions & dock_tasks
+        legacy_db_path = self.tmp / 'legacy_no_mode.db'
+        with closing(sqlite3.connect(str(legacy_db_path))) as conn:
+            conn.execute(
+                """
+                CREATE TABLE dock_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    conversation_url TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    cwd TEXT NOT NULL DEFAULT '',
+                    use_bus INTEGER NOT NULL DEFAULT 1,
+                    model TEXT NOT NULL DEFAULT 'neon',
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    last_task_id TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE dock_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    cwd TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    prompt_path TEXT NOT NULL DEFAULT '',
+                    result_path TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    reply_text TEXT NOT NULL DEFAULT '',
+                    error_code TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO dock_sessions (session_id, conversation_id, created_at, updated_at) VALUES ('s_mig', 'c_mig', '2026-01-01', '2026-01-01')"
+            )
+            conn.commit()
+        db_m1 = self.enterContext(db_mod.BusDB(legacy_db_path))
+        db_m2 = self.enterContext(db_mod.BusDB(legacy_db_path))
+        self.assertEqual(db_m2.get_dock_session('s_mig')['mode'], '')
+        db_m1.create_dock_task({'task_id': 't_mode', 'session_id': 's_mig', 'status': 'completed', 'model': 'neon', 'mode': 'task'})
+        self.assertEqual(db_m2.get_dock_task('t_mode')['mode'], 'task')
+
+    def test_p0_4_followup_uia_fallback_rejects_stale_baseline_and_accepts_new_reply(self):
+        clock = PollClock(self)
+        drv = FakeFastSubmitDriver()
+        svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
+        svc._DISK_POLL_INTERVAL = 0.02
+        svc._UNMOUNTED_APPROVAL_CHECK_AFTER = 0.04
+        svc._MOUNTED_HEALTH_CHECK_AFTER = 0.04
+
+        # Turn 1 completes via result_file and leaves a short chat reply in UI
+        def on_turn1(rec: dict) -> None:
+            drv.last_replies[rec['conv_id']] = 'PREVIOUS_TURN_REPLY'
+            rec['result_path'].write_text('TURN1_FILE_RESULT', encoding='utf-8')
+
+        drv.on_fast_submit = on_turn1
+        r1 = svc.run_task('Turn 1 task', cwd=str(self.proj), new_chat=True, cancel_event=threading.Event())
+        self.assertTrue(r1['ok'])
+        self.assertEqual(r1['turns'], 1)
+        sess_id = r1['session_id']
+        conv_id = r1['conversation_id']
+
+        # Turn 2 follow-up: no result.md written; UIA returns busy=False with STALE last_reply == baseline_reply
+        # and resp_count == baseline_resp_count -> MUST reject as timed_out (never false completed!)
+        drv.on_fast_submit = None
+        drv.next_inspect_conv[conv_id] = {
+            'ok': True,
+            'busy': False, 'has_response_actions': True,
+            'needs_login': False,
+            'needs_approval': False,
+            'last_reply': 'PREVIOUS_TURN_REPLY',
+            'resp_count': 1,
+        }
+        r2_stale = svc.followup(sess_id, 'Follow-up expecting stale rejection', timeout=0.14, cancel_event=threading.Event())
+        self.assertFalse(r2_stale['ok'])
+        self.assertEqual(r2_stale['status'], 'timed_out')
+        self.assertEqual(r2_stale['error_code'], 'timed_out')
+        self.assertEqual(self.db.get_dock_session(sess_id)['turns'], 1)
+
+        # Turn 2 retry: genuine new reply text (different from baseline) -> accepted on expiry!
+        drv.next_inspect_conv[conv_id] = {
+            'ok': True,
+            'busy': False, 'has_response_actions': True,
+            'needs_login': False,
+            'needs_approval': False,
+            'last_reply': 'GENUINE_TURN2_REPLY',
+            'resp_count': 2,
+        }
+        r2_ok = svc.followup(sess_id, 'Follow-up expecting real reply', timeout=0.14, cancel_event=threading.Event())
+        self.assertTrue(r2_ok['ok'])
+        self.assertEqual(r2_ok['status'], 'completed')
+        self.assertEqual(r2_ok['reply_source'], 'uia')
+        self.assertEqual(r2_ok['reply_text'], 'GENUINE_TURN2_REPLY')
+        self.assertEqual(r2_ok['turns'], 2)
+
+        # Mid-run unmounted check with busy=False does NOT falsely complete early before deadline
+        drv.mounted = False
+        drv.next_inspect_conv['*'] = {
+            'ok': True,
+            'busy': False, 'has_response_actions': True,
+            'needs_login': False,
+            'needs_approval': False,
+            'last_reply': 'TRANSIENT_MID_TOOL_TEXT',
+            'resp_count': 1,
+        }
+        t_start = clock.now
+        r_mid = svc.run_task('Do not early complete', cwd=str(self.proj), new_chat=True, timeout=0.25, cancel_event=threading.Event())
+        self.assertGreaterEqual(clock.now - t_start, 0.20)
+        self.assertTrue(r_mid['ok'])
+
+    def test_session_busy_approval_identity_and_cas(self):
+        drv = FakeFastSubmitDriver()
+        svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
+
+        # 1. P1-1: Concurrent follow-ups on same session_id fail fast with session_busy
+        submits: list[dict] = []
+        sub_ev = threading.Event()
+        drv.on_fast_submit = lambda rec: (submits.append(rec), sub_ev.set())
+        out_t1: dict = {}
+        t1 = threading.Thread(
+            target=lambda: out_t1.update(svc.run_task('Initial long task', cwd=str(self.proj), timeout=10)),
+            daemon=True,
+        )
+        try:
+            t1.start()
+            self.assertTrue(sub_ev.wait(timeout=3.0))
+
+            def _first_active_sess():
+                with svc._state_lock:
+                    return next(iter(svc._active_tasks.values()))['session_id'] if svc._active_tasks else ''
+
+            active_sess = self._wait_until(_first_active_sess, 'Active session did not appear', timeout=3.0)
+            r_busy = svc.followup(active_sess, 'Concurrent conflicting followup')
+            self.assertFalse(r_busy['ok'])
+            self.assertEqual(r_busy['error_code'], 'session_busy')
+            submits[0]['result_path'].write_text('DONE_T1', encoding='utf-8')
+            t1.join(timeout=5.0)
+            self.assertFalse(t1.is_alive(), 't1 did not finish')
+            self.assertTrue(out_t1['ok'])
+        finally:
+            if t1.is_alive():
+                svc.cancel_task('')
+                t1.join(timeout=5.0)
+
+        # 2. P1-2: needs_approval during fast_submit_task syncs & returns real conversation_id/conversation_url
+        drv.on_fast_submit = None
+        drv.next_fast_submit_result = {
+            'ok': False,
+            'needs_approval': True,
+            'error': 'needs_approval',
+            'conversation_id': 'appconv888',
+            'url': 'https://gemini.google.com/app/appconv888',
+            'approval_buttons': ['跳过', '允许'],
+            'message': 'Waiting for folder approval.',
+        }
+        r_app = svc.run_task('Needs folder approval', cwd=str(self.proj), new_chat=True)
+        self.assertFalse(r_app['ok'])
+        self.assertEqual(r_app['status'], 'needs_approval')
+        self.assertEqual(r_app['conversation_id'], 'appconv888')
+        self.assertEqual(r_app['conversation_url'], 'https://gemini.google.com/app/appconv888')
+        self.assertEqual(self.db.get_dock_session(r_app['session_id'])['conversation_id'], 'appconv888')
+        self.assertIn('appconv888', r_app['error_message'])
+
+        # 3. P1-3: _finish_task CAS never overwrites 'cancelled' (even when finishing as timed_out/completed)
+        sess_cas = self.db.create_dock_session({
+            'session_id': 'sess_cas_1', 'conversation_id': 'casconv1', 'turns': 0, 'mode': 'task',
+        })
+        self.db.create_dock_task({'task_id': 'task_cas_1', 'session_id': 'sess_cas_1', 'status': 'running', 'mode': 'task'})
+        self.assertTrue(self.db.update_dock_task(
+            'task_cas_1', expected_status='running', status='cancelled', finished_at=cfg_mod.utc_now(),
+            error_code='cancelled', error_message='Cancelled by request.',
+        ))
+        res_cas = svc._finish_task(
+            task_id='task_cas_1', session=dict(sess_cas), status='timed_out',
+            error_code='timed_out', error_message='Late timeout',
+        )
+        self.assertEqual(res_cas['status'], 'cancelled')
+        self.assertEqual(self.db.get_dock_task('task_cas_1')['status'], 'cancelled')
+        self.assertEqual(self.db.get_dock_session('sess_cas_1')['turns'], 0)
+
+        # Cross-process cancel on running mode='task' with empty conv_id leaves finished_at='' and skips unlocked stop_generation
+        self.db.create_dock_session({'session_id': 'sess_xproc', 'conversation_id': '', 'mode': 'task'})
+        self.db.create_dock_task({'task_id': 'task_xproc', 'session_id': 'sess_xproc', 'status': 'running', 'mode': 'task'})
+        drv.stop_called.clear()
+        xcan = svc.cancel_task('task_xproc')
+        self.assertFalse(xcan['stop_confirmed'])
+        self.assertEqual(xcan['status'], 'cancel_unconfirmed')
+        self.assertTrue(xcan['cancelled'])
+        self.assertFalse(drv.stop_called.is_set())
+        self.assertEqual(self.db.get_dock_task('task_xproc')['finished_at'], '')
+
+    def test_oversize_and_junction_results_stop_only_the_target(self):
+        clock = PollClock(self)
+        drv = FakeFastSubmitDriver()
+        svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
+        svc._DISK_POLL_INTERVAL = 0.02
+        drv.stop_conv_calls.clear()
+        drv.on_fast_submit = lambda rec: rec['result_path'].write_bytes(b'A' * (dock_mod.MAX_RESULT_BYTES + 16))
+        t0 = clock.now
+        r_big = svc.run_task('Oversize result', cwd=str(self.proj), new_chat=True, timeout=15.0,
+                             cancel_event=threading.Event())
+        self.assertLess(clock.now - t0, 1.0)
+        self.assertFalse(r_big['ok'])
+        self.assertEqual(r_big['error_code'], 'result_too_large')
+        self.assertEqual(drv.stop_conv_calls, [r_big['conversation_id']])
+
+        # Reparse point (directory junction at result.md) -> invalid_result_file fast failure
+        junc_target = self.tmp / 'res_junc_target'
+        junc_target.mkdir(parents=True, exist_ok=True)
+        def _make_result_junction(rec: dict) -> None:
+            self._mk_junction(rec['result_path'], junc_target)
+
+        drv.stop_conv_calls.clear()
+        drv.on_fast_submit = _make_result_junction
+        t0 = clock.now
+        r_junc = svc.run_task('Junction result', cwd=str(self.proj), new_chat=True, timeout=15.0,
+                              cancel_event=threading.Event())
+        self.assertLess(clock.now - t0, 1.0)
+        self.assertFalse(r_junc['ok'])
+        self.assertEqual(r_junc['error_code'], 'invalid_result_file')
+        self.assertEqual(drv.stop_conv_calls, [r_junc['conversation_id']])
+        drv.on_fast_submit = None
+
+    def test_legacy_session_resumes_in_task_mode_and_config_fails_closed(self):
+        drv = self.driver
+        svc = self.svc
+        drv.conversations['legconv1'] = ['old']
+        self.db.create_dock_session({
+            'session_id': 'sess_legacy_mode', 'conversation_id': 'legconv1',
+            'conversation_url': 'https://gemini.google.com/app/legconv1',
+            'cwd': str(self.proj), 'mode': '', 'turns': 1,
+        })
+        r_leg = svc.followup('sess_legacy_mode', 'Continue legacy session')
+        self.assertTrue(r_leg['ok'])
+        self.assertEqual(r_leg['mode'], 'task')
+        self.assertEqual(self.db.get_dock_session('sess_legacy_mode')['mode'], 'task')
+
+        # 5. P1-9: load_config() parse error fails closed in validate_cwd()
+        (self.state / 'config.json').write_text('{corrupt json!!!', encoding='utf-8')
+        bad_cfg = cfg_mod.load_config()
+        self.assertTrue(bad_cfg.get('_config_error'))
+        cwd_ok, cwd_err = cfg_mod.validate_cwd(str(self.proj), bad_cfg)
+        self.assertIsNone(cwd_ok)
+        self.assertIn('config.json', cwd_err)
+
+        # 6. P2: CLI rejects non-finite/non-positive --timeout and dock_info exposes db_active_task_ids
+        with mock.patch('sys.stderr', io.StringIO()):
+            for bad_to in ('nan', 'inf', '0', '-3'):
+                with self.assertRaises(SystemExit):
+                    cli.build_parser().parse_args(['dock', 'run', 'hi', '--cwd', str(self.proj), '--timeout', bad_to])
+        self.db.create_dock_task({'task_id': 'remote_active_1', 'session_id': 'sess_legacy_mode', 'status': 'running', 'mode': 'task'})
+        info = svc.dock_info()
+        self.assertIn('remote_active_1', info['db_active_task_ids'])
+        self.assertIn('remote_active_1', info['active_task_ids'])
+
+    def test_worker_autostart_bilingual_approval_and_cli_status(self):
+        cfg_mod.save_config({})
+        drv = FakeFastSubmitDriver()
+        drv.alive = True
+        drv.pid = 26944
+        drv.list_mounted_folders = lambda: [r'E:\Work\MountedA', r'E:\Work\MountedB']
+        orig_inspect = drv.inspect_state
+        drv.inspect_state = lambda: {**orig_inspect(), 'has_doc': False, 'iconic': True, 'logged_in': False}
+
+        svc_auto = dock_mod.GeminiDockService(db=self.db, driver=drv)
+        self.assertFalse(svc_auto._cfg_explicit)
+
+        with mock.patch.object(dock_mod, 'worker_is_alive', return_value=(True, {'pid': 9999})):
+            info = svc_auto.dock_info()
+        self.assertTrue(info['ok'])
+        self.assertTrue(info['bus_worker_alive'])
+        self.assertEqual(info['mounted_folders'], [r'E:\Work\MountedA', r'E:\Work\MountedB'])
+        self.assertFalse(info['has_doc'])
+        self.assertTrue(info['iconic'])
+        self.assertEqual(info['default_task_timeout'], 300)
+
+        # Fail fast with worker_not_running when auto-start fails (never touches driver!)
+        calls_before = len(drv.calls)
+        with mock.patch.object(dock_mod, 'ensure_bus_worker_running', return_value=(False, 'spawn_failed')):
+            r_dead = svc_auto.run_task('Needs bus worker', cwd=str(self.proj), new_chat=True)
+        self.assertFalse(r_dead['ok'])
+        self.assertEqual(r_dead['status'], 'failed')
+        self.assertEqual(r_dead['error_code'], 'worker_not_running')
+        self.assertIn('gemini-bus.cmd start', r_dead['error_message'])
+        self.assertIn('spawn_failed', r_dead['error_message'])
+        self.assertEqual(len(drv.calls), calls_before)
+
+        # Auto-start succeeds when ensure_bus_worker_running returns (True, '')
+        drv.on_fast_submit = lambda rec: rec['result_path'].write_text('AUTO_WORKER_OK', encoding='utf-8')
+        with mock.patch.object(dock_mod, 'ensure_bus_worker_running', return_value=(True, '')) as m_ensure:
+            r_alive = svc_auto.run_task('Auto-starts worker', cwd=str(self.proj), new_chat=True)
+        self.assertTrue(r_alive['ok'])
+        self.assertEqual(r_alive['reply_text'], 'AUTO_WORKER_OK')
+        m_ensure.assert_called_once()
+        drv.on_fast_submit = None
+
+        # Unit check on ensure_bus_worker_running() spawning detached worker and polling until alive
+        alive_seq = iter([(False, {}), (False, {}), (True, {'pid': 54321})])
+        fake_entry = self.app / 'gemini_bus' / 'run.py'
+        fake_entry.parent.mkdir(parents=True, exist_ok=True)
+        fake_entry.write_text('# stub\n', encoding='utf-8')
+        with (
+            mock.patch.object(dock_mod, 'worker_is_alive', side_effect=lambda *a, **kw: next(alive_seq)),
+            mock.patch.object(dock_mod, 'discover_pythonw', return_value=Path(sys.executable)),
+            mock.patch.object(dock_mod, '_spawn_detached_win32', return_value=54321) as m_popen,
+            mock.patch.object(dock_mod, 'time', wraps=time) as clock,
+        ):
+            clock.sleep.return_value = None
+            ok_w, err_w = dock_mod.ensure_bus_worker_running(wait_seconds=1.0)
+        self.assertTrue(ok_w)
+        self.assertEqual(err_w, '')
+        m_popen.assert_called_once()
+        self.assertEqual(m_popen.call_args[0][0][-1], 'worker')
+
+        drv.mounted = False
+        # 2. Fast-path needs_approval returns bilingual guidance (resolved_cwd, '允许', conversation_url)
+        #    and CLI dock run prints url=...; dock status prints minimized hint, mounted_folders, bus_worker_alive, no active_task_id
+        drv.next_fast_submit_result = {
+            'ok': False,
+            'needs_approval': True,
+            'error': 'needs_approval',
+            'conversation_id': 'appbiling01',
+            'url': 'https://gemini.google.com/app/appbiling01',
+            'approval_buttons': ['跳过', '允许'],
+        }
+        with mock.patch.object(dock_mod, 'ensure_bus_worker_running', return_value=(True, '')):
+            r_app = svc_auto.run_task('First visit dir', cwd=str(self.proj), new_chat=True)
+        self.assertFalse(r_app['ok'])
+        self.assertEqual(r_app['status'], 'needs_approval')
+        self.assertIn(str(self.proj), r_app['error_message'])
+        self.assertIn('允许', r_app['error_message'])
+        self.assertNotIn('Approval buttons:', r_app['error_message'])
+        self.assertIn('https://gemini.google.com/app/appbiling01', r_app['error_message'])
+
+        # CLI dock run prints url=... on non-JSON output (including needs_approval)
+        drv.next_fast_submit_result = {
+            'ok': False,
+            'needs_approval': True,
+            'error': 'needs_approval',
+            'conversation_id': 'appcliurl02',
+            'url': 'https://gemini.google.com/app/appcliurl02',
+            'approval_buttons': ['跳过', '允许'],
+        }
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(cli, '_build_dock_service', return_value=svc_auto),
+            mock.patch.object(dock_mod, 'ensure_bus_worker_running', return_value=(True, '')),
+            mock.patch('sys.stdout', out_buf),
+            mock.patch('sys.stderr', err_buf),
+        ):
+            rc_app = cli.main(['dock', 'run', 'Need approval via CLI', '--cwd', str(self.proj)])
+        self.assertEqual(rc_app, 1)
+        self.assertIn('url=https://gemini.google.com/app/appcliurl02', out_buf.getvalue())
+        self.assertIn('允许', err_buf.getvalue())
+
+        # CLI dock status human output: bus_worker_alive, mounted_folders, minimized hint, no redundant active_task_id line
+        st_buf = io.StringIO()
+        with (
+            mock.patch.object(cli, '_build_dock_service', return_value=svc_auto),
+            mock.patch.object(dock_mod, 'worker_is_alive', return_value=(True, {'pid': 9999})),
+            mock.patch('sys.stdout', st_buf),
+        ):
+            rc_st = cli.main(['dock', 'status'])
+        self.assertEqual(rc_st, 0)
+        st_txt = st_buf.getvalue()
+        self.assertIn('bus_worker_alive: True', st_txt)
+        self.assertIn(r'E:\Work\MountedA', st_txt)
+        self.assertIn('最小化或加载中', st_txt)
+        self.assertNotIn('active_task_id  :', st_txt)
+
+    def test_task_timeout_default_and_error_url(self):
+        PollClock(self)
+        drv_to = FakeFastSubmitDriver()
+        svc_to = dock_mod.GeminiDockService(db=self.db, driver=drv_to, cfg=self.cfg)
+        with mock.patch.object(svc_to, '_wait_for_result', wraps=svc_to._wait_for_result) as wait:
+            drv_to.on_fast_submit = lambda rec: rec['result_path'].write_bytes(b'done')
+            result = svc_to.run_task('default timeout', cwd=str(self.proj), cancel_event=threading.Event())
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(wait.call_args.kwargs['timeout'], 300.0)
+        drv_to.on_fast_submit = None
+        svc_to._DISK_POLL_INTERVAL = 0.02
+        drv_to.next_inspect_conv['*'] = {'ok': True, 'busy': True, 'needs_login': False, 'needs_approval': False, 'last_reply': ''}
+        r_task_to = svc_to.run_task('Task timeout URL check', cwd=str(self.proj), new_chat=True, timeout=0.1, cancel_event=threading.Event())
+        self.assertEqual(r_task_to['status'], 'timed_out')
+        self.assertIn(r_task_to['conversation_url'], r_task_to['error_message'])
+        self.assertIn('dock_task_timeout', r_task_to['error_message'])
+
+    def test_invalid_config_blocks_info_run_and_clean(self):
+        (self.state / 'config.json').write_text('{broken json!!!', encoding='utf-8')
+        svc_err = dock_mod.GeminiDockService(db=self.db, driver=self.driver)
+        for name, res in (
+            ('dock_info', svc_err.dock_info()),
+            ('run_task', svc_err.run_task('Hello', cwd=str(self.proj))),
+        ):
+            self.assertFalse(res['ok'], f'{name} must fail closed on _config_error')
+            self.assertEqual(res['error_code'], 'config_error', f'{name} wrong error_code')
+            self.assertIn('state/config.json', res['error_message'], f'{name} missing config.json hint')
+
+        clean_err = io.StringIO()
+        with (
+            mock.patch.object(db_mod.BusDB, 'prune', side_effect=AssertionError('prune must not run on _config_error')),
+            mock.patch('sys.stderr', clean_err),
+        ):
+            rc_clean = cli.main(['clean'])
+        self.assertEqual(rc_clean, 1)
+        self.assertIn('state/config.json', clean_err.getvalue())
+
+    def test_a6_05_combined_cancel_event_wakes_on_secondary_only(self):
+        primary = threading.Event()
+        secondary = threading.Event()
+        combined = dock_mod._CombinedCancelEvent(primary, secondary)
+        self.assertFalse(combined.wait(0.01))
+        self.assertFalse(combined.is_set())
+
+        def trigger():
+            time.sleep(0.02)
+            secondary.set()
+
+        t = threading.Thread(target=trigger, daemon=True)
+        t.start()
+        try:
+            t0 = time.monotonic()
+            self.assertTrue(combined.wait(2.0))
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            t.join(timeout=2.0)
+        self.assertFalse(primary.is_set())
+        self.assertTrue(combined.is_set())
+
+    def test_a6_05_handoff_prepare_failed_and_cross_process_lock_queued_cancel(self):
+        # 1. Handoff preparation OSError returns structured handoff_prepare_failed.
+        with mock.patch.object(dock_mod, 'add_git_exclude', side_effect=OSError('disk full')):
+            res_prep = self.svc.run_task('prep fail', cwd=str(self.proj), new_chat=True)
+        self.assertFalse(res_prep['ok'])
+        self.assertEqual((res_prep['status'], res_prep['error_code']), ('failed', 'handoff_prepare_failed'))
+        self.assertIn('disk full', res_prep['error_message'])
+
+        # 2. Cancelling while queued on _acquire_cross_process_lock aborts cleanly without invoking driver.
+        other_svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver, cfg=self.cfg)
+        cancel_ev = threading.Event()
+        orig_lock = dock_mod.single_instance_lock
+        busy_seen = threading.Event()
+
+        @contextmanager
+        def cancel_on_busy(path, *args, **kwargs):
+            try:
+                with orig_lock(path, *args, **kwargs):
+                    yield
+            except cfg_mod.BusBusy:
+                busy_seen.set()
+                cancel_ev.set()
+                raise
+
+        with (
+            orig_lock(self.svc._dock_lock_path()),
+            mock.patch.object(dock_mod, 'single_instance_lock', side_effect=cancel_on_busy),
+        ):
+            res_q = other_svc.run_task('queued xproc cancel', cwd=str(self.proj), new_chat=True, cancel_event=cancel_ev)
+        self.assertTrue(busy_seen.is_set())
+        self.assertFalse(res_q['ok'])
+        self.assertEqual((res_q['status'], res_q['error_code']), ('cancelled', 'cancelled'))
+        self.assertFalse(self.driver.calls)
+
+
+if __name__ == '__main__':
+    unittest.main()

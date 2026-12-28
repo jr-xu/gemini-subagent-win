@@ -1,0 +1,15 @@
+在 Gemini Desktop Task Mode 中，优先用原生文件工具读取、搜索和编辑工作区。只在需要执行本机命令或脚本（如测试、构建、Git）时使用以下纯文件队列。
+
+项目需先在安装目录运行 gemini-bus.cmd attach <目录>，也可把项目文件夹拖到「一键启用.cmd」上。检查 .gemini-bus/state.json 的 worker_alive 和 heartbeat_at，确认后台已接入后再提交请求。若通道尚未就绪，请告知用户需要完成的步骤。
+
+1. 每个新任务生成全局唯一的 <unique_id>（时间戳加短随机后缀，1–64 个字符，首字符用英文字母或数字，其余可含 . _ -，不能以点结尾或使用 Windows 保留设备名）。跨项目、跨通道也不能复用固定 ID。把下面的占位符换成实际值，文件名与 JSON 中的 id 保持一致。
+2. 用 write_to_file 将一个 UTF-8 JSON 对象写入 .gemini-bus/in/<unique_id>.json。cwd 使用项目根目录或其子目录的本机绝对路径，如 E:/my-project。以下格式二选一。
+   命令 {"id":"<unique_id>","cwd":"<项目绝对路径>","cmd":"<命令>"}
+   脚本 {"id":"<unique_id>","cwd":"<项目绝对路径>","engine":"python","script":"<脚本正文>"}
+   命令默认使用 PowerShell（"shell":"pwsh"），也可指定 "shell":"cmd"。脚本的 engine 可选 python、node 或 powershell。两者都可按需加 "timeout":120 和 "env":{"K":"V"}。
+3. 等 1–2 秒，用 view_file 读取 .gemini-bus/out/<unique_id>.json。尚无结果时稍后再读，必要时查 .gemini-bus/state.json。出错或摘要截断时，按 next_read 查看 .gemini-bus/logs/<unique_id>.log，不要为获取更多输出重跑命令。
+4. 同一 ID 换命令、脚本、cwd、env 或超时时间会触发 request_id_conflict。请检查 .gemini-bus/out/<unique_id>-conflict.json（ID 超过 55 个字符时为 out/<unique_id前55字符>-conflict.json）。原 out/<unique_id>.json 会保留，不能当作新结果。换新 ID 再提交。
+5. 需要取消命令时，把 {"action":"cancel","id":"<unique_id>"} 写入 .gemini-bus/in/cancel-<unique_id>.json，再查原任务的结果文件。
+6. 若任务指定了 .gemini-bus/dock/<task_id>/result.md，全部完成后把完整答复一次写入指定文件。Gemini 的 task_id 与本机命令的 unique_id 分开使用。
+
+请直接开始处理以下需求。

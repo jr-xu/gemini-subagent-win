@@ -1,0 +1,1365 @@
+"""Isolated Windows config security, ACL, path pinning, startup, shims and log unit tests."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import ctypes
+from ctypes import wintypes
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import gemini_bus.cli as cli
+import gemini_bus.config as cfg_mod
+import gemini_bus.db as db_mod
+import gemini_bus.executor as exec_mod
+import gemini_bus.logs as logs_mod
+import gemini_bus.shims as shims_mod
+import gemini_bus.startup as startup_mod
+import gemini_bus.worker as worker_mod
+
+from tests._helpers import CMD, PS5, IsolatedBusTestCase, init_git_dir
+
+_REAL_READ_REGISTRY_PATH = cfg_mod.read_registry_path
+
+
+class TestConfigSecurity(IsolatedBusTestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(cfg_mod._py_version_cache.clear)
+        self.proj_a = self.tmp / 'proj_a'
+        self.proj_b = self.tmp / 'proj_b'
+        for d in (self.proj_a, self.proj_b):
+            d.mkdir()
+        (self.proj_a / 'README.md').write_text('# Alpha\n', encoding='utf-8')
+        (self.proj_b / 'README.md').write_text('# Beta\n', encoding='utf-8')
+        # Keep these independent workspaces even when the temp tree is inside a Git checkout.
+        init_git_dir(self.proj_a)
+        init_git_dir(self.proj_b)
+
+    def _new_worker(self):
+        worker = worker_mod.BusWorker()
+        self.addCleanup(worker.db.close)
+        return worker
+
+    def _doctor(self, *args, unsafe_bus=False):
+        def check_acl(d):
+            ok = not (unsafe_bus and d == self.bus)
+            return {'ok': ok, 'path': str(d), 'warnings': [] if ok else ['unsafe bus'],
+                    'remediation': f'icacls "{d}"'}
+
+        with (
+            mock.patch.object(cli, 'check_dir_acl', side_effect=check_acl) as check,
+            mock.patch.object(cfg_mod, 'check_app_root_acl', side_effect=check_acl),
+            mock.patch('sys.stdout', io.StringIO()) as out,
+        ):
+            rc = cli.main(['doctor', '--json', *args])
+        self.assertCountEqual(check.call_args_list, [mock.call(self.state), mock.call(self.bus)])
+        report = json.loads(out.getvalue())
+        self.assertTrue(report['db_ok'])
+        self.assertTrue(report['state_acl_ok'])
+        self.assertEqual(report['bus_acl_ok'], not unsafe_bus)
+        self.assertEqual(report['acl_ok'], not unsafe_bus)
+        self.assertIn(str(self.bus), report['bus_acl_remediation'])
+        self.assertEqual(report['gemini_dock']['mcp_config_file'], str(self.tmp / 'mcp_config.json'))
+        return rc, report
+
+    def _ingest(self, bw, name, **payload):
+        path = self.bus / 'in' / f'{name}.json'
+        cfg_mod.atomic_write(path, {'cwd': str(self.proj_a), **payload})
+        self.assertTrue(bw._ingest_request(self.bus, path))
+        return bw.db.get(name)
+
+    def _cli(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = cli.main(list(args))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_acl_uses_real_identity_and_localized_principals_for_delete_grants(self):
+        acl = (f'{self.state} BUILTIN\\Users:(D)\n'
+               '  SPOOF\\Users:(DE)\n  Users:(F)\n  REAL\\Alice:(F)\n'
+               '  BUILTIN\\Administratoren:(F)\n  OWNER RIGHTS:(F)\n')
+        with (
+            mock.patch.dict(os.environ, USERNAME='Users', USERDOMAIN='BUILTIN', COMPUTERNAME='SPOOF'),
+            mock.patch.object(cfg_mod, '_win32_user_identity', return_value=('REAL\\Alice', 'S-1-5-21-1')),
+            mock.patch.object(cfg_mod, '_localized_privileged_names', return_value={'builtin\\administratoren'}),
+            mock.patch.object(cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, acl)),
+        ):
+            report, explicit = cfg_mod._inspect_dir_acl(self.state)
+        self.assertFalse(report['ok'])
+        self.assertEqual(explicit, ['BUILTIN\\Users', 'SPOOF\\Users', 'Users'])
+        self.assertTrue(cfg_mod._localized_privileged_names())
+
+    def test_f02_acl_flags_broad_writes(self):
+        for ace in ('CodexSandboxUsers:(I)(OI)(CI)(M)', 'Everyone:(OI)(CI)(F)', 'BUILTIN\\Users:(W)'):
+            with self.subTest(ace=ace), mock.patch.object(
+                cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, f'{self.state} {ace}\n'),
+            ):
+                report = cfg_mod.check_dir_acl(self.state)
+                self.assertFalse(report['ok'], report)
+                self.assertIn(ace, '\n'.join(report['warnings']))
+        # Real icacls.exe round-trip on an isolated temp directory
+        icacls = Path(CMD).with_name('icacls.exe')
+        acl_dir = self.tmp / 'real_acl_dir'
+        acl_dir.mkdir()
+        grant = subprocess.run(
+            [str(icacls), str(acl_dir), '/grant', '*S-1-1-0:(OI)(CI)M'],
+            capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertEqual(grant.returncode, 0, grant.stderr)
+        before = cfg_mod.check_dir_acl(acl_dir)
+        self.assertFalse(before['ok'], before)
+        tightened = cfg_mod.ensure_private_dir_acl(acl_dir)
+        self.assertTrue(tightened['ok'], tightened)
+        self.assertTrue(tightened['tightened'], tightened)
+        self.assertTrue(cfg_mod.check_dir_acl(acl_dir)['ok'])
+
+    def test_f02_acl_tightens_and_rechecks(self):
+        real = cfg_mod.check_dir_acl(self.state)
+        self.assertEqual(real['path'], str(self.state))
+        self.assertIsInstance(real['ok'], bool)
+        self.assertIsInstance(real['warnings'], list)
+        self.assertIn(str(self.state), real['remediation'])
+        unsafe = subprocess.CompletedProcess([], 0, f'{self.state} Everyone:(OI)(CI)(F)\n')
+        clean = subprocess.CompletedProcess([], 0, f'{self.state} SYSTEM:(OI)(CI)(F)\n')
+        for recheck in (clean, unsafe):
+            with self.subTest(recheck=recheck.stdout), mock.patch.object(
+                cfg_mod.subprocess, 'run', side_effect=[unsafe, subprocess.CompletedProcess([], 0), recheck],
+            ) as run:
+                result = cfg_mod.ensure_private_dir_acl(self.state)
+            inspect, tighten, verify = [c.args[0] for c in run.call_args_list]
+            self.assertEqual(inspect, [str(Path(CMD).with_name('icacls.exe')), str(self.state)])
+            self.assertEqual(verify, inspect)
+            self.assertEqual(tighten[:5], [*inspect, '/inheritance:r', '/remove:g', 'Everyone'])
+            self.assertIn('/grant:r', tighten)
+            self.assertEqual(result['ok'], recheck is clean)
+            self.assertEqual(result['tightened'], recheck is clean)
+
+    def test_f06_tool_resolution_ignores_project_and_request_decoys(self):
+        bins = [self.proj_a, self.proj_a / 'node_modules/.bin', self.proj_a / '.venv/Scripts']
+        for directory in [*bins, self.proj_b]:
+            directory.mkdir(parents=True, exist_ok=True)
+            for name in ('pwsh.cmd', 'pwsh.exe', 'node.cmd', 'node.exe', 'cmd.exe'):
+                (directory / name).touch()
+        row = {
+            'kind': 'cmd', 'cmd': 'echo ok', 'cwd': str(self.proj_a),
+            'env_json': json.dumps({'PATH': str(self.proj_b), 'COMSPEC': str(self.proj_b / 'cmd.exe')}),
+        }
+        search = os.pathsep.join([os.curdir, *map(str, bins)])
+        with (
+            contextlib.chdir(self.proj_a),
+            mock.patch.dict(os.environ, {'PATH': search, 'ProgramFiles': str(self.tmp), 'NVM_SYMLINK': ''}),
+        ):
+            tools = cfg_mod.detect_tools(registry_path=[])
+            self.assertNotIn('node', tools)
+            self.assertNotIn('pwsh', tools)
+            argv, _ = exec_mod.build_argv(dict(row, shell='cmd'), None, registry_path=[])
+            self.assertEqual(Path(argv[0]), Path(CMD))
+            argv, _ = exec_mod.build_argv(row, None, registry_path=[])
+            self.assertEqual(Path(argv[0]), Path(PS5))
+            node = dict(row, kind='script', engine='node')
+            with self.assertRaises(FileNotFoundError):
+                exec_mod._resolve_trusted_node(bins, self.proj_a)
+            with self.assertRaises(FileNotFoundError):
+                exec_mod.build_argv(node, self.tmp / 'script.js', registry_path=[])
+            trusted = self.tmp / 'trusted'
+            trusted.mkdir()
+            for name in ('node.exe', 'pwsh.exe'):
+                (trusted / name).touch()
+            os.environ['PATH'] += os.pathsep + str(trusted)
+            self.assertEqual(Path(exec_mod._resolve_trusted_node([*bins, trusted], self.proj_a)), trusted / 'node.exe')
+            argv, _ = exec_mod.build_argv(node, self.tmp / 'script.js', registry_path=[])
+            self.assertEqual(Path(argv[0]), trusted / 'node.exe')
+            argv, _ = exec_mod.build_argv(row, None, registry_path=[])
+            self.assertEqual(Path(argv[0]), trusted / 'pwsh.exe')
+
+    def test_f06_venv_python_rejects_junction(self):
+        venv = self.proj_a / '.venv'
+        (venv / 'Scripts').mkdir(parents=True)
+        py = venv / 'Scripts/python.exe'
+        py.touch()
+        row = {'kind': 'script', 'engine': 'python', 'cwd': str(self.proj_a)}
+        script = self.proj_a / 'task.py'
+        self.assertEqual(exec_mod._project_python(self.proj_a, self.proj_a.resolve()), py)
+        argv, _ = exec_mod.build_argv(row, script, registry_path=[])
+        self.assertEqual(Path(argv[0]), py)
+        target = self.proj_a / 'real_venv'
+        venv.rename(target)
+        self._mk_junction(venv, target)
+        argv, _ = exec_mod.build_argv(row, script, registry_path=[])
+        self.assertEqual(Path(argv[0]), Path(sys.executable))
+
+    def test_f07_validate_cwd_rejects_unsafe_paths_and_junction_to_state(self):
+        link = self.proj_a / 'redirect'
+        self._mk_junction(link, self.state)
+        cfg = cfg_mod.normalize_config()
+        self.assertEqual(cfg_mod.validate_cwd(str(self.proj_a), cfg), (self.proj_a, ''))
+        for raw in (r'\\?\C:\Windows\System32', r'\\?\UNC\server\share\dir', r'\\server\share\dir',
+                    r'\\?\Volume{00000000-0000-0000-0000-000000000000}\dir', 'C:\\', str(link)):
+            with self.subTest(raw=raw):
+                cwd, error = cfg_mod.validate_cwd(raw, cfg)
+                self.assertIsNone(cwd)
+                self.assertTrue(error)
+
+    def test_f08_git_exclude_rejects_unsafe_gitdir_and_invalid_metadata(self):
+        project = self.tmp / 'worktree'
+        project.mkdir()
+        init_git_dir(self.state)
+        for dest in (r'\\server\share\.git', self.state / '.git'):
+            with self.subTest(dest=dest):
+                (project / '.git').write_text(f'gitdir: {dest}\n', encoding='utf-8')
+                self.assertFalse(shims_mod.add_git_exclude(project))
+        self.assertFalse((self.state / '.git/info/exclude').exists())
+
+        git = self.proj_a / '.git'
+        exclude = git / 'info/exclude'
+        for name in ('HEAD', 'objects'):
+            with self.subTest(missing=name):
+                saved = (git / name).rename(git / 'saved')
+                self.assertFalse(shims_mod.add_git_exclude(self.proj_a))
+                self.assertFalse(exclude.exists())
+                saved.rename(git / name)
+        oversized = b'x' * (256 * 1024 + 1)
+        exclude.write_bytes(oversized)
+        self.assertFalse(shims_mod.add_git_exclude(self.proj_a))
+        self.assertEqual(exclude.read_bytes(), oversized)
+
+    def test_f13_shared_probe_and_retrying_exclusive_worker(self):
+        meta = {'pid': os.getpid()}
+        cfg_mod.atomic_write(cfg_mod.PID_FILE, meta)
+        with cfg_mod.single_instance_lock(exclusive=True):
+            self.assertEqual(cfg_mod.worker_is_alive(), (True, meta))
+        cfg_mod.PID_FILE.unlink()
+        ready = threading.Event()
+        release = threading.Event()
+
+        def probe():
+            with cfg_mod.single_instance_lock(exclusive=False):
+                ready.set()
+                release.wait(2)
+
+        def release_probe(delay):
+            release.set()
+            time.sleep(delay)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            held = pool.submit(probe)
+            self.assertTrue(ready.wait(2))
+            try:
+                self.assertEqual(cfg_mod.worker_is_alive(), (False, {}))
+                # Release the probe on the first actual lock contention.
+                with mock.patch.object(cfg_mod, 'time', wraps=time) as clock:
+                    clock.sleep.side_effect = release_probe
+                    with cfg_mod.single_instance_lock(exclusive=True, retry_timeout=1.0):
+                        self.assertTrue(release.is_set())
+            finally:
+                release.set()
+                held.result()
+        self.assertEqual(cfg_mod.worker_is_alive(), (False, {}))
+
+    def test_f14_config_retries_sharing_violations_and_recovers_at_same_mtime(self):
+        bw = self._new_worker()
+        bw._reload_channels()
+        good_mtime = bw._cfg_mtime_ns
+        busy = PermissionError('sharing violation')
+        busy.winerror = 32
+        with (
+            mock.patch.object(cfg_mod, 'load_json', side_effect=[busy, busy, {'max_workers': 3}]) as read,
+            mock.patch.object(cfg_mod, 'time', wraps=time) as clock,
+        ):
+            clock.sleep.side_effect = lambda _: None
+            self.assertEqual(cfg_mod.load_config()['max_workers'], 3)
+            self.assertEqual(read.call_count, 3)
+
+        path = cfg_mod.CONFIG_FILE
+        stamp = good_mtime + 2_000_000_000
+        path.write_bytes(b'{')
+        os.utime(path, ns=(stamp, stamp))
+        bw._reload_channels()
+        self.assertTrue(bw.cfg['_config_error'])
+        self.assertEqual(bw._cfg_mtime_ns, good_mtime)
+        cfg_mod.atomic_write(path, {'max_workers': 3})
+        os.utime(path, ns=(stamp, stamp))
+        bw._last_scan -= 2  # Advance past the scan throttle without forcing a reload.
+        bw._reload_channels()
+        self.assertNotIn('_config_error', bw.cfg)
+        self.assertEqual(bw.cfg['max_workers'], 3)
+        self.assertEqual(bw._cfg_mtime_ns, path.stat().st_mtime_ns)
+
+    def test_f25_line_range_while_log_open_for_write(self):
+        shims_mod.sync_channel(self.bus)
+        with (self.bus / 'logs/live-lock.log').open('wb') as writer:
+            writer.write('first\nERROR: 你好\nlast\n'.encode('utf-8'))
+            writer.flush()
+            for kwargs in ({'start_line': 1, 'end_line': 5}, {}):
+                with self.subTest(kwargs=kwargs):
+                    res = logs_mod.read_log_slice(Path(writer.name), **kwargs)
+                    self.assertEqual(res['content'], '1: first\n2: ERROR: 你好\n3: last')
+
+    def test_f27_startup_atomic_utf16_and_reparse_guards(self):
+        self.assertTrue(cfg_mod.ensure_private_dir_acl(self.app)['ok'])
+        run_py = self.app / 'gemini_bus' / 'run.py'
+        run_py.parent.mkdir(parents=True, exist_ok=True)
+        run_py.write_text('# stub\n', encoding='ascii')
+        entry = startup_mod.install_startup()
+        self.assertEqual(entry, startup_mod.startup_entry())
+        self.assertTrue(startup_mod.is_installed())
+        cmd_val, reg_type = startup_mod._read_startup_reg()
+        self.assertEqual(reg_type, startup_mod.REG_SZ)
+        self.assertIsInstance(cmd_val, str)
+        self.assertIn('pythonw.exe', cmd_val.lower())
+        self.assertIn(f'"{run_py}" start', cmd_val)
+        self.assertNotIn('wscript', cmd_val.lower())
+        self.assertNotIn('.vbs', cmd_val.lower())
+
+        # Reparse run.py or non-pythonw executable must be refused
+        lstat = Path.lstat
+        info = run_py.lstat()
+        reparse = mock.Mock(st_mode=info.st_mode,
+                            st_file_attributes=info.st_file_attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with mock.patch.object(Path, 'lstat', lambda p: reparse if p == run_py else lstat(p)):
+            with self.assertRaises((RuntimeError, ValueError)):
+                startup_mod.install_startup()
+        with mock.patch.object(startup_mod, 'discover_pythonw', return_value=Path(sys.executable)):
+            with self.assertRaises((RuntimeError, ValueError)):
+                startup_mod.install_startup()
+
+    def test_readonly_cleanup_and_startup_removal_failure(self):
+        folder = self.tmp / 'old'
+        folder.mkdir()
+        item = folder / 'log'
+        item.write_bytes(b'old')
+        item.chmod(stat.S_IREAD)
+        self.assertTrue(cfg_mod.safe_remove_real_dir(folder))
+        with mock.patch.object(startup_mod, '_delete_startup_reg', side_effect=OSError('reg locked')):
+            self.assertEqual(self._cli('uninstall-startup')[0], 1)
+
+    def test_f29_dos_names_trailing_dot_and_case_insensitive_task_ids(self):
+        for tid in ('CON', 'PRN', 'AUX', 'NUL', 'COM1', 'LPT9', 'NUL.txt', 'con.log', 'bad.'):
+            self.assertFalse(cfg_mod.is_valid_task_id(tid), tid)
+        for tid in ('normal-1', 'console', 'com10'):
+            self.assertTrue(cfg_mod.is_valid_task_id(tid), tid)
+        shims_mod.sync_channel(self.bus)
+        bw = self._new_worker()
+        for tid in ('NUL.txt', 'bad.', '../escape'):
+            with self.subTest(tid=tid):
+                self.assertIsNone(self._ingest(bw, 'bad-id', id=tid, cmd='echo test'))
+                res = cfg_mod.load_json(self.bus / 'out/bad-id.json')
+                self.assertEqual(res['error'], 'invalid_parameters')
+        row = self._ingest(bw, 'caseid', cmd='echo a')
+        with self.assertRaises(sqlite3.IntegrityError):
+            bw.db.insert(dict(row, id='CaseId'))
+        self.assertEqual(bw.db.get('CASEID'), row)
+
+        # Existing databases may predate the unique LOWER(id) index.
+        conn = bw.db._ensure_conn()
+        conn.execute('DROP INDEX idx_tasks_id_nocase')
+        other = dict(row, id='CaseId')
+        conn.execute(f"INSERT INTO tasks ({','.join(other)}) VALUES ({','.join('?' for _ in other)})", list(other.values()))
+        self.assertTrue(bw.db.update('CaseId', status='running'))
+        self.assertEqual(bw.db.get('CaseId')['status'], 'running')
+        self.assertEqual(bw.db.get('caseid')['status'], row['status'])
+        self.assertFalse(bw.db.update('CaseId', expected_status=row['status'], status='failed'))
+        self.assertTrue(bw.db.update('CASEID', status='failed'))
+        self.assertEqual(len(bw.db.by_status('failed')), 1)
+        with self.assertRaises(ValueError):
+            bw.db.update('caseid', **{'bad column': 'failed'})
+
+    def test_f36_connection_reuse_rollback_and_close(self):
+        bw = self._new_worker()
+        row = self._ingest(bw, 'reuse', cmd='echo ok')
+        worker_conn = bw.db._conn
+        bw.stop()
+        self.assertIsNone(bw.db._conn)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            worker_conn.execute('SELECT 1')
+
+        folder = self.tmp / 'db-lifetime'
+        path = folder / 'bus.db'
+        with db_mod.BusDB(path) as db:
+            db.insert(row)
+            conn = db._conn
+            self.assertEqual(db.get('reuse'), row)
+            self.assertIs(db._conn, conn)
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.insert(row)
+            self.assertFalse(conn.in_transaction)
+            db.insert(dict(row, id='after-rollback'))
+            self.assertEqual(len(db.by_status('pending')), 2)
+            self.assertIs(db._conn, conn)
+            for args in ((-1, 0), (0, -1)):
+                with self.assertRaises(ValueError):
+                    db.prune(*args)
+            db.close()
+            self.assertIsNone(db._conn)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute('SELECT 1')
+            self.assertEqual(db.get('reuse'), row)
+            reopened = db._conn
+        self.assertIsNone(db._conn)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            reopened.execute('SELECT 1')
+        shutil.rmtree(folder)
+
+    def test_f37_cloud_files_and_name_surrogate_guards(self):
+        venv = self.proj_a / '.venv'
+        py = venv / 'Scripts/python.exe'
+        py.parent.mkdir(parents=True)
+        py.write_bytes(b'python')
+        log = self.bus / 'keep.log'
+        log.write_bytes(b'keep')
+        lstat = Path.lstat
+
+        def tagged(path):
+            info = lstat(path)
+            if path not in (self.proj_b, py, log):
+                return info
+            return os.stat_result(info, {
+                'st_file_attributes': info.st_file_attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                'st_reparse_tag': tag,
+            })
+
+        for tag in (0x9000001A, 0xA000000C, 0xA0000003, 0):
+            with self.subTest(tag=hex(tag)), mock.patch.object(Path, 'lstat', tagged):
+                self.assertEqual(cfg_mod.is_name_surrogate_reparse(py.lstat()), tag != 0x9000001A)
+                if tag == 0x9000001A:
+                    self.assertEqual(cfg_mod.ensure_real_dir(self.proj_b), self.proj_b)
+                    self.assertEqual(cfg_mod.read_small_file(py), b'python')
+                    self.assertEqual(exec_mod._project_python(self.proj_a, self.proj_a), py)
+                    with exec_mod._open_safe_log_file(log) as writer:
+                        writer.write(b'keep')
+                else:
+                    with self.assertRaises(ValueError):
+                        cfg_mod.ensure_real_dir(self.proj_b)
+                    with self.assertRaises(ValueError):
+                        cfg_mod.read_small_file(py)
+                    self.assertIsNone(exec_mod._project_python(self.proj_a, self.proj_a))
+                    with self.assertRaises(ValueError):
+                        exec_mod._open_safe_log_file(log)
+                    self.assertEqual(log.read_bytes(), b'keep')
+
+        link = self.proj_b / '.venv'
+        self._mk_junction(link, venv)
+        with self.assertRaises(ValueError):
+            cfg_mod.ensure_real_dir(link / 'Scripts')
+        with self.assertRaises(ValueError):
+            cfg_mod.read_small_file(link)
+        self.assertIsNone(exec_mod._project_python(self.proj_b, self.proj_b))
+        with self.assertRaises(ValueError):
+            exec_mod._open_safe_log_file(link / 'Scripts/python.exe')
+        self.assertEqual(py.read_bytes(), b'python')
+
+    def test_safe_log_pins_channel_and_handles_unsupported_attribute_query(self):
+        log = self.bus / 'logs' / 'test.log'
+        for error in (1, 50):
+            def unsupported(*args):
+                ctypes.set_last_error(error)
+                return 0
+
+            with (
+                self.subTest(error=error),
+                mock.patch.object(exec_mod._kernel32, 'GetFileInformationByHandleEx', side_effect=unsupported),
+                mock.patch.object(exec_mod, 'pin_dir_handles', wraps=cfg_mod.pin_dir_handles) as pin,
+                exec_mod._open_safe_log_file(log) as stream,
+            ):
+                stream.write(b'safe')
+                self.assertEqual(pin.call_args.args[0], (self.bus, self.bus / 'logs'))
+            self.assertEqual(log.read_bytes(), b'safe')
+
+    def test_f37_log_handle_tag_checked_before_truncation(self):
+        log = self.bus / 'handle.log'
+        log.write_bytes(b'original')
+
+        def query_tag(handle, info_class, ptr, size):
+            info = ctypes.cast(ptr, ctypes.POINTER(exec_mod._FILE_ATTRIBUTE_TAG_INFO)).contents
+            info.FileAttributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+            info.ReparseTag = tag
+            return 1
+
+        with mock.patch.object(exec_mod._kernel32, 'GetFileInformationByHandleEx', side_effect=query_tag):
+            for tag in (0xA000000C, 0xA0000003, 0):
+                with self.subTest(tag=hex(tag)), self.assertRaises(ValueError):
+                    exec_mod._open_safe_log_file(log)
+                self.assertEqual(log.read_bytes(), b'original')
+            tag = 0x9000001A
+            with exec_mod._open_safe_log_file(log) as writer:
+                writer.write(b'new')
+        self.assertEqual(log.read_bytes(), b'new')
+
+    def test_f44_log_line_separators_and_streamed_crlf_range(self):
+        log = self.tmp / 'lines.log'
+        first = 'a\x0cb\x0bc\x85d\u2028e\u2029f\rg'
+        raw = (first + '\r\nsecond\nthird').encode('utf-8')
+        log.write_bytes(raw)
+        summary, _, _, count = logs_mod.summarize_log(log, 0, 'completed', len(raw), False)
+        self.assertEqual(summary, first + '\nsecond\nthird')
+        self.assertEqual(count, 3)
+        for start in (0, 1):
+            self.assertEqual(logs_mod.read_log_slice(log, start_line=start)['total_lines'], count)
+
+        lines = [f'输出第{i:05d}行' for i in range(1, 10001)]
+        raw = '\r\n'.join(lines).encode('utf-8')
+        log.write_bytes(raw)
+        offset = len(('\r\n'.join(lines[:20]) + '\r\n').encode('utf-8'))
+        with mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('full log read')):
+            page = logs_mod.read_log_slice(log, start_line=10, end_line=20)
+            final = logs_mod.read_log_slice(log, start_line=len(lines) + 1)
+        self.assertEqual(page['total_lines'], len(lines))
+        self.assertEqual((page['start_line'], page['end_line']), (10, 20))
+        self.assertEqual(page['content'], '\n'.join(f'{i}: {lines[i - 1]}' for i in range(10, 21)))
+        self.assertFalse(page['partial'])
+        self.assertTrue(page['has_more'])
+        self.assertEqual(page['next_cursor'], f'b:{offset}:21')
+        resume = logs_mod.read_log_slice(log, cursor=page['next_cursor'])
+        self.assertEqual(resume['start_line'], 21)
+        self.assertTrue(resume['content'].startswith(lines[20] + '\r\n'))
+        self.assertEqual((final['total_lines'], final['start_line'], final['end_line']), (10000, 10000, 10000))
+        self.assertEqual(final['content'], f'10000: {lines[-1]}')
+        self.assertTrue(final['partial'])
+        self.assertFalse(final['has_more'])
+        self.assertEqual(final['next_cursor'], f'b:{len(raw)}:10000')
+
+    def test_log_readers_reject_symlinks_and_changed_handles_and_bound_summary(self):
+        path = self.tmp / 'ref.log'
+        other = self.tmp / 'other.log'
+        other.write_bytes(b'not log data')
+        try:
+            path.symlink_to(other)
+        except OSError as exc:
+            if exc.winerror != 1314:
+                raise
+            # Hosts without SeCreateSymbolicLinkPrivilege still exercise a real junction.
+            self._mk_junction(path, self.proj_b)
+        for options in ({}, {'start_line': 1}, {'cursor': 'b:0:1'}, {'search': 'data'}):
+            self.assertEqual(logs_mod.read_log_slice(path, **options)['error'], 'log_unavailable')
+        self.assertEqual(logs_mod.summarize_log(path, 0, 'completed', 12, False)[0], '')
+        # Check the file symlink tag independently of the account's link-creation privilege.
+        info = other.lstat()
+        link_info = os.stat_result(info, {
+            'st_file_attributes': info.st_file_attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            'st_reparse_tag': stat.IO_REPARSE_TAG_SYMLINK,
+        })
+        with mock.patch.object(Path, 'lstat', return_value=link_info), mock.patch.object(Path, 'open') as opened:
+            self.assertEqual(logs_mod.read_log_slice(other)['error'], 'log_unavailable')
+            self.assertEqual(logs_mod.summarize_log(other, 0, 'completed', 12, False)[0], '')
+            opened.assert_not_called()
+        log = self.tmp / 'actual.log'
+        log.write_bytes(b'first\nsecond\n')
+        with mock.patch.object(Path, 'open', return_value=other.open('rb')):
+            self.assertEqual(logs_mod.read_log_slice(log)['error'], 'log_unavailable')
+        with mock.patch.object(logs_mod, 'MAX_SUMMARY_BYTES', 6):
+            summary = logs_mod.summarize_log(log, 0, 'completed', 13, False)[0]
+            self.assertIn('first', summary)
+            self.assertNotIn('second', summary)
+
+    def test_f46_crlf_range_cursor(self):
+        shims_mod.sync_channel(self.bus)
+        log = self.bus / 'logs/cursor-crlf.log'
+        log.write_bytes('一\r\nsecond\r\n三\r\nfourth\r\n末行'.encode('utf-8'))
+        page = logs_mod.read_log_slice(log, start_line=2, end_line=3)
+        self.assertEqual(page['content'], '2: second\n3: 三')
+        offset = len('一\r\nsecond\r\n三\r\n'.encode())
+        self.assertEqual(page['next_cursor'], f'b:{offset}:4')
+        resume = logs_mod.read_log_slice(log, cursor=page['next_cursor'])
+        self.assertEqual(resume['start_line'], 4)
+        self.assertEqual(resume['content'], 'fourth\r\n末行')
+        self.assertTrue(resume['partial'])
+        self.assertEqual(resume['next_cursor'], f'b:{log.stat().st_size}:5')
+
+    def test_sync_channel_only_creates_file_queue_and_instructions(self):
+        for local, channel in [(False, self.bus), (True, self.proj_a / '.gemini-bus')]:
+            with self.subTest(local=local):
+                self.assertEqual(shims_mod.sync_channel(channel), channel)
+                self.assertEqual({p.name for p in channel.iterdir()}, {'in', 'out', 'logs', 'INSTRUCTIONS.md'})
+                for name in ('in', 'out', 'logs'):
+                    self.assertTrue((channel / name).is_dir())
+                self.assertFalse(list(channel.rglob('*.ps1')))
+                text = shims_mod.render_instructions(local)
+                self.assertEqual((channel / 'INSTRUCTIONS.md').read_bytes(), text.encode('utf-8'))
+                self.assertNotIn('.ps1', text.lower())
+                self.assertIn('.gemini-bus/in/<unique_id>.json', text)
+                self.assertIn('.gemini-bus/out/<unique_id>.json', text)
+                self.assertIn('gemini-bus.cmd', text)
+                examples = [json.loads(line) for line in text.splitlines() if line.startswith('{')]
+                self.assertEqual(len(examples), 2)
+                for request in examples:
+                    self.assertTrue(Path(request['cwd']).is_absolute())
+                    self.assertNotEqual('cmd' in request, 'script' in request)
+
+    def test_f52_dynamic_startup_empty_appdata_and_stale_target(self):
+        self.assertTrue(cfg_mod.ensure_private_dir_acl(self.app)['ok'])
+        run_py = self.app / 'gemini_bus' / 'run.py'
+        run_py.parent.mkdir(parents=True, exist_ok=True)
+        run_py.touch()
+        with mock.patch.dict(os.environ, {'APPDATA': ''}):
+            entry = startup_mod.install_startup()
+            self.assertEqual(entry, startup_mod.startup_entry())
+            cmd_val, reg_type = startup_mod._read_startup_reg()
+            self.assertEqual(reg_type, startup_mod.REG_SZ)
+            self.assertIn(f'-I -B -X utf8 "{run_py}" start', cmd_val)
+            self.assertEqual(startup_mod.validate_startup_entry(), (True, ''))
+            run_py.rename(self.app / 'gemini_bus' / 'moved.py')
+            valid, warning = startup_mod.validate_startup_entry()
+            self.assertFalse(valid)
+            self.assertIn('install-startup', warning)
+            _, report = self._doctor()
+            self.assertTrue(report['startup_installed'])
+            self.assertIs(report['startup_valid'], False)
+            self.assertEqual(report['startup_entry'], startup_mod.startup_entry())
+            self.assertIn(warning, report['warnings'])
+
+    def test_f58_primary_gemini_directories(self):
+        self.assertEqual(cfg_mod.default_user_gemini_dir(), Path(os.environ['APPDATA']) / 'Gemini')
+        self.assertEqual(cfg_mod.default_user_local_gemini_dir(), Path(os.environ['LOCALAPPDATA']) / 'Gemini')
+
+    def test_unsafe_native_targets_and_pin_final_path_mismatch(self):
+        for target in (r'\Device\HarddiskVolume2\test', r'\rooted', r'\??\Device\something'):
+            self.assertTrue(cfg_mod._is_unsafe_reparse_target(target), target)
+        self.assertFalse(cfg_mod._is_unsafe_reparse_target(r'\??\E:\project'))
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+
+        def wrong_path(handle, buf, size, flags):
+            buf.value = str(self.proj_b)
+            return len(buf.value)
+
+        with (
+            mock.patch.object(kernel, 'GetFinalPathNameByHandleW', side_effect=wrong_path) as final_path,
+            mock.patch.object(cfg_mod, '_win_dll', return_value=kernel),
+            contextlib.ExitStack() as stack,
+        ):
+            self.assertFalse(cfg_mod.pin_real_dir(self.proj_a, stack))
+            final_path.assert_called_once()
+        self._mk_junction(self.tmp / 'redirect', self.proj_b)
+        child = self.proj_b / 'subdir'
+        child.mkdir()
+        with contextlib.ExitStack() as stack:
+            self.assertFalse(cfg_mod.pin_real_dir(self.tmp / 'redirect' / 'subdir', stack))
+
+    def test_pin_real_dir_and_handle_set_reject_junctions_and_release(self):
+        real = self.tmp / 'real'
+        real.mkdir()
+        link = self.tmp / 'junction'
+        self._mk_junction(link, self.proj_b)
+        with contextlib.ExitStack() as stack:
+            self.assertTrue(cfg_mod.pin_real_dir(real, stack))
+            self.assertFalse(cfg_mod.pin_real_dir(link, stack))
+            with self.assertRaises(PermissionError):
+                real.rmdir()
+        with contextlib.ExitStack() as stack:
+            self.assertTrue(cfg_mod.pin_dir_handles([self.tmp, real], stack))
+            with self.assertRaises(PermissionError):
+                real.rmdir()
+        with contextlib.ExitStack() as stack:
+            self.assertFalse(cfg_mod.pin_dir_handles([real, link], stack))
+            real.rmdir()  # A partial acquisition must already have rolled back.
+
+    def test_prune_handoffs_refuses_junctions(self):
+        victim = self.tmp / 'victim'
+        victim.mkdir()
+        marker = victim / 'result.md'
+        marker.write_text('safe', encoding='ascii')
+        with db_mod.BusDB(self.state / 'bus.db') as db:
+            root = self.proj_a / cfg_mod.CHANNEL_SUBDIR / 'dock'
+            root.mkdir(parents=True)
+            for tid in ('real-0', 'link-0'):
+                handoff = root / tid
+                if tid.startswith('link'):
+                    self._mk_junction(handoff, victim)
+                else:
+                    handoff.mkdir()
+                    (handoff / 'result.md').touch()
+                db.create_dock_task({
+                    'task_id': tid, 'status': 'completed', 'created_at': '2000-01-01T00:00:00+00:00',
+                    'prompt_path': str(handoff / 'prompt.md'), 'result_path': str(handoff / 'result.md'),
+                })
+            pruned = db.prune(1, 0)
+            self.assertEqual(len(pruned['dock_handoff_dirs']), 2)
+            self.assertEqual(cfg_mod.cleanup_pruned_files(pruned), 1)
+            for path in map(Path, pruned['dock_handoff_dirs']):
+                self.assertEqual(path.exists(), path.name.startswith('link'))
+            self.assertEqual(marker.read_text(encoding='ascii'), 'safe')
+
+    def test_f22_acl_remediation_includes_explicit_remove_g_sids_and_subdirs(self):
+        acl_out = (
+            f'{self.app} S-1-5-21-111-222-333:(OI)(CI)(M)\n'
+            '  DESKTOP\\SandboxUser:(OI)(CI)(W)\n'
+            '  Everyone:(I)(OI)(CI)(M)\n'
+            '  NT AUTHORITY\\SYSTEM:(I)(OI)(CI)(F)\n'
+        )
+        with mock.patch.object(cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, acl_out)):
+            report, explicit = cfg_mod._inspect_dir_acl(self.app, check_read=False)
+        self.assertFalse(report['ok'])
+        self.assertEqual(explicit, ['S-1-5-21-111-222-333', 'DESKTOP\\SandboxUser'])
+        rem = report['remediation']
+        self.assertIn('/remove:g "*S-1-5-21-111-222-333"', rem)
+        self.assertIn('/remove:g "DESKTOP\\SandboxUser"', rem)
+        self.assertNotIn('/remove:g "Everyone"', rem)
+        _, current_sid = cfg_mod._win32_user_identity()
+        self.assertIn(f'/grant:r "*{current_sid}:(OI)(CI)F"', rem)
+        self.assertNotIn('%USERNAME%', rem)
+        self.assertIn('*S-1-5-18:(OI)(CI)F', rem)
+        self.assertIn('*S-1-5-32-544:(OI)(CI)F', rem)
+        self.assertNotIn('"Administrators:(OI)(CI)F"', rem)
+
+        with mock.patch.object(cfg_mod, '_win32_user_identity', return_value=('', '')):
+            fallback_rem = cfg_mod._build_acl_remediation(self.app)
+        self.assertIn('/grant:r "%USERNAME%:(OI)(CI)F"', fallback_rem)
+
+        # check_dir_acl joins multi-dir remediations with '\n' (PS5 + PS7 + cmd compatible)
+        in_dir = self.bus / 'in'
+        in_dir.mkdir(parents=True, exist_ok=True)
+
+        def fake_icacls(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target in (self.bus, in_dir):
+                return subprocess.CompletedProcess(cmd, 0, f'{target} Everyone:(OI)(CI)(F)\n')
+            return subprocess.CompletedProcess(cmd, 0, f'{target} NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n')
+
+        with mock.patch.object(cfg_mod.subprocess, 'run', side_effect=fake_icacls):
+            bus_acl = cfg_mod.check_dir_acl(self.bus)
+        self.assertFalse(bus_acl['ok'])
+        self.assertNotIn(' && ', bus_acl['remediation'])
+        self.assertEqual(len(bus_acl['remediation'].splitlines()), 2)
+        self.assertIn(str(self.bus), bus_acl['remediation'])
+        self.assertIn(str(in_dir), bus_acl['remediation'])
+        self.assertIn('/remove:g "Everyone"', bus_acl['remediation'])
+
+        # A2-05: check_app_root_acl inspects APP_ROOT/gemini_bus even when APP_ROOT itself is clean
+        pkg_dir = self.app / 'gemini_bus'
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+
+        def fake_pkg_icacls(cmd, **kwargs):
+            target = Path(cmd[1])
+            if target == pkg_dir:
+                return subprocess.CompletedProcess(cmd, 0, f'{pkg_dir} Everyone:(OI)(CI)(M)\n')
+            return subprocess.CompletedProcess(cmd, 0, f'{target} NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n')
+
+        with mock.patch.object(cfg_mod.subprocess, 'run', side_effect=fake_pkg_icacls):
+            app_acl = cfg_mod.check_app_root_acl(self.app)
+        self.assertFalse(app_acl['ok'])
+        self.assertIn(str(pkg_dir), app_acl['remediation'])
+        self.assertTrue(any(str(pkg_dir) in w for w in app_acl['warnings']))
+
+    def test_f23_discover_python_semver_reparse_probe_and_versioned_exe(self):
+        # 1. Versioned current python3.14.exe reused when sys.version_info >= (3, 11)
+        ver_dir = self.tmp / 'ver_py'
+        ver_dir.mkdir()
+        ver_exe = ver_dir / 'python3.14.exe'
+        ver_exe.write_bytes(b'stub')
+        with mock.patch.object(cfg_mod.sys, 'executable', str(ver_exe)):
+            self.assertEqual(cfg_mod.discover_python(), ver_exe)
+
+        # 2. uv/python semantic version sort, < 3.11 filter, junction skip, stable over prerelease & mtime
+        appdata = self.tmp / 'uv_appdata'
+        uv_root = appdata / 'uv' / 'python'
+        uv_root.mkdir(parents=True)
+        for name, mtime_off in (
+            ('cpython-3.10.14-windows-x86_64-none', 500),
+            ('cpython-3.14.9-windows-x86_64-none', 400),
+            ('cpython-3.14.10a1-windows-x86_64-none', 300),
+            ('cpython-3.14.10-windows-x86_64-none', 100),
+        ):
+            d = uv_root / name
+            d.mkdir()
+            py = d / 'python.exe'
+            py.write_bytes(b'fake')
+            os.utime(py, (1_700_000_000 + mtime_off, 1_700_000_000 + mtime_off))
+        junc_target = self.tmp / 'junc_target_py'
+        junc_target.mkdir()
+        (junc_target / 'python.exe').write_bytes(b'fake')
+        self._mk_junction(uv_root / 'cpython-3.15.0-windows-x86_64-none', junc_target)
+
+        probed: list[str] = []
+
+        def fake_probe(cmd, **kwargs):
+            probed.append(cmd[0])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        cfg_mod._py_version_cache.clear()
+        with (
+            mock.patch.object(cfg_mod.sys, 'executable', str(self.proj_a / '.venv/Scripts/python.exe')),
+            mock.patch.dict(os.environ, {'APPDATA': str(appdata), 'PATH': ''}),
+            mock.patch.object(cfg_mod.subprocess, 'run', side_effect=fake_probe),
+        ):
+            chosen = cfg_mod.discover_python()
+            self.assertEqual(chosen, uv_root / 'cpython-3.14.10-windows-x86_64-none' / 'python.exe')
+            # Second call hits version cache
+            self.assertEqual(cfg_mod.discover_python(), chosen)
+            self.assertEqual(len(probed), 1)
+
+        # 3. PATH fallback skips Python < 3.11 and selects next valid 3.11+
+        old_dir = self.tmp / 'py310'
+        new_dir = self.tmp / 'py312'
+        for d in (old_dir, new_dir):
+            d.mkdir()
+            (d / 'python.exe').write_bytes(b'fake')
+
+        def path_probe(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 1 if str(old_dir) in cmd[0] else 0)
+
+        cfg_mod._py_version_cache.clear()
+        with (
+            mock.patch.object(cfg_mod.sys, 'executable', str(self.proj_a / '.venv/Scripts/python.exe')),
+            mock.patch.dict(os.environ, {'APPDATA': str(self.tmp / 'no_uv'), 'PATH': f'{old_dir};{new_dir}'}),
+            mock.patch.object(cfg_mod.subprocess, 'run', side_effect=path_probe),
+        ):
+            self.assertEqual(cfg_mod.discover_python(), new_dir / 'python.exe')
+
+    def test_f24_pin_real_dir_and_expand_short_path_safe_83_names(self):
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.GetShortPathNameW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        kernel.GetShortPathNameW.restype = wintypes.DWORD
+
+        long_dir = self.tmp / 'Long Directory Name For Short Path'
+        long_dir.mkdir()
+        buf = ctypes.create_unicode_buffer(32768)
+        n = kernel.GetShortPathNameW(str(long_dir), buf, len(buf))
+        short_cand = Path(buf.value) if 0 < n < len(buf) and '~' in buf.value else None
+        if short_cand is not None:
+            self.assertEqual(cfg_mod._expand_short_path_safe(short_cand), long_dir)
+            self.assertEqual(
+                cfg_mod._expand_short_path_safe(short_cand / 'future_sub'),
+                long_dir / 'future_sub',
+            )
+            with contextlib.ExitStack() as stack:
+                self.assertTrue(cfg_mod.pin_real_dir(short_cand, stack))
+        else:
+            # Non-8.3 volume: never lock system directories with pin_real_dir; test read-only expansion
+            # on C:\PROGRA~1 if present (else mock GetLongPathNameW) and pin_real_dir on isolated long_dir.
+            if Path(r'C:\PROGRA~1').is_dir():
+                self.assertEqual(cfg_mod._expand_short_path_safe(Path(r'C:\PROGRA~1')), Path(r'C:\Program Files'))
+                self.assertEqual(
+                    cfg_mod._expand_short_path_safe(Path(r'C:\PROGRA~1\future_sub')),
+                    Path(r'C:\Program Files\future_sub'),
+                )
+            else:
+                fake_k32 = mock.Mock()
+
+                def fake_long(src, out_buf, size):
+                    expanded = str(long_dir)
+                    out_buf.value = expanded
+                    return len(expanded)
+
+                fake_k32.GetLongPathNameW.side_effect = fake_long
+                with mock.patch.object(cfg_mod, '_win_dll', return_value=fake_k32):
+                    self.assertEqual(cfg_mod._expand_short_path_safe(long_dir / 'future_sub'), long_dir / 'future_sub')
+            with contextlib.ExitStack() as stack:
+                self.assertTrue(cfg_mod.pin_real_dir(long_dir, stack))
+
+        # Junctions are still rejected by both _expand_short_path_safe and pin_real_dir
+        junc = self.tmp / 'short_junc'
+        self._mk_junction(junc, long_dir)
+        self.assertEqual(cfg_mod._expand_short_path_safe(junc), junc)
+        with contextlib.ExitStack() as stack:
+            self.assertFalse(cfg_mod.pin_real_dir(junc, stack))
+
+    def test_f27_f28_f50_all_channels_filter_extended_prefix_and_denied_roots(self):
+        # 1. all_channels filters attached_projects by validate_cwd (allowed_roots + _config_error)
+        cfg = cfg_mod.normalize_config({
+            'allowed_roots': [str(self.proj_a)],
+            'attached_projects': [str(self.proj_a), str(self.proj_b)],
+        })
+        chans = cfg_mod.all_channels(cfg)
+        self.assertIn(self.proj_a / '.gemini-bus', chans)
+        self.assertNotIn(self.proj_b / '.gemini-bus', chans)
+        self.assertEqual(cfg_mod.all_channels({**cfg, '_config_error': 'broken'}), [self.bus])
+
+        # 2. normalize_config accepts \\?\<Drive>:\... consistently with validate_cwd
+        ext_a = '\\\\?\\' + str(self.proj_a)
+        norm = cfg_mod.normalize_config({'allowed_roots': [ext_a], 'attached_projects': [ext_a]})
+        self.assertEqual(norm['allowed_roots'], [str(self.proj_a)])
+        self.assertEqual(norm['attached_projects'], [str(self.proj_a)])
+        self.assertEqual(cfg_mod.validate_cwd(ext_a, norm), (self.proj_a, ''))
+
+        # 3. validate_cwd calls _check_reparse_targets_safe before resolving allowed_roots
+        checked: list[Path] = []
+        orig_check = cfg_mod._check_reparse_targets_safe
+
+        def spy_check(p, max_hops=16):
+            checked.append(Path(p))
+            return orig_check(p, max_hops=max_hops)
+
+        with mock.patch.object(cfg_mod, '_check_reparse_targets_safe', side_effect=spy_check):
+            cwd, err = cfg_mod.validate_cwd(str(self.proj_a), norm)
+        self.assertEqual((cwd, err), (self.proj_a, ''))
+        self.assertGreaterEqual(len(checked), 2)
+
+        # 4. F-28 & F-50: validate_cwd blocks APP_ROOT by default and all unconditional denied roots
+        app_sub = self.app / 'docs'
+        app_sub.mkdir(parents=True, exist_ok=True)
+        app_pkg = self.app / 'gemini_bus'
+        app_pkg.mkdir(parents=True, exist_ok=True)
+        empty_cfg = cfg_mod.normalize_config()
+        # APP_ROOT and its subdirs blocked when allowed_roots is empty or only broad parent is allowed
+        for blocked_cfg in (empty_cfg, cfg_mod.normalize_config({'allowed_roots': [str(self.tmp)]})):
+            for target in (self.app, app_sub):
+                cwd, err = cfg_mod.validate_cwd(str(target), blocked_cfg)
+                self.assertIsNone(cwd, (target, blocked_cfg))
+                self.assertTrue(err)
+        # APP_ROOT explicitly listed in allowed_roots permits APP_ROOT & docs, but STILL blocks internal/system dirs
+        app_allowed = cfg_mod.normalize_config({'allowed_roots': [str(self.app)]})
+        self.assertEqual(cfg_mod.validate_cwd(str(self.app), app_allowed), (self.app, ''))
+        self.assertEqual(cfg_mod.validate_cwd(str(app_sub), app_allowed), (app_sub, ''))
+        denied_targets = [self.state, self.bus, app_pkg]
+        for env_var in ('ProgramFiles', 'ProgramFiles(x86)', 'ProgramData'):
+            val = os.environ.get(env_var)
+            if val and Path(val).is_dir():
+                denied_targets.append(Path(val))
+        for target in denied_targets:
+            with self.subTest(denied=target):
+                cwd, err = cfg_mod.validate_cwd(str(target), app_allowed)
+                self.assertIsNone(cwd, target)
+                self.assertTrue(err)
+
+    def test_f36_single_instance_lock_create_if_missing(self):
+        lock = self.state / 'helper_test.lock'
+        self.assertFalse(lock.exists())
+        # Default create_if_missing=False preserves read-only probe semantics
+        with cfg_mod.single_instance_lock(lock, exclusive=False):
+            self.assertFalse(lock.exists())
+        # create_if_missing=True creates lock file, permits concurrent shared locks, blocks exclusive
+        with cfg_mod.single_instance_lock(lock, exclusive=False, create_if_missing=True):
+            self.assertTrue(lock.is_file())
+            with cfg_mod.single_instance_lock(lock, exclusive=False, create_if_missing=True):
+                with self.assertRaises(cfg_mod.BusBusy):
+                    with cfg_mod.single_instance_lock(lock, exclusive=True, retry_timeout=0.0):
+                        pass
+        # Held exclusive lock blocks shared lock with create_if_missing=True
+        with cfg_mod.single_instance_lock(lock, exclusive=True):
+            with self.assertRaises(cfg_mod.BusBusy):
+                with cfg_mod.single_instance_lock(lock, exclusive=False, retry_timeout=0.0, create_if_missing=True):
+                    pass
+
+    def test_f49_registry_path_win32_identity_and_process_token_access_denied(self):
+        # 1. read_registry_path (unmocked real function, mocking winreg)
+        class FakeKey:
+            def __init__(self, value):
+                self.value = value
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        fake_winreg = mock.Mock(HKEY_CURRENT_USER=1, HKEY_LOCAL_MACHINE=2)
+
+        def fake_open(hive, sub):
+            if hive == 1:
+                return FakeKey(r'"%TEST_REG_BASE%\bin";C:\UserTools')
+            return FakeKey(r'C:\MachineTools; ;')
+
+        fake_winreg.OpenKey.side_effect = fake_open
+        fake_winreg.QueryValueEx.side_effect = lambda key, name: (key.value, 1)
+        with (
+            mock.patch.object(cfg_mod, 'winreg', fake_winreg),
+            mock.patch.dict(os.environ, {'TEST_REG_BASE': r'E:\RegRoot'}),
+        ):
+            entries = _REAL_READ_REGISTRY_PATH()
+        self.assertEqual(entries, [r'E:\RegRoot\bin', r'C:\UserTools', r'C:\MachineTools'])
+
+        fake_winreg.OpenKey.side_effect = OSError('missing')
+        with mock.patch.object(cfg_mod, 'winreg', fake_winreg):
+            self.assertEqual(_REAL_READ_REGISTRY_PATH(), [])
+        with mock.patch.object(cfg_mod, 'winreg', None):
+            self.assertEqual(_REAL_READ_REGISTRY_PATH(), [])
+
+        # 2. _win32_user_identity() real contract: non-empty (sam, sid)
+        sam, sid = cfg_mod._win32_user_identity()
+        self.assertTrue(sam, f'Expected non-empty SAM name, got {sam!r}')
+        self.assertRegex(sid, r'^S-1-\d+-', f'Expected valid Windows SID, got {sid!r}')
+
+        # 3. _process_token_win32(winerror=5) returns '' (access denied != exited), other errors return None
+        fake_k32 = mock.Mock()
+        for err_code, expected in ((5, ''), (87, None)):
+            def open_fail(*args, code=err_code):
+                ctypes.set_last_error(code)
+                return 0
+
+            fake_k32.OpenProcess.side_effect = open_fail
+            with self.subTest(err_code=err_code), mock.patch.object(cfg_mod, '_win_dll', return_value=fake_k32):
+                self.assertEqual(cfg_mod._process_token_win32(12345), expected)
+
+    def test_a2_02_discover_python_resolves_safe_junctions_and_rejects_unsafe_or_unc_path(self):
+        # 1. sys.executable via real uv/Scoop-style NTFS junction resolves to real non-reparse executable
+        real_dir = self.tmp / 'cpython-3.14.7-real'
+        real_dir.mkdir()
+        real_py = real_dir / 'python.exe'
+        real_pyw = real_dir / 'pythonw.exe'
+        real_py.write_bytes(b'py')
+        real_pyw.write_bytes(b'pyw')
+        junc_dir = self.tmp / 'cpython-3.14-junc'
+        self._mk_junction(junc_dir, real_dir)
+
+        with mock.patch.object(cfg_mod.sys, 'executable', str(junc_dir / 'python.exe')):
+            self.assertEqual(cfg_mod.discover_python(), real_py)
+            self.assertEqual(cfg_mod.discover_pythonw(), real_pyw)
+
+        # Verify resolved pythonw passes startup._is_valid_pythonw when version probe succeeds
+        with mock.patch.object(cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            self.assertTrue(startup_mod._is_valid_pythonw(real_pyw))
+            self.assertFalse(startup_mod._is_valid_pythonw(junc_dir / 'pythonw.exe'))
+
+        # 2. PATH entry via Scoop-style junction resolves to real non-reparse target;
+        #    junction pointing to .venv\Scripts or Microsoft\WindowsApps is rejected and falls back.
+        venv_real = self.tmp / 'proj_x' / '.venv' / 'Scripts'
+        venv_real.mkdir(parents=True)
+        (venv_real / 'python.exe').write_bytes(b'venv')
+        bad_junc = self.tmp / 'disguised_venv'
+        self._mk_junction(bad_junc, venv_real)
+
+        store_real = self.tmp / 'Microsoft' / 'WindowsApps'
+        store_real.mkdir(parents=True)
+        (store_real / 'python.exe').write_bytes(b'stub')
+        store_junc = self.tmp / 'disguised_store'
+        self._mk_junction(store_junc, store_real)
+
+        with (
+            mock.patch.object(cfg_mod.sys, 'executable', str(bad_junc / 'python.exe')),
+            mock.patch.dict(os.environ, {
+                'APPDATA': str(self.tmp / 'empty_appdata'),
+                'PATH': os.pathsep.join((str(bad_junc), str(store_junc), str(junc_dir))),
+            }),
+            mock.patch.object(cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)),
+        ):
+            self.assertEqual(cfg_mod.discover_python(), real_py)
+            self.assertEqual(cfg_mod.discover_pythonw(), real_pyw)
+
+        # 3. A1-02: _host_path_entries rejects UNC shares, extended UNC, device paths, and ADS colons
+        entries = list(cfg_mod._host_path_entries([
+            r'\\evil\share\bin',
+            r'\\?\UNC\evil\share\bin',
+            r'\??\C:\Windows\System32',
+            str(real_dir) + ':stream',
+            str(real_dir),
+        ]))
+        self.assertEqual(entries, [real_dir])
+
+    def test_a2_06_ads_colon_lock_fstat_and_pinned_config_writes(self):
+        # 1. ADS colons rejected by _is_local_drive_path and normalize_config
+        for bad in (r'C:\Windows::$INDEX_ALLOCATION', str(self.proj_a) + ':evilstream', r'E:\a:b\c'):
+            self.assertFalse(cfg_mod._is_local_drive_path(Path(bad)), bad)
+            for key in ('allowed_roots', 'attached_projects'):
+                with self.assertRaises(ValueError):
+                    cfg_mod.normalize_config({key: [bad]})
+
+        # 2. single_instance_lock validates fstat/samestat after open (rejects swapped file identity)
+        lock = self.state / 'swap_check.lock'
+        lock.write_bytes(b'x')
+        with mock.patch.object(cfg_mod.os.path, 'samestat', return_value=False):
+            with self.assertRaises(ValueError):
+                with cfg_mod.single_instance_lock(lock, exclusive=True):
+                    pass
+
+        # 3. load_config (initial creation) and save_config use atomic_write_pinned(..., pin_dirs=(STATE_DIR,))
+        cfg_mod.CONFIG_FILE.unlink(missing_ok=True)
+        with mock.patch.object(cfg_mod, 'atomic_write_pinned', wraps=cfg_mod.atomic_write_pinned) as pinned:
+            cfg = cfg_mod.load_config()
+            self.assertEqual(pinned.call_count, 1)
+            self.assertEqual(pinned.call_args.args[0], cfg_mod.CONFIG_FILE)
+            self.assertEqual(pinned.call_args.kwargs['pin_dirs'], (self.state,))
+            cfg_mod.save_config(cfg)
+            self.assertEqual(pinned.call_count, 2)
+            self.assertEqual(pinned.call_args.kwargs['pin_dirs'], (self.state,))
+
+    def test_a2_02_a2_04_a2_06_config_ancestor_guards_and_pythonw_order(self):
+        # 1. assert_real_dir_ancestors is strictly read-only (never calls mkdir)
+        missing_child = self.tmp / 'nonexistent_state_dir'
+        self.assertEqual(cfg_mod.assert_real_dir_ancestors(missing_child), missing_child)
+        self.assertFalse(missing_child.exists())
+
+        # 2. A2-02 & A2-06: STATE_DIR replaced with NTFS junction fails closed in load_config,
+        #    read-only single_instance_lock, and worker_is_alive (even when worker.lock is absent or held in target).
+        ext_state = self.tmp / 'ext_state_target'
+        ext_state.mkdir()
+        (ext_state / 'config.json').write_text('{"max_workers": 4}\n', encoding='utf-8')
+        junc_state = self.tmp / 'junc_state'
+        self._mk_junction(junc_state, ext_state)
+        junc_cfg = junc_state / 'config.json'
+        junc_lock = junc_state / 'worker.lock'
+        junc_pid = junc_state / 'worker.pid'
+        with (
+            mock.patch.object(cfg_mod, 'STATE_DIR', junc_state),
+            mock.patch.object(cfg_mod, 'CONFIG_FILE', junc_cfg),
+            mock.patch.object(cfg_mod, 'LOCK_FILE', junc_lock),
+            mock.patch.object(cfg_mod, 'PID_FILE', junc_pid),
+        ):
+            for ro in (True, False):
+                loaded = cfg_mod.load_config(read_only=ro)
+                self.assertTrue(loaded.get('_config_error'), (ro, loaded))
+            with self.assertRaises(ValueError):
+                with cfg_mod.single_instance_lock(junc_lock, exclusive=False, create_if_missing=False):
+                    pass
+            with self.assertRaises(ValueError):
+                cfg_mod.worker_is_alive(junc_lock, junc_pid)
+
+        # Missing config.json + junction config.lock must NOT swallow ValueError (fail-closed _config_error)
+        cfg_mod.CONFIG_FILE.unlink(missing_ok=True)
+        lock_target = self.tmp / 'bad_cfg_lock_dir'
+        lock_target.mkdir()
+        self._mk_junction(cfg_mod.CONFIG_LOCK_FILE, lock_target)
+        try:
+            loaded_bad_lock = cfg_mod.load_config(read_only=False)
+            self.assertTrue(loaded_bad_lock.get('_config_error'), loaded_bad_lock)
+        finally:
+            cfg_mod.CONFIG_LOCK_FILE.rmdir()
+
+        # Reading an existing CONFIG_FILE pins STATE_DIR handles
+        cfg_mod.save_config({'max_workers': 3})
+        with mock.patch.object(cfg_mod, 'pin_dir_handles', wraps=cfg_mod.pin_dir_handles) as pin_spy:
+            loaded_ok = cfg_mod.load_config(read_only=True)
+        self.assertNotIn('_config_error', loaded_ok)
+        self.assertEqual(loaded_ok['max_workers'], 3)
+        pin_spy.assert_called()
+
+        # 3. A2-04: discover_pythonw prefers standard pythonw.exe first, falling back to versioned pythonw3.x.exe
+        py_dir = self.tmp / 'ver_pythonw_dir'
+        py_dir.mkdir()
+        py314 = py_dir / 'python3.14.exe'
+        pyw_std = py_dir / 'pythonw.exe'
+        pyw314 = py_dir / 'pythonw3.14.exe'
+        for p in (py314, pyw_std, pyw314):
+            p.write_bytes(b'stub')
+        with mock.patch.object(cfg_mod.sys, 'executable', str(py314)):
+            self.assertEqual(cfg_mod.discover_pythonw(), pyw_std)
+            pyw_std.unlink()
+            self.assertEqual(cfg_mod.discover_pythonw(), pyw314)
+
+    def test_a6_07_atomic_write_fsync_and_replace_error_rollback(self):
+        for fn_name, fn, kwargs in (
+            ('atomic_write', cfg_mod.atomic_write, {}),
+            ('atomic_write_pinned', cfg_mod.atomic_write_pinned, {'pin_dirs': (self.state,)}),
+        ):
+            target = self.state / f'{fn_name}_rollback.json'
+            target.write_bytes(b'{"keep": 1}\n')
+            for fail_target, fail_attr in ((os, 'fsync'), (os, 'replace')):
+                with (
+                    self.subTest(fn=fn_name, fail=fail_attr),
+                    mock.patch.object(fail_target, fail_attr, side_effect=OSError(f'{fail_attr} boom')),
+                ):
+                    with self.assertRaises(OSError):
+                        fn(target, {'keep': 2}, **kwargs)
+                self.assertEqual(target.read_bytes(), b'{"keep": 1}\n')
+                self.assertEqual(list(self.state.glob('.tmp-*')), [])
+
+    def test_r4_02_purge_helper_cache_and_check_file_acl_private(self):
+        # 1. purge_helper_cache_files removes regular helper artifacts, keeps config, refuses junctions
+        cache_dir = self.tmp / 'helper_purge_dir'
+        cache_dir.mkdir()
+        exe = cache_dir / 'dock_uia_helper_abc123def456.exe'
+        sha = cache_dir / 'dock_uia_helper_abc123def456.sha256'
+        tmp_cs = cache_dir / '.tmp_dock_uia_abc123_1.cs'
+        keep_cfg = cache_dir / 'config.json'
+        for p in (exe, sha, tmp_cs, keep_cfg):
+            p.write_bytes(b'data')
+        victim = self.tmp / 'purge_victim'
+        victim.mkdir()
+        (victim / 'keep.txt').write_text('safe', encoding='ascii')
+        link = cache_dir / 'dock_uia_helper_link.exe'
+        self._mk_junction(link, victim)
+
+        removed = cfg_mod.purge_helper_cache_files(cache_dir)
+        self.assertEqual(removed, 3)
+        self.assertFalse(exe.exists())
+        self.assertFalse(sha.exists())
+        self.assertFalse(tmp_cs.exists())
+        self.assertTrue(keep_cfg.is_file())
+        self.assertTrue(os.path.lexists(link))
+        self.assertTrue((victim / 'keep.txt').is_file())
+        link.rmdir()
+
+        # 2. ensure_private_dir_acl auto-purges pre-planted helper files when tightening from unsafe ACL
+        icacls = Path(CMD).with_name('icacls.exe')
+        acl_dir = self.tmp / 'tighten_purge_dir'
+        acl_dir.mkdir()
+        grant = subprocess.run(
+            [str(icacls), str(acl_dir), '/grant', '*S-1-1-0:(OI)(CI)M'],
+            capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertEqual(grant.returncode, 0, grant.stderr)
+        pre_exe = acl_dir / 'dock_uia_helper_deadbeef0001.exe'
+        pre_sha = acl_dir / 'dock_uia_helper_deadbeef0001.sha256'
+        pre_exe.write_bytes(b'planted-exe')
+        pre_sha.write_text('0' * 64 + '\n', encoding='ascii')
+
+        tight = cfg_mod.ensure_private_dir_acl(acl_dir)
+        self.assertTrue(tight['ok'], tight)
+        self.assertTrue(tight['tightened'], tight)
+        self.assertFalse(pre_exe.exists())
+        self.assertFalse(pre_sha.exists())
+
+        # Re-created helper inside already-tightened dir survives subsequent ensure_private_dir_acl
+        legit_exe = acl_dir / 'dock_uia_helper_111122223333.exe'
+        legit_exe.write_bytes(b'legit')
+        second = cfg_mod.ensure_private_dir_acl(acl_dir)
+        self.assertTrue(second['ok'], second)
+        self.assertFalse(second['tightened'], second)
+        self.assertTrue(legit_exe.is_file())
+
+        # 3. check_file_acl_private passes on private file, fails closed on broad read/write ACE or untrusted owner
+        ok_res = cfg_mod.check_file_acl_private(legit_exe)
+        self.assertTrue(ok_res['ok'], ok_res)
+        self.assertRegex(ok_res['owner_sid'], r'^S-1-\d+-')
+        self.assertEqual(ok_res['warnings'], [])
+
+        for perm in ('R', 'F'):
+            grant_f = subprocess.run(
+                [str(icacls), str(legit_exe), '/grant', f'*S-1-1-0:{perm}'],
+                capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(grant_f.returncode, 0, grant_f.stderr)
+            bad_res = cfg_mod.check_file_acl_private(legit_exe)
+            self.assertFalse(bad_res['ok'], (perm, bad_res))
+            self.assertTrue(bad_res['warnings'])
+            reset_f = subprocess.run(
+                [str(icacls), str(legit_exe), '/remove:g', '*S-1-1-0'],
+                capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(reset_f.returncode, 0, reset_f.stderr)
+        self.assertTrue(cfg_mod.check_file_acl_private(legit_exe)['ok'])
+
+        with mock.patch.object(cfg_mod, '_file_owner_sid_win32', return_value=('S-1-5-21-999-888-777-1001', '')):
+            foreign = cfg_mod.check_file_acl_private(legit_exe)
+        self.assertFalse(foreign['ok'])
+        self.assertTrue(any('所有者' in w for w in foreign['warnings']))
+
+        self.assertFalse(cfg_mod.check_file_acl_private(acl_dir / 'missing.exe')['ok'])
+        self.assertFalse(cfg_mod.check_file_acl_private(acl_dir)['ok'])
+        junc_parent = self.tmp / 'junc_acl_parent'
+        self._mk_junction(junc_parent, acl_dir)
+        self.assertFalse(cfg_mod.check_file_acl_private(junc_parent / legit_exe.name)['ok'])
+
+    def test_a1_05_a2_01_a2_02_a2_05_tool_discovery_bus_read_acl_pin_and_safe_removal(self):
+        # 1. A1-05: discover_pwsh & discover_node reject UNC, unsafe reparse targets, and disguised project bins
+        venv_bin = self.proj_a / 'node_modules' / '.bin'
+        venv_bin.mkdir(parents=True)
+        (venv_bin / 'node.exe').write_bytes(b'decoy')
+        disguised_nvm = self.tmp / 'nvm_bad_link'
+        self._mk_junction(disguised_nvm, venv_bin)
+
+        with mock.patch.dict(os.environ, {
+            'PATH': '',
+            'NVM_SYMLINK': str(disguised_nvm),
+            'ProgramFiles': r'\\evil\share\pf',
+            'LOCALAPPDATA': r'\\evil\share\local',
+        }):
+            self.assertIsNone(cfg_mod.discover_node(''))
+            self.assertEqual(cfg_mod.discover_pwsh(''), cfg_mod.system_powershell_exe())
+
+        # Valid local NVM_SYMLINK junction pointing to a safe local Node directory is accepted
+        real_node_dir = self.tmp / 'nvm_v22'
+        real_node_dir.mkdir()
+        (real_node_dir / 'node.exe').write_bytes(b'node')
+        safe_nvm = self.tmp / 'nvm_safe_link'
+        self._mk_junction(safe_nvm, real_node_dir)
+        with mock.patch.dict(os.environ, {
+            'PATH': '',
+            'NVM_SYMLINK': str(safe_nvm),
+            'ProgramFiles': str(self.tmp / 'no_pf'),
+            'LOCALAPPDATA': str(self.tmp / 'no_local'),
+        }):
+            self.assertEqual(cfg_mod.discover_node(''), safe_nvm / 'node.exe')
+
+        # Unsafe reparse check runs before is_file()/resolve() on ProgramFiles/NVM_SYMLINK candidates
+        with (
+            mock.patch.dict(os.environ, {
+                'PATH': '',
+                'NVM_SYMLINK': str(safe_nvm),
+                'ProgramFiles': str(self.tmp / 'pf_reparse'),
+                'LOCALAPPDATA': str(self.tmp / 'no_local'),
+            }),
+            mock.patch.object(cfg_mod, '_check_reparse_targets_safe', return_value=(False, 'unc')) as chk,
+        ):
+            self.assertIsNone(cfg_mod.discover_node(''))
+            self.assertGreaterEqual(chk.call_count, 1)
+
+        # 2. A2-01: CENTRAL_BUS_DIR checks and tightens unauthorized read ACEs (inherited & explicit)
+        bus_in = self.bus / 'in'
+        bus_in.mkdir(parents=True, exist_ok=True)
+        read_acl = f'{self.bus} BUILTIN\\Users:(I)(OI)(CI)(RX)\n  DESKTOP\\Reader:(OI)(CI)(RX)\n'
+        with mock.patch.object(cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, read_acl)):
+            report, explicit = cfg_mod._inspect_dir_acl(self.bus)
+        self.assertFalse(report['ok'])
+        self.assertEqual(explicit, ['DESKTOP\\Reader'])
+        self.assertTrue(any('读' in w for w in report['warnings']))
+        self.assertIn('/remove:g "DESKTOP\\Reader"', report['remediation'])
+
+        # Real icacls.exe read-only ACE grant on CENTRAL_BUS_DIR is detected and tightened
+        icacls = Path(CMD).with_name('icacls.exe')
+        self.assertTrue(cfg_mod.ensure_private_dir_acl(self.bus)['ok'])
+        grant_r = subprocess.run(
+            [str(icacls), str(self.bus), '/grant', '*S-1-1-0:(OI)(CI)R'],
+            capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertEqual(grant_r.returncode, 0, grant_r.stderr)
+        before_bus = cfg_mod.check_dir_acl(self.bus)
+        self.assertFalse(before_bus['ok'], before_bus)
+        self.assertTrue(any('读' in w for w in before_bus['warnings']))
+        after_bus = cfg_mod.ensure_private_dir_acl(self.bus)
+        self.assertTrue(after_bus['ok'], after_bus)
+        self.assertTrue(after_bus['tightened'], after_bus)
+        self.assertTrue(cfg_mod.check_dir_acl(self.bus)['ok'])
+
+        # 3. A2-02: pin_real_dir rejects intermediate reparse ancestors BEFORE calling CreateFileW
+        junc_anc = self.tmp / 'pin_junc_anc'
+        target_anc = self.tmp / 'pin_real_target'
+        (target_anc / 'sub').mkdir(parents=True)
+        self._mk_junction(junc_anc, target_anc)
+        fake_k32 = mock.Mock()
+        with (
+            mock.patch.object(cfg_mod, '_win_dll', return_value=fake_k32),
+            contextlib.ExitStack() as stack,
+        ):
+            self.assertFalse(cfg_mod.pin_real_dir(junc_anc / 'sub', stack))
+            self.assertFalse(cfg_mod.pin_real_dir(junc_anc, stack))
+            fake_k32.CreateFileW.assert_not_called()
+        with contextlib.ExitStack() as stack, self.assertRaises(FileNotFoundError):
+            cfg_mod.pin_real_dir(self.tmp / 'does_not_exist_dir', stack)
+
+        # 4. A2-05: safe_unlink_real_file and safe_remove_real_dir pin parent & traversed handles
+        rm_root = self.tmp / 'pinned_removal'
+        rm_sub = rm_root / 'nested'
+        rm_sub.mkdir(parents=True)
+        f1 = rm_root / 'a.txt'
+        f2 = rm_sub / 'b.txt'
+        f1.write_text('a', encoding='ascii')
+        f2.write_text('b', encoding='ascii')
+        f2.chmod(stat.S_IREAD)
+
+        with mock.patch.object(cfg_mod, 'pin_dir_handles', return_value=False):
+            self.assertFalse(cfg_mod.safe_unlink_real_file(f1, expected_dir=rm_root))
+        self.assertTrue(f1.is_file())
+
+        with mock.patch.object(cfg_mod, 'pin_dir_handles', wraps=cfg_mod.pin_dir_handles) as pin_spy:
+            self.assertTrue(cfg_mod.safe_unlink_real_file(f1, expected_dir=rm_root))
+        self.assertFalse(f1.exists())
+        pin_spy.assert_called_once()
+        self.assertIn(rm_root.absolute(), pin_spy.call_args.args[0])
+
+        pinned_dirs: list[Path] = []
+        orig_pin_real = cfg_mod.pin_real_dir
+
+        def spy_pin(path, stack):
+            pinned_dirs.append(Path(path).absolute())
+            return orig_pin_real(path, stack)
+
+        with mock.patch.object(cfg_mod, 'pin_real_dir', side_effect=spy_pin):
+            self.assertTrue(cfg_mod.safe_remove_real_dir(rm_root))
+        self.assertFalse(rm_root.exists())
+        self.assertIn(self.tmp.absolute(), pinned_dirs)
+        self.assertIn(rm_root.absolute(), pinned_dirs)
+        self.assertIn(rm_sub.absolute(), pinned_dirs)
+
+if __name__ == '__main__':
+    unittest.main()
