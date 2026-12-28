@@ -50,32 +50,38 @@ SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
 _WORKER_START_LOCK = threading.Lock()
 
 
-def _valid_worker_pid(meta: object) -> int:
+def _worker_signature(meta: object) -> tuple[int, str, str] | None:
     if not isinstance(meta, dict):
-        return 0
+        return None
     pid = meta.get('pid')
-    return pid if type(pid) is int and pid > 0 else 0
+    if type(pid) is not int or pid <= 0:
+        return None
+    return pid, str(meta.get('token') or ''), str(meta.get('started_at') or '')
 
 
-def ensure_bus_worker_running(wait_seconds: float = 3.5) -> tuple[bool, str]:
-    with _WORKER_START_LOCK:
-        try:
-            alive, old_meta = worker_is_alive()
-        except (OSError, ValueError) as exc:
-            return False, f'检查后台守护进程状态失败: {exc}'
-        old_pid = _valid_worker_pid(old_meta)
-        if alive and old_pid:
-            return True, ''
-        old_token = str(old_meta.get('token') or '') if isinstance(old_meta, dict) else ''
-        old_started = str(old_meta.get('started_at') or '') if isinstance(old_meta, dict) else ''
-        stale_sig = (old_pid, old_token, old_started) if (not alive and old_pid) else None
+def ensure_bus_worker_running(
+    wait_seconds: float = 3.5, *, cancel_event: threading.Event | _CombinedCancelEvent | None = None,
+    deadline: float | None = None,
+) -> tuple[bool, str]:
+    def interrupted() -> str:
+        if cancel_event is not None and cancel_event.is_set():
+            return 'cancelled'
+        if deadline is not None and time.monotonic() >= deadline:
+            return 'timed_out'
+        return ''
 
-        prepared = False
+    while True:
+        if reason := interrupted():
+            return False, reason
+        wait = 0.05 if deadline is None else max(0.0, min(0.05, deadline - time.monotonic()))
+        if _WORKER_START_LOCK.acquire(timeout=wait):
+            break
+    try:
         argv: list[str] = []
 
         def try_claim_and_spawn() -> tuple[bool, str]:
-            nonlocal prepared, argv
-            if not prepared:
+            nonlocal argv
+            if not argv:
                 try:
                     sync_channel(_config_mod.CENTRAL_BUS_DIR)
                 except Exception as exc:
@@ -87,7 +93,8 @@ def ensure_bus_worker_running(wait_seconds: float = 3.5) -> tuple[bool, str]:
                 if not entry.is_file():
                     return False, f'未找到后台守护进程入口脚本: {entry}'
                 argv = [str(pyw), '-I', '-B', '-X', 'utf8', str(entry), 'worker']
-                prepared = True
+            if reason := interrupted():
+                return False, reason
             try:
                 with single_instance_lock(_config_mod.LOCK_FILE, exclusive=True, retry_timeout=0.0):
                     with suppress(OSError, ValueError):
@@ -96,6 +103,8 @@ def ensure_bus_worker_running(wait_seconds: float = 3.5) -> tuple[bool, str]:
                 return False, ''
             except (OSError, ValueError) as exc:
                 return False, f'检查后台守护进程锁失败: {exc}'
+            if reason := interrupted():
+                return False, reason
             try:
                 if os.name == 'nt':
                     _spawn_detached_win32(argv, _config_mod.APP_ROOT, show_window=0, create_no_window=True)
@@ -110,45 +119,41 @@ def ensure_bus_worker_running(wait_seconds: float = 3.5) -> tuple[bool, str]:
             return True, ''
 
         spawned = False
-        first_poll = False
-        if not alive:
-            spawned, spawn_err = try_claim_and_spawn()
-            if spawn_err:
-                return False, spawn_err
-            first_poll = not spawned
-        deadline = time.monotonic() + wait_seconds
+        stale_sig = None
+        ready_by = None
         while True:
-            if not first_poll:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.1, remaining))
-            first_poll = False
+            if reason := interrupted():
+                return False, reason
             try:
                 alive, meta = worker_is_alive()
             except (OSError, ValueError) as exc:
                 return False, f'检查后台守护进程状态失败: {exc}'
-            cur_pid = _valid_worker_pid(meta)
-            if alive and cur_pid:
-                cur_sig = (
-                    cur_pid,
-                    str(meta.get('token') or '') if isinstance(meta, dict) else '',
-                    str(meta.get('started_at') or '') if isinstance(meta, dict) else '',
-                )
-                if stale_sig is not None and cur_sig == stale_sig:
-                    continue
+            if reason := interrupted():
+                return False, reason
+            signature = _worker_signature(meta)
+            if alive and signature and signature != stale_sig:
                 return True, ''
             if not alive and not spawned:
-                if cur_pid and stale_sig is None:
-                    stale_sig = (
-                        cur_pid,
-                        str(meta.get('token') or '') if isinstance(meta, dict) else '',
-                        str(meta.get('started_at') or '') if isinstance(meta, dict) else '',
-                    )
+                stale_sig = stale_sig or signature
                 spawned, spawn_err = try_claim_and_spawn()
                 if spawn_err:
                     return False, spawn_err
-        return False, '后台守护进程未在等待时间内就绪。'
+            if ready_by is None:
+                ready_by = time.monotonic() + wait_seconds
+                if deadline is not None:
+                    ready_by = min(ready_by, deadline)
+                if not alive and not spawned:
+                    # A different starter held the file lock. Check its PID immediately.
+                    continue
+            remaining = ready_by - time.monotonic()
+            if remaining <= 0:
+                return False, interrupted() or '后台守护进程未在等待时间内就绪。'
+            if cancel_event is None:
+                time.sleep(min(0.1, remaining))
+            elif cancel_event.wait(min(0.1, remaining)):
+                return False, 'cancelled'
+    finally:
+        _WORKER_START_LOCK.release()
 
 
 def _config_error_message(cfg: dict) -> str:
@@ -220,6 +225,11 @@ class _CombinedCancelEvent:
             if self.primary.wait(min(0.05, remaining)):
                 return True
         return True
+
+
+def _matches_session_cwd(saved: str, resolved: Path) -> bool:
+    expected = Path(_config_mod._strip_extended_prefix(saved)).resolve(strict=False)
+    return _config_mod._strip_extended_prefix(expected).casefold() == str(resolved).casefold()
 
 
 def _is_channel_watched(project_dir: Path, cfg: dict) -> bool:
@@ -305,6 +315,30 @@ def _render_pointer_bus_message(
         f'Task preview: {_make_title(user_prompt, limit=160)}\n\n'
         f'{_bus_instructions(cwd, result_path)}'
     )
+
+
+def _latest_receipt_mtime(channel_dir: Path) -> int | None:
+    out = channel_dir / 'out'
+    latest = 0
+    try:
+        with ExitStack() as pins:
+            if not pin_dir_handles((channel_dir, out), pins):
+                return None
+            with os.scandir(out) as entries:
+                for entry in entries:
+                    if not entry.name.casefold().endswith('.json'):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except (FileNotFoundError, PermissionError):
+                        continue
+                    if stat.S_ISREG(info.st_mode) and not is_name_surrogate_reparse(info):
+                        latest = max(latest, info.st_mtime_ns)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    return latest
 
 
 def _validate_handoff_ancestors(root_dir: Path, target_path: Path) -> None:
@@ -1404,18 +1438,8 @@ class GeminiDockService:
             on_task_created=on_task_created,
         )
 
-    def run_task(
-        self,
-        prompt: str,
-        *,
-        cwd: str = '',
-        session_id: str = '',
-        new_chat: bool = False,
-        timeout: float | None = None,
-        model: str = '',
-        cancel_event: threading.Event | None = None,
-        on_task_created: Callable[[str], None] | None = None,
-    ) -> dict:
+    @staticmethod
+    def _validate_task_inputs(prompt: str, model: str, timeout: float | None) -> tuple[str, float] | dict:
         if not isinstance(prompt, str) or not prompt.strip():
             return {
                 'ok': False,
@@ -1444,7 +1468,24 @@ class GeminiDockService:
                     'ok': False, 'status': 'failed', 'error_code': 'invalid_timeout',
                     'error_message': '超时时间必须是大于零的有限数值。',
                 }
+        return explicit_model, eff_timeout
 
+    def run_task(
+        self,
+        prompt: str,
+        *,
+        cwd: str = '',
+        session_id: str = '',
+        new_chat: bool = False,
+        timeout: float | None = None,
+        model: str = '',
+        cancel_event: threading.Event | None = None,
+        on_task_created: Callable[[str], None] | None = None,
+    ) -> dict:
+        inputs = self._validate_task_inputs(prompt, model, timeout)
+        if isinstance(inputs, dict):
+            return inputs
+        explicit_model, eff_timeout = inputs
         cfg = self._refresh_cfg()
         cfg_err = _config_error_message(cfg)
         if cfg_err:
@@ -1470,19 +1511,10 @@ class GeminiDockService:
         except ValueError:
             eff_model = DEFAULT_DOCK_MODEL
 
-        raw_cwd = cwd.strip() if isinstance(cwd, str) else cwd
-        if raw_cwd in ('', None) and existing_session is not None:
-            raw_cwd = str(existing_session.get('cwd') or '').strip()
-        if not isinstance(raw_cwd, str) or not raw_cwd:
-            resolved_cwd, err = None, '请在 cwd 中指定项目目录的绝对路径。'
-        else:
-            try:
-                resolved_cwd, err = validate_cwd(raw_cwd, cfg)
-            except (OSError, ValueError) as exc:
-                resolved_cwd, err = None, str(exc)
+        resolved_cwd, err = self._resolve_task_cwd(cwd, existing_session, cfg)
         if resolved_cwd is None:
             return {
-                'ok': False, 'status': 'failed', 'cwd': raw_cwd,
+                'ok': False, 'status': 'failed', 'cwd': cwd,
                 'error_code': 'invalid_cwd', 'error_message': err,
             }
 
@@ -1493,7 +1525,7 @@ class GeminiDockService:
         now_epoch = int(time.time())
         task_id = f'dock_{now_epoch}_{secrets.token_hex(4)}'
         cur_session_id = f'sess_{now_epoch}_{secrets.token_hex(4)}' if is_new_session else existing_session['session_id']
-        if not is_new_session and existing_session is not None:
+        if existing_session is not None:
             existing_url = str(existing_session.get('conversation_url') or '')
             existing_conv_id = str(existing_session.get('conversation_id') or _extract_conversation_id(existing_url))
             busy_task = self._find_busy_session_task(cur_session_id, existing_conv_id, include_queued=True)
@@ -1503,51 +1535,23 @@ class GeminiDockService:
                     'conversation_id': existing_conv_id, 'conversation_url': existing_url,
                     'error_code': 'session_busy', 'error_message': _session_busy_message(busy_task),
                 }
-        pre_cancelled = cancel_event is not None and cancel_event.is_set()
 
-        prompt_path: Path | None = None
-        result_path: Path | None = None
-        if not pre_cancelled:
+        task = _DockTask(
+            self, task_id, resolved_cwd, session_id=cur_session_id, existing_session=existing_session,
+            model=eff_model, explicit_model=explicit_model, timeout=eff_timeout, cancel_event=cancel_event,
+        )
+        outbound_text = pointer_text = ''
+        if not task.combined_cancel.is_set():
             if not self._cfg_explicit:
-                try:
-                    worker_ok, worker_err = ensure_bus_worker_running()
-                except (OSError, ValueError) as exc:
-                    worker_ok, worker_err = False, str(exc)
-                if not worker_ok:
-                    base_msg = '后台命令总线守护进程未运行且自动启动失败，请先运行 gemini-bus.cmd start。'
-                    return {
-                        'ok': False, 'status': 'failed', 'cwd': str(resolved_cwd),
-                        'error_code': 'worker_not_running',
-                        'error_message': f'{base_msg} ({worker_err})' if worker_err else base_msg,
-                    }
+                error = self._start_task_worker(resolved_cwd, task.combined_cancel, task.deadline, eff_timeout)
+                if error:
+                    return error
             try:
-                channel_dir = resolved_cwd / CHANNEL_SUBDIR
-                self._ensure_project_watched(resolved_cwd)
-                add_git_exclude(resolved_cwd)
-                handoff_dir = channel_dir / 'dock' / task_id
-                prompt_path = handoff_dir / 'prompt.md'
-                result_path = handoff_dir / 'result.md'
-                _validate_handoff_ancestors(resolved_cwd, prompt_path)
-                ensure_real_dir(prompt_path.parent)
-                with ExitStack() as stack:
-                    _pin_handoff_path(resolved_cwd, prompt_path, stack)
-                    with suppress(FileNotFoundError):
-                        info = prompt_path.lstat()
-                        if is_name_surrogate_reparse(info) or not stat.S_ISREG(info.st_mode):
-                            raise ValueError(f'任务提示文件不安全。{prompt_path}')
-                    atomic_write(
-                        prompt_path,
-                        _render_handoff_prompt(
-                            task_id=task_id, session_id=cur_session_id, cwd=resolved_cwd,
-                            prompt_path=prompt_path, result_path=result_path, user_prompt=prompt,
-                        ),
-                    )
-                mounted = False
+                prompt_path, result_path = self._prepare_handoff(resolved_cwd, task_id, cur_session_id, prompt)
+                task.prompt_path, task.result_path = prompt_path, result_path
+                outbound_text = _render_inline_bus_message(resolved_cwd, prompt_path, result_path, prompt)
                 if len(prompt) > _INLINE_PROMPT_MAX_CHARS:
-                    with suppress(Exception):
-                        mounted = bool(getattr(self.driver, 'is_folder_mounted', lambda _: False)(resolved_cwd))
-                render = _render_pointer_bus_message if mounted else _render_inline_bus_message
-                outbound_text = render(resolved_cwd, prompt_path, result_path, prompt)
+                    pointer_text = _render_pointer_bus_message(resolved_cwd, prompt_path, result_path, prompt)
             except (BusBusy, OSError, ValueError) as exc:
                 return {
                     'ok': False,
@@ -1558,431 +1562,118 @@ class GeminiDockService:
                 }
 
         if is_new_session:
-            session = self.db.create_dock_session({
-                'session_id': cur_session_id,
-                'conversation_id': '',
-                'conversation_url': '',
-                'title': _make_title(prompt),
-                'cwd': str(resolved_cwd),
-                'model': eff_model,
-                'mode': 'task',
-                'turns': 0,
-                'status': 'active',
+            task.session = self.db.create_dock_session({
+                'session_id': cur_session_id, 'conversation_id': '', 'conversation_url': '',
+                'title': _make_title(prompt), 'cwd': str(resolved_cwd), 'model': eff_model,
+                'mode': 'task', 'turns': 0, 'status': 'active',
             })
-        else:
-            assert existing_session is not None
-            session = dict(existing_session)
+        return task.run(outbound_text, pointer_text, on_task_created)
 
-        task_cancel = threading.Event()
-        combined_cancel = _CombinedCancelEvent(task_cancel, cancel_event) if cancel_event is not None else task_cancel
-        known_conv_id = '' if is_new_session else str(
-            session.get('conversation_id') or _extract_conversation_id(str(session.get('conversation_url') or ''))
-        )
-        active_entry = {
-            'task_id': task_id,
-            'session_id': cur_session_id,
-            'conversation_id': known_conv_id,
-            'status': 'queued',
-            'submitting': False,
-            'submitted': False,
-            'cancel_event': task_cancel,
-            'stop_dispatched': False,
-            'stop_in_progress': False,
-        }
-        borrow_seconds = None
-        task_finalized = False
-        task_created = False
-        submit_invoked = False
-
-        def finish(status: str, **kwargs) -> dict:
-            nonlocal task_finalized
-            if not task_created:
-                task_finalized = True
-                err_code = str(kwargs.get('error_code') or '')
-                err_msg = str(kwargs.get('error_message') or '')
-                reply_text = str(kwargs.get('reply_text') or '')
-                out = {
-                    'ok': False,
-                    'task_id': task_id,
-                    'session_id': session['session_id'],
-                    'conversation_id': str(session.get('conversation_id') or ''),
-                    'conversation_url': str(session.get('conversation_url') or ''),
-                    'model': eff_model,
-                    'mode': 'task',
-                    'turns': int(session.get('turns') or 0),
-                    'status': status,
-                    'cwd': str(resolved_cwd),
-                    'prompt_path': str(prompt_path) if prompt_path else '',
-                    'result_path': str(result_path) if result_path else '',
-                    'reply_source': '',
-                    'summary': _summarize_reply(reply_text) if reply_text else err_msg,
-                    'reply_text': reply_text,
-                    'finished_at': utc_now(),
-                }
-                if err_code:
-                    out['error_code'] = err_code
-                if err_msg:
-                    out['error_message'] = err_msg
-                return out
-            result = self._finish_task(
-                task_id=task_id, session=session, status=status, model=eff_model,
-                prompt_path=prompt_path, result_path=result_path, borrow_seconds=borrow_seconds,
-                task_cancel=combined_cancel, cwd=resolved_cwd, **kwargs,
-            )
-            task_finalized = True
-            return result
-
-        def cancelled() -> bool:
-            return combined_cancel.is_set() or self._is_task_cancelled_in_db(task_id)
-
-        def approval_dir_for(state: dict) -> Path | None:
-            if state.get('needs_approval') or state.get('status') == 'needs_approval':
-                with suppress(Exception):
-                    if not self.driver.is_folder_mounted(resolved_cwd):
-                        return resolved_cwd
-            return None
-
+    @staticmethod
+    def _resolve_task_cwd(cwd: str, existing_session: dict | None, cfg: dict) -> tuple[Path | None, str]:
+        raw_cwd = cwd.strip() if isinstance(cwd, str) else cwd
+        saved = str((existing_session or {}).get('cwd') or '').strip()
+        if raw_cwd in ('', None):
+            raw_cwd = saved
+        if not isinstance(raw_cwd, str) or not raw_cwd:
+            return None, '请在 cwd 中指定项目目录的绝对路径。'
         try:
-            with self._state_lock:
-                self.db.create_dock_task({
-                    'task_id': task_id,
-                    'session_id': cur_session_id,
-                    'status': 'queued',
-                    'owner_pid': os.getpid(),
-                    'owner_token': self._owner_token,
-                    'heartbeat_at': utc_now(),
-                    'cwd': str(resolved_cwd),
-                    'model': eff_model,
-                    'mode': 'task',
-                    'prompt_path': str(prompt_path) if prompt_path else '',
-                    'result_path': str(result_path) if result_path else '',
-                })
-                task_created = True
-                self._active_tasks[task_id] = active_entry
-            if on_task_created is not None:
-                with suppress(Exception):
-                    on_task_created(task_id)
+            resolved, err = validate_cwd(raw_cwd, cfg)
+            if resolved is not None and saved and not _matches_session_cwd(saved, resolved):
+                return None, '续聊的工作目录必须与已保存的会话目录一致。'
+            return resolved, err
+        except (OSError, RuntimeError, ValueError) as exc:
+            return None, str(exc)
 
-            if pre_cancelled:
-                return finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
+    @staticmethod
+    def _start_task_worker(
+        resolved_cwd: Path, combined_cancel: threading.Event | _CombinedCancelEvent, deadline: float, timeout: float,
+    ) -> dict | None:
+        try:
+            worker_ok, worker_err = ensure_bus_worker_running(cancel_event=combined_cancel, deadline=deadline)
+        except (OSError, ValueError) as exc:
+            worker_ok, worker_err = False, str(exc)
+        if worker_ok:
+            return None
+        if worker_err in ('cancelled', 'timed_out'):
+            return {
+                'ok': False, 'status': worker_err, 'cwd': str(resolved_cwd), 'error_code': worker_err,
+                'error_message': '任务已取消。' if worker_err == 'cancelled' else _format_timeout_message(timeout),
+            }
+        base_msg = '后台命令总线守护进程未运行且自动启动失败，请先运行 gemini-bus.cmd start。'
+        return {
+            'ok': False, 'status': 'failed', 'cwd': str(resolved_cwd),
+            'error_code': 'worker_not_running',
+            'error_message': f'{base_msg} ({worker_err})' if worker_err else base_msg,
+        }
 
-            lock_start = time.monotonic()
-            deadline = lock_start + eff_timeout
-            next_heartbeat = lock_start + 15.0
-
-            def heartbeat() -> None:
-                nonlocal next_heartbeat
-                now = time.monotonic()
-                if now >= next_heartbeat:
-                    self._touch_task_heartbeat(task_id)
-                    next_heartbeat = now + 15.0
-
-            with (
-                self._acquire_dispatch_lock(
-                    task_id=task_id, timeout=max(0.0, deadline - time.monotonic()),
-                    cancel_event=combined_cancel, heartbeat=heartbeat,
+    def _prepare_handoff(
+        self, resolved_cwd: Path, task_id: str, cur_session_id: str, prompt: str,
+    ) -> tuple[Path, Path]:
+        channel_dir = resolved_cwd / CHANNEL_SUBDIR
+        self._ensure_project_watched(resolved_cwd)
+        add_git_exclude(resolved_cwd)
+        handoff_dir = channel_dir / 'dock' / task_id
+        prompt_path = handoff_dir / 'prompt.md'
+        result_path = handoff_dir / 'result.md'
+        _validate_handoff_ancestors(resolved_cwd, prompt_path)
+        ensure_real_dir(prompt_path.parent)
+        with ExitStack() as stack:
+            _pin_handoff_path(resolved_cwd, prompt_path, stack)
+            with suppress(FileNotFoundError):
+                info = prompt_path.lstat()
+                if is_name_surrogate_reparse(info) or not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f'任务提示文件不安全。{prompt_path}')
+            atomic_write(
+                prompt_path,
+                _render_handoff_prompt(
+                    task_id=task_id, session_id=cur_session_id, cwd=resolved_cwd,
+                    prompt_path=prompt_path, result_path=result_path, user_prompt=prompt,
                 ),
-                self._acquire_cross_process_lock(
-                    task_id=task_id, timeout=max(0.0, deadline - time.monotonic()),
-                    cancel_event=combined_cancel, heartbeat=heartbeat,
-                ),
-                ExitStack() as borrow,
-            ):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('dispatch_lock_timeout')
-                # A queued follow-up may have waited for an earlier submit to save its identity.
-                fresh_sess = self.db.get_dock_session(cur_session_id)
-                if fresh_sess is not None:
-                    session = fresh_sess
-                if cancelled():
-                    return finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
-
-                cur_conv_id = str(session.get('conversation_id') or _extract_conversation_id(session.get('conversation_url') or ''))
-                busy_task = self._find_busy_session_task(
-                    cur_session_id, cur_conv_id, exclude_task_id=task_id, include_queued=False,
-                )
-                if busy_task:
-                    return finish('failed', error_code='session_busy',
-                                  error_message=_session_busy_message(busy_task))
-
-                if not is_new_session and not explicit_model:
-                    try:
-                        eff_model = normalize_dock_model(session.get('model'))
-                    except ValueError:
-                        eff_model = DEFAULT_DOCK_MODEL
-                with self._state_lock:
-                    if not self.db.update_dock_task(
-                        task_id, expected_status='queued', status='running', model=eff_model, mode='task',
-                    ):
-                        return finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
-                    active_entry.update(status='running', conversation_id=cur_conv_id)
-
-                if cancelled():
-                    return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-
-                sess_upd = {'last_task_id': task_id, 'mode': 'task'}
-                if not session.get('cwd'):
-                    sess_upd['cwd'] = str(resolved_cwd)
-                if not session.get('model') and not explicit_model:
-                    sess_upd['model'] = eff_model
-                self.db.update_dock_session(cur_session_id, **sess_upd)
-                session.update(sess_upd)
-
-                open_target = cur_conv_id
-                need_new_conv = is_new_session or (not open_target and int(session.get('turns') or 0) == 0)
-                if not need_new_conv and not open_target:
-                    return finish('failed', error_code='missing_conversation_id',
-                                  error_message=f'会话 {cur_session_id} 缺少已保存的对话 ID，无法继续。')
-
-                # A running desktop stays cloaked through readiness and submission. A cold
-                # launch has no window yet and will acquire its cloak in fast_submit_task.
-                cloak = getattr(self.driver, 'temporary_primary_cloak', None)
-                if callable(cloak):
-                    cloak_kwargs = {}
-                    if _fn_accepts_kwarg(cloak, 'lease_seconds'):
-                        startup_s = float(getattr(self.driver, 'startup_timeout', 60.0))
-                        rem = max(0.0, deadline - time.monotonic())
-                        cloak_kwargs['lease_seconds'] = max(90, min(3600, math.ceil(min(rem, startup_s + 120.0) + 60.0)))
-                    if _fn_accepts_kwarg(cloak, 'deadline'):
-                        cloak_kwargs['deadline'] = deadline
-                    opened = borrow.enter_context(cloak(**cloak_kwargs))
-                    if opened and opened.get('ok') is False and opened.get('error') != 'dock_not_running':
-                        if opened.get('error') == 'timed_out':
-                            return finish(
-                                'timed_out', error_code='timed_out',
-                                error_message=opened.get('message') or _format_timeout_message(
-                                    eff_timeout, session.get('conversation_url', ''),
-                                ),
-                            )
-                        return finish('failed', error_code=opened.get('error') or 'cloak_failed',
-                                      error_message=opened.get('message') or '无法进入后台操作模式。')
-                started = self._ensure_driver_running(visible=False, cancel_event=combined_cancel, deadline=deadline)
-                if started.get('cancelled') or started.get('error') == 'cancelled' or cancelled():
-                    return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-                if started.get('error') == 'timed_out':
-                    return finish('timed_out', error_code='timed_out',
-                                  error_message=started.get('message') or _format_timeout_message(eff_timeout))
-                blocked = self._finish_if_blocked(
-                    session, started, finish, sync_identity=False, approval_dir=approval_dir_for(started),
-                )
-                if blocked:
-                    return blocked
-                if started.get('ok') is False or started.get('alive') is False:
-                    return finish(
-                        'failed',
-                        error_code=started.get('error') or started.get('error_code') or 'dock_start_failed',
-                        error_message=started.get('message') or started.get('error_message') or '无法启动 Gemini Desktop。',
-                    )
-                if cancelled():
-                    return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-                heartbeat()
-                if time.monotonic() >= deadline:
-                    return finish('timed_out', error_code='timed_out',
-                                  error_message=_format_timeout_message(eff_timeout, session.get('conversation_url', '')))
-                submit_fn = self.driver.fast_submit_task
-                submit_kwargs = {}
-                if _fn_accepts_kwarg(submit_fn, 'cwd'):
-                    submit_kwargs['cwd'] = str(resolved_cwd)
-                if _fn_accepts_kwarg(submit_fn, 'cancel_event'):
-                    submit_kwargs['cancel_event'] = combined_cancel
-                if _fn_accepts_kwarg(submit_fn, 'deadline'):
-                    submit_kwargs['deadline'] = deadline
-                with self._state_lock:
-                    if cancelled():
-                        return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-                    active_entry['submitting'] = True
-                was_submitted = stoppable_submitted = submit_completed = False
-                submit_invoked = True
-                try:
-                    submit_res = submit_fn(
-                        outbound_text, new_conversation=need_new_conv,
-                        conversation_id='' if need_new_conv else open_target,
-                        model=eff_model, return_to_original=True, **submit_kwargs,
-                    )
-                    submit_res = submit_res if isinstance(submit_res, dict) else {}
-                    url = str(submit_res.get('url') or '')
-                    conv_id = str(submit_res.get('conversation_id') or _extract_conversation_id(url))
-                    submit_cancelled = submit_res.get('cancelled') or submit_res.get('error') == 'cancelled'
-                    submit_timed_out = submit_res.get('error') == 'timed_out'
-                    if not need_new_conv and not conv_id and (submit_res.get('ok') or submit_res.get('submitted')):
-                        conv_id = open_target
-                    valid_id = bool(conv_id and (not open_target or _same_conv_id(conv_id, open_target)))
-                    # Send can succeed before a new chat exposes its conversation ID.
-                    was_submitted = bool(
-                        submit_res.get('submitted') is True
-                        or (valid_id and (
-                            submit_res.get('ok')
-                            or ((submit_cancelled or submit_timed_out) and submit_res.get('submitted', bool(conv_id)))
-                        ))
-                    )
-                    stoppable_submitted = valid_id and was_submitted
-                    submit_completed = True
-                finally:
-                    with self._stop_condition:
-                        active_entry['submitting'] = False
-                        if was_submitted:
-                            active_entry['submitted'] = True
-                        if stoppable_submitted:
-                            active_entry['conversation_id'] = conv_id
-                        if submit_completed:
-                            submit_invoked = False
-                        self._stop_condition.notify_all()
-
-                submit_failed: tuple[str, str] | None = None
-                submit_blocked: dict | None = None
-                if submit_cancelled or (stoppable_submitted and cancelled()):
-                    if not stoppable_submitted:
-                        return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-                    task_cancel.set()
-                elif submit_timed_out:
-                    if not stoppable_submitted:
-                        return finish('timed_out', error_code='timed_out',
-                                      error_message=_format_timeout_message(eff_timeout, session.get('conversation_url', '')))
-                elif stoppable_submitted and _is_blocked_state(submit_res):
-                    submit_blocked = submit_res
-                else:
-                    blocked = self._finish_if_blocked(
-                        session, submit_res, finish, approval_dir=approval_dir_for(submit_res),
-                    )
-                    if blocked:
-                        return blocked
-                    if submit_res.get('ok') is False:
-                        err_code = submit_res.get('error') or submit_res.get('error_code') or 'send_failed'
-                        err_msg = submit_res.get('message') or submit_res.get('error_message') or '无法提交 Gemini 任务。'
-                        if not stoppable_submitted:
-                            return finish('failed', error_code=err_code, error_message=err_msg)
-                        submit_failed = (err_code, err_msg)
-                if not conv_id:
-                    return finish('failed', error_code='missing_conversation_id',
-                                  error_message='提交任务后未获取到对话 ID。')
-                if open_target and not _same_conv_id(conv_id, open_target):
-                    return finish('failed', error_code='conversation_switch_mismatch',
-                                  error_message='实际提交的对话与目标对话不一致。')
-                if not (submit_blocked and submit_blocked.get('error') == 'window_blocked_by_approval'):
-                    self._sync_session_identity(session, conv_id=conv_id, conv_url=url)
-                if (
-                    submit_failed is None and submit_blocked is None and not submit_cancelled and not submit_timed_out
-                    and not cancelled() and explicit_model and session.get('model') != explicit_model
-                ):
-                    self.db.update_dock_session(cur_session_id, model=explicit_model)
-                    session['model'] = explicit_model
-                is_followup = not need_new_conv
-                baseline_reply = str(submit_res.get('baseline_reply') or '')
-                raw_brc = submit_res.get('baseline_resp_count')
-                baseline_resp_count = int(raw_brc) if isinstance(raw_brc, int) and not isinstance(raw_brc, bool) else None
-                borrow_seconds = submit_res.get('borrow_seconds')
-
-            # Both UI locks are now free for other submissions, including from other processes.
-            if cancelled():
-                self._stop_once(active_entry)
-                return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-            if submit_blocked is not None:
-                blocked = self._finish_if_blocked(
-                    session, submit_blocked, finish, approval_dir=approval_dir_for(submit_blocked),
-                )
-                if blocked:
-                    return self._ensure_cancelled_stopped(active_entry, blocked)
-            if submit_timed_out:
-                self._stop_once(active_entry)
-                return finish('timed_out', error_code='timed_out',
-                              error_message=_format_timeout_message(eff_timeout, session.get('conversation_url', '')))
-            if submit_failed is not None:
-                self._stop_once(active_entry)
-                return finish('failed', error_code=submit_failed[0], error_message=submit_failed[1])
-            return self._wait_for_result(
-                active_entry=active_entry, resolved_cwd=resolved_cwd, result_path=result_path,
-                session=session, timeout=eff_timeout, deadline=deadline, heartbeat=heartbeat, is_followup=is_followup,
-                baseline_reply=baseline_reply, baseline_resp_count=baseline_resp_count,
-                baseline_response_action_count=submit_res.get('baseline_response_action_count'),
-                combined_cancel=combined_cancel, cancelled=cancelled, finish=finish,
             )
-        except Exception as exc:
-            with self._state_lock:
-                should_stop = active_entry.get('submitted') and not task_finalized
-            if should_stop:
-                with suppress(Exception):
-                    self._stop_once(active_entry)
-            if isinstance(exc, BusBusy) or (isinstance(exc, TimeoutError) and str(exc) == 'dispatch_lock_timeout'):
-                return finish('timed_out', error_code='dock_lock_timeout',
-                              error_message='等待 Gemini Dock 解锁超时。')
-            if isinstance(exc, RuntimeError) and str(exc) == 'task_cancelled_while_queued':
-                return finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
-            return finish('failed', error_code='driver_exception', error_message=f'操作 Gemini Desktop 时出错。{exc}')
-        except BaseException as exc:
-            if not task_finalized:
-                task_cancel.set()
-                with self._state_lock:
-                    should_stop = bool(
-                        active_entry.get('submitted')
-                        or (submit_invoked and active_entry.get('conversation_id'))
-                    )
-                if should_stop:
-                    with suppress(BaseException):
-                        self._stop_once(active_entry)
-                with suppress(Exception):
-                    finish('interrupted',
-                           error_code='interrupted', error_message=f'任务因 {type(exc).__name__} 中断。')
-            raise
-        finally:
-            with self._state_lock:
-                self._active_tasks.pop(task_id, None)
+        return prompt_path, result_path
 
     def _wait_for_result(
-        self,
-        *,
-        active_entry: dict,
-        resolved_cwd: Path,
-        result_path: Path,
-        session: dict,
-        timeout: float,
-        deadline: float,
-        heartbeat: Callable[[], None],
-        is_followup: bool,
-        baseline_reply: str,
-        baseline_resp_count: int | None,
-        baseline_response_action_count: int | None,
-        combined_cancel: threading.Event | _CombinedCancelEvent,
-        cancelled: Callable[[], bool],
-        finish: Callable[..., dict],
+        self, *, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
+        timeout: float, deadline: float, heartbeat: Callable[[], None], is_followup: bool,
+        baseline_reply: str, baseline_resp_count: int | None, baseline_response_action_count: int | None,
+        combined_cancel: threading.Event | _CombinedCancelEvent, cancelled: Callable[[], bool],
+        finish: Callable[..., dict], folder_bound: bool | None = None,
     ) -> dict:
         """Wait for the submitted conversation without keeping the UI reserved."""
-        conv_id = active_entry['conversation_id']
         mounted = True
-        with suppress(Exception):
-            mounted = bool(getattr(self.driver, 'is_folder_mounted', lambda _: True)(resolved_cwd))
+        if not is_followup and folder_bound is not None:
+            mounted = folder_bound
+        else:
+            with suppress(Exception):
+                mounted = bool(getattr(self.driver, 'is_folder_mounted', lambda _: True)(resolved_cwd))
+        channel = resolved_cwd / CHANNEL_SUBDIR
+        last_receipt = _latest_receipt_mtime(channel) if mounted else None
+        deferred_checks = 0
 
-        def stop_once() -> None:
-            self._stop_once(active_entry)
+        def defer_check() -> bool:
+            nonlocal last_receipt, deferred_checks
+            if not mounted or stable_candidate or deferred_checks >= 1:
+                return False
+            receipt = _latest_receipt_mtime(channel)
+            if receipt is None:
+                return False
+            previous, last_receipt = last_receipt, receipt
+            if previous is not None and receipt > previous and 0 <= time.time_ns() - receipt <= 30_000_000_000:
+                deferred_checks += 1
+                return True
+            return False
 
-        def inspect_conversation(lock_timeout: float, *, visit_deadline: float | None = None) -> dict:
-            inspect_fn = getattr(self.driver, 'inspect_conversation', None)
-            if conv_id and callable(inspect_fn):
-                lock_args = {
-                    'task_id': active_entry['task_id'], 'cancel_event': combined_cancel,
-                    'heartbeat': heartbeat,
-                }
-                with suppress(Exception):
-                    lock_deadline = time.monotonic() + lock_timeout
-                    with (
-                        self._acquire_dispatch_lock(timeout=lock_timeout, **lock_args),
-                        self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic()), **lock_args),
-                    ):
-                        if cancelled() or (visit_deadline is not None and time.monotonic() >= visit_deadline):
-                            return {}
-                        inspect_kwargs = {}
-                        if _fn_accepts_kwarg(inspect_fn, 'cancel_event'):
-                            inspect_kwargs['cancel_event'] = combined_cancel
-                        if visit_deadline is not None and _fn_accepts_kwarg(inspect_fn, 'deadline'):
-                            inspect_kwargs['deadline'] = visit_deadline
-                        res = inspect_fn(conv_id, return_to_original=True, **inspect_kwargs)
-                    if isinstance(res, dict):
-                        return res
-            return {}
-
-        def run_inspection(lock_timeout: float, *, visit_deadline: float | None) -> tuple[dict, dict | None, dict | None]:
-            inspected = inspect_conversation(lock_timeout, visit_deadline=visit_deadline)
+        def run_inspection(visit_deadline: float | None) -> tuple[dict, dict | None, dict | None]:
+            nonlocal last_receipt, deferred_checks
+            inspected = self._inspect_result(active_entry, combined_cancel, heartbeat, cancelled, visit_deadline)
+            deferred_checks = 0
+            if mounted and visit_deadline is not None:
+                receipt = _latest_receipt_mtime(channel)
+                if receipt is not None:
+                    last_receipt = receipt
             if inspected.get('cancelled') or inspected.get('error') == 'cancelled' or cancelled():
-                stop_once()
+                self._stop_once(active_entry)
                 return {}, None, finish('cancelled', error_code='cancelled', error_message='任务已取消。')
             # Another tab can block inspection while our task is still writing its result.
             if inspected.get('error') == 'window_blocked_by_approval':
@@ -1997,17 +1688,160 @@ class GeminiDockService:
                          response_truncated=response_truncated)
             return self._ensure_cancelled_stopped(active_entry, out)
 
+        check_file = self._watch_result_file(active_entry, resolved_cwd, result_path, combined_cancel, finish, completed)
+        stable_candidate = ''
+        stable_hits = 0
+        norm_base = ' '.join(baseline_reply.split())
+
+        def check_reply(state: dict, file_missing: bool, expired: bool) -> dict | None:
+            nonlocal stable_candidate, stable_hits
+            reply, action_grew, has_int_counts, count_grew = self._uia_reply(
+                state, is_followup, norm_base, baseline_resp_count, baseline_response_action_count,
+            )
+            candidate = reply if file_missing else ''
+            stable_hits = stable_hits + 1 if candidate and candidate == stable_candidate else int(bool(candidate))
+            stable_candidate = candidate
+            if expired:
+                followup_action_ok = (
+                    not is_followup or action_grew or (not has_int_counts and bool(norm_base or count_grew))
+                    or stable_hits >= 3
+                )
+                if reply and followup_action_ok:
+                    return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated')))
+                self._stop_once(active_entry)
+                if state.get('url'):
+                    self._sync_session_identity(session, conv_id=active_entry['conversation_id'], conv_url=str(state['url']))
+                return finish('timed_out', error_code='timed_out',
+                              error_message=_format_timeout_message(timeout, session.get('conversation_url', '')))
+
+            if stable_hits >= (2 if action_grew or not has_int_counts else 3):
+                return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated')))
+            return None
+
+        first_check = self._MOUNTED_HEALTH_CHECK_AFTER if mounted else self._UNMOUNTED_APPROVAL_CHECK_AFTER
+        recheck = self._MOUNTED_HEALTH_RECHECK_INTERVAL if mounted else self._UNMOUNTED_APPROVAL_RECHECK_INTERVAL
+        next_check = time.monotonic() + first_check
+        while True:
+            if cancelled():
+                self._stop_once(active_entry)
+                return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
+            now = time.monotonic()
+            heartbeat()
+            expired = now >= deadline
+            result, no_usable_file, _ = check_file(expired)
+            if result:
+                return result
+            check_due = no_usable_file and now >= next_check
+            if not expired and check_due and defer_check():
+                next_check = now + recheck
+                check_due = False
+            if expired or check_due:
+                state, other_tab, early, expired, file_missing = self._inspect_and_recheck(
+                    run_inspection, check_file, expired, deadline,
+                )
+                if early:
+                    return early
+                if expired and other_tab:
+                    if cancelled():
+                        self._stop_once(active_entry)
+                        return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
+                    blocked = self._finish_if_blocked(session, other_tab, finish)
+                    return self._ensure_cancelled_stopped(active_entry, blocked)
+
+                if result := check_reply(state, file_missing, expired):
+                    return result
+                next_check = time.monotonic() + (min(recheck, 10.0) if stable_candidate else recheck)
+
+            combined_cancel.wait(max(0.0, min(self._DISK_POLL_INTERVAL, deadline - time.monotonic())))
+
+    def _inspect_result(
+        self, active_entry: dict, combined_cancel: threading.Event | _CombinedCancelEvent,
+        heartbeat: Callable[[], None], cancelled: Callable[[], bool], visit_deadline: float | None,
+    ) -> dict:
+        conv_id = active_entry['conversation_id']
+        lock_timeout = 15.0 if visit_deadline is None else min(15.0, max(0.0, visit_deadline - time.monotonic()))
+        inspect_fn = getattr(self.driver, 'inspect_conversation', None)
+        if conv_id and callable(inspect_fn):
+            lock_args = {
+                'task_id': active_entry['task_id'], 'cancel_event': combined_cancel,
+                'heartbeat': heartbeat,
+            }
+            with suppress(Exception):
+                lock_deadline = time.monotonic() + lock_timeout
+                with (
+                    self._acquire_dispatch_lock(timeout=lock_timeout, **lock_args),
+                    self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic()), **lock_args),
+                ):
+                    if cancelled() or (visit_deadline is not None and time.monotonic() >= visit_deadline):
+                        return {}
+                    inspect_kwargs = {}
+                    if _fn_accepts_kwarg(inspect_fn, 'cancel_event'):
+                        inspect_kwargs['cancel_event'] = combined_cancel
+                    if visit_deadline is not None and _fn_accepts_kwarg(inspect_fn, 'deadline'):
+                        inspect_kwargs['deadline'] = visit_deadline
+                    res = inspect_fn(conv_id, return_to_original=True, **inspect_kwargs)
+                if isinstance(res, dict):
+                    return res
+        return {}
+
+    @staticmethod
+    def _inspect_and_recheck(
+        run_inspection: Callable, check_file: Callable, expired: bool, deadline: float,
+    ) -> tuple[dict, dict | None, dict | None, bool, bool]:
+        state, other_tab, early = run_inspection(None if expired else deadline)
+        if early:
+            return state, other_tab, early, expired, False
+        # A reply may have arrived while the UI was being inspected.
+        was_expired = expired
+        expired = time.monotonic() >= deadline
+        result, _, file_missing = check_file(expired)
+        if not result and expired and not was_expired and not other_tab and (not state or state.get('error') == 'timed_out'):
+            state, other_tab, result = run_inspection(None)
+            if not result:
+                result, _, file_missing = check_file(True)
+        return state, other_tab, result, expired, file_missing
+
+    @staticmethod
+    def _uia_reply(
+        state: dict, is_followup: bool, norm_base: str, baseline_resp_count: int | None,
+        baseline_response_action_count: int | None,
+    ) -> tuple[str, bool, bool, bool]:
+        idle = state.get('ok') is not False and not state.get('error') and state.get('busy') is False
+        reply = str(state.get('last_reply') or '').strip()
+        reply_changed = bool(norm_base) and ' '.join(reply.split()) != norm_base
+        cur_rc = state.get('resp_count')
+        has_resp_counts = type(cur_rc) is int and type(baseline_resp_count) is int
+        count_grew = has_resp_counts and cur_rc > baseline_resp_count
+
+        action_count = state.get('response_action_count')
+        has_actions = bool(state.get('has_response_actions')) or (type(action_count) is int and action_count > 0)
+        has_int_counts = type(action_count) is int and type(baseline_response_action_count) is int
+        action_grew = has_int_counts and action_count > baseline_response_action_count
+
+        followup_changed = bool(reply)
+        if is_followup:
+            if norm_base:
+                followup_changed = reply_changed or count_grew or action_grew
+            elif has_resp_counts or has_int_counts:
+                followup_changed = count_grew or action_grew
+            else:
+                followup_changed = False
+
+        uia_ready = bool(reply) and idle and followup_changed and has_actions
+        return (reply if uia_ready else ''), action_grew, has_int_counts, count_grew
+
+    def _watch_result_file(
+        self, active_entry: dict, resolved_cwd: Path, result_path: Path, combined_cancel: threading.Event | _CombinedCancelEvent,
+        finish: Callable, completed: Callable,
+    ) -> Callable[[bool], tuple[dict | None, bool, bool]]:
         def file_error(code: str, message: str) -> dict:
-            stop_once()
+            self._stop_once(active_entry)
             return finish('failed', error_code=code, error_message=message)
 
         blank_signature: tuple[int, int] | None = None
         last_signature: tuple[int, int] | None = None
         unchanged = 0
         file_missing = False
-        stable_candidate = ''
-        stable_hits = 0
-        norm_base = ' '.join(baseline_reply.split())
 
         def result_signature() -> tuple[tuple[int, int] | None, dict | None]:
             nonlocal blank_signature, file_missing
@@ -2050,7 +1884,7 @@ class GeminiDockService:
                     return None
                 # A file first seen at the deadline still needs a matching second stat.
                 if combined_cancel.wait(0.15):
-                    stop_once()
+                    self._stop_once(active_entry)
                     return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
                 confirmed, error = result_signature()
                 if error or confirmed != signature:
@@ -2066,129 +1900,12 @@ class GeminiDockService:
                 blank_signature = signature
             return None
 
-        def latest_receipt_mtime() -> int | None:
-            channel = resolved_cwd / CHANNEL_SUBDIR
-            out = channel / 'out'
-            latest = 0
-            try:
-                with ExitStack() as pins:
-                    if not pin_dir_handles((channel, out), pins):
-                        return None
-                    with os.scandir(out) as entries:
-                        for entry in entries:
-                            if not entry.name.endswith('.json'):
-                                continue
-                            info = entry.stat(follow_symlinks=False)
-                            if stat.S_ISREG(info.st_mode) and not is_name_surrogate_reparse(info):
-                                latest = max(latest, info.st_mtime_ns)
-            except FileNotFoundError:
-                return 0
-            except OSError:
-                return None
-            return latest
-
-        started = time.monotonic()
-        last_receipt = latest_receipt_mtime() if mounted else None
-        first_check = self._MOUNTED_HEALTH_CHECK_AFTER if mounted else self._UNMOUNTED_APPROVAL_CHECK_AFTER
-        recheck = self._MOUNTED_HEALTH_RECHECK_INTERVAL if mounted else self._UNMOUNTED_APPROVAL_RECHECK_INTERVAL
-        next_check = started + first_check
-        while True:
-            if cancelled():
-                stop_once()
-                return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-
-            now = time.monotonic()
-            heartbeat()
-            expired = now >= deadline
+        def check(expired: bool) -> tuple[dict | None, bool, bool]:
             result = check_result(expired=expired)
-            if result:
-                return result
-
             no_usable_file = last_signature is None or last_signature == blank_signature
-            check_due = no_usable_file and now >= next_check
-            if not expired and check_due and mounted:
-                receipt = latest_receipt_mtime()
-                if not stable_candidate and receipt is not None and last_receipt is not None and receipt > last_receipt:
-                    next_check = now + recheck
-                    check_due = False
-                last_receipt = receipt
-            if expired or check_due:
-                was_expired = expired
-                lock_timeout = 15.0 if was_expired else min(15.0, max(0.0, deadline - time.monotonic()))
-                state, other_tab, early = run_inspection(
-                    lock_timeout, visit_deadline=None if was_expired else deadline,
-                )
-                if early:
-                    return early
-                # A reply may have arrived while the UI was being inspected.
-                expired = time.monotonic() >= deadline
-                result = check_result(expired=expired)
-                if result:
-                    return result
-                if expired and not was_expired and not other_tab and (not state or state.get('error') == 'timed_out'):
-                    state, other_tab, early = run_inspection(15.0, visit_deadline=None)
-                    if early:
-                        return early
-                    result = check_result(expired=True)
-                    if result:
-                        return result
-                if expired and other_tab:
-                    if cancelled():
-                        stop_once()
-                        return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
-                    blocked = self._finish_if_blocked(session, other_tab, finish)
-                    return self._ensure_cancelled_stopped(active_entry, blocked)
+            return result, no_usable_file, file_missing
 
-                idle = state.get('ok') is not False and not state.get('error') and state.get('busy') is False
-                reply = str(state.get('last_reply') or '').strip()
-                reply_changed = bool(norm_base) and ' '.join(reply.split()) != norm_base
-                cur_rc = state.get('resp_count')
-                has_resp_counts = type(cur_rc) is int and type(baseline_resp_count) is int
-                count_grew = has_resp_counts and cur_rc > baseline_resp_count
-
-                action_count = state.get('response_action_count')
-                has_actions = bool(state.get('has_response_actions')) or (type(action_count) is int and action_count > 0)
-                has_int_counts = type(action_count) is int and type(baseline_response_action_count) is int
-                action_grew = has_int_counts and action_count > baseline_response_action_count
-
-                followup_changed = bool(reply)
-                if is_followup:
-                    if norm_base:
-                        followup_changed = reply_changed or count_grew or action_grew
-                    elif has_resp_counts or has_int_counts:
-                        followup_changed = count_grew or action_grew
-                    else:
-                        followup_changed = False
-
-                uia_ready = bool(reply) and idle and followup_changed and has_actions
-                # A virtualized action bar may keep the same count across turns.
-                candidate = reply if file_missing and uia_ready else ''
-                if candidate and candidate == stable_candidate:
-                    stable_hits += 1
-                else:
-                    stable_hits = 1 if candidate else 0
-                stable_candidate = candidate
-
-                if expired:
-                    followup_action_ok = (
-                        not is_followup
-                        or action_grew
-                        or (not has_int_counts and bool(norm_base or count_grew))
-                        or stable_hits >= 3
-                    )
-                    if uia_ready and followup_action_ok:
-                        return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated')))
-                    stop_once()
-                    if state.get('url'):
-                        self._sync_session_identity(session, conv_id=conv_id, conv_url=str(state['url']))
-                    return finish('timed_out', error_code='timed_out',
-                                  error_message=_format_timeout_message(timeout, session.get('conversation_url', '')))
-
-                if stable_hits >= (2 if action_grew or not has_int_counts else 3):
-                    return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated')))
-                next_check = time.monotonic() + (min(recheck, 10.0) if candidate else recheck)
-
-            combined_cancel.wait(max(0.0, min(self._DISK_POLL_INTERVAL, deadline - time.monotonic())))
+        return check
 
     def _finish_if_blocked(
         self, session: dict, res: dict, finish: Callable[..., dict], *, sync_identity: bool = True,
@@ -2376,3 +2093,400 @@ class GeminiDockService:
         if status == 'needs_approval':
             out['needs_approval'] = True
         return out
+
+
+class _DockTask:
+    """Per-call state shared by queueing, locked submission and finalization."""
+
+    def __init__(
+        self, service: GeminiDockService, task_id: str, cwd: Path, *, session_id: str, existing_session: dict | None,
+        model: str, explicit_model: str, timeout: float, cancel_event: threading.Event | None,
+    ):
+        self.service = service
+        self.task_id = task_id
+        self.session = dict(existing_session or {})
+        self.cwd = cwd
+        self.is_new_session = existing_session is None
+        self.model = model
+        self.explicit_model = explicit_model
+        self.timeout = timeout
+        self.deadline = time.monotonic() + timeout
+        self.task_cancel = threading.Event()
+        self.combined_cancel = _CombinedCancelEvent(self.task_cancel, cancel_event) if cancel_event is not None else self.task_cancel
+        self.prompt_path: Path | None = None
+        self.result_path: Path | None = None
+        self.borrow_seconds = None
+        self.finalized = False
+        self.created = False
+        self.submit_invoked = False
+        self.next_heartbeat = time.monotonic() + 15.0
+        known_conv_id = self.session.get('conversation_id') or _extract_conversation_id(
+            str(self.session.get('conversation_url') or '')
+        )
+        self.entry = {
+            'task_id': task_id,
+            'session_id': session_id,
+            'conversation_id': known_conv_id,
+            'status': 'queued',
+            'submitting': False,
+            'submitted': False,
+            'cancel_event': self.task_cancel,
+            'stop_dispatched': False,
+            'stop_in_progress': False,
+        }
+
+    def finish(self, status: str, **kwargs) -> dict:
+        if not self.created:
+            self.finalized = True
+            err_code = str(kwargs.get('error_code') or '')
+            err_msg = str(kwargs.get('error_message') or '')
+            reply_text = str(kwargs.get('reply_text') or '')
+            out = {
+                'ok': False,
+                'task_id': self.task_id,
+                'session_id': self.session['session_id'],
+                'conversation_id': str(self.session.get('conversation_id') or ''),
+                'conversation_url': str(self.session.get('conversation_url') or ''),
+                'model': self.model,
+                'mode': 'task',
+                'turns': int(self.session.get('turns') or 0),
+                'status': status,
+                'cwd': str(self.cwd),
+                'prompt_path': str(self.prompt_path) if self.prompt_path else '',
+                'result_path': str(self.result_path) if self.result_path else '',
+                'reply_source': '',
+                'summary': _summarize_reply(reply_text) if reply_text else err_msg,
+                'reply_text': reply_text,
+                'finished_at': utc_now(),
+            }
+            if err_code:
+                out['error_code'] = err_code
+            if err_msg:
+                out['error_message'] = err_msg
+            return out
+        result = self.service._finish_task(
+            task_id=self.task_id, session=self.session, status=status, model=self.model,
+            prompt_path=self.prompt_path, result_path=self.result_path, borrow_seconds=self.borrow_seconds,
+            task_cancel=self.combined_cancel, cwd=self.cwd, **kwargs,
+        )
+        self.finalized = True
+        return result
+
+    def cancelled(self) -> bool:
+        return self.combined_cancel.is_set() or self.service._is_task_cancelled_in_db(self.task_id)
+
+    def heartbeat(self) -> None:
+        now = time.monotonic()
+        if now >= self.next_heartbeat:
+            self.service._touch_task_heartbeat(self.task_id)
+            self.next_heartbeat = now + 15.0
+
+    def approval_dir_for(self, state: dict) -> Path | None:
+        if state.get('needs_approval') or state.get('status') == 'needs_approval':
+            with suppress(Exception):
+                if not self.service.driver.is_folder_mounted(self.cwd):
+                    return self.cwd
+        return None
+
+    def _register(self, on_task_created: Callable[[str], None] | None) -> None:
+        svc = self.service
+        with svc._state_lock:
+            svc.db.create_dock_task({
+                'task_id': self.task_id, 'session_id': self.session['session_id'], 'status': 'queued',
+                'owner_pid': os.getpid(), 'owner_token': svc._owner_token, 'heartbeat_at': utc_now(),
+                'cwd': str(self.cwd), 'model': self.model, 'mode': 'task',
+                'prompt_path': str(self.prompt_path) if self.prompt_path else '',
+                'result_path': str(self.result_path) if self.result_path else '',
+            })
+            self.created = True
+            svc._active_tasks[self.task_id] = self.entry
+        if on_task_created is not None:
+            with suppress(Exception):
+                on_task_created(self.task_id)
+
+    def run(self, outbound_text: str, pointer_text: str, on_task_created: Callable[[str], None] | None) -> dict:
+        svc = self.service
+        try:
+            self._register(on_task_created)
+            if self.prompt_path is None or self.combined_cancel.is_set():
+                return self.finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
+            return self._dispatch(outbound_text, pointer_text)
+        except Exception as exc:
+            with svc._state_lock:
+                should_stop = self.entry.get('submitted') and not self.finalized
+            if should_stop:
+                with suppress(Exception):
+                    svc._stop_once(self.entry)
+            if isinstance(exc, BusBusy) or (isinstance(exc, TimeoutError) and str(exc) == 'dispatch_lock_timeout'):
+                return self.finish('timed_out', error_code='dock_lock_timeout',
+                                   error_message='等待 Gemini Dock 解锁超时。')
+            if isinstance(exc, RuntimeError) and str(exc) == 'task_cancelled_while_queued':
+                return self.finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
+            return self.finish('failed', error_code='driver_exception', error_message=f'操作 Gemini Desktop 时出错。{exc}')
+        except BaseException as exc:
+            if not self.finalized:
+                self.task_cancel.set()
+                with svc._state_lock:
+                    should_stop = bool(
+                        self.entry.get('submitted')
+                        or (self.submit_invoked and self.entry.get('conversation_id'))
+                    )
+                if should_stop:
+                    with suppress(BaseException):
+                        svc._stop_once(self.entry)
+                with suppress(Exception):
+                    self.finish('interrupted', error_code='interrupted',
+                                error_message=f'任务因 {type(exc).__name__} 中断。')
+            raise
+        finally:
+            with svc._state_lock:
+                svc._active_tasks.pop(self.task_id, None)
+
+    def _dispatch(self, outbound_text: str, pointer_text: str) -> dict:
+        svc = self.service
+        lock_args = {'task_id': self.task_id, 'cancel_event': self.combined_cancel, 'heartbeat': self.heartbeat}
+        with (
+            svc._acquire_dispatch_lock(timeout=max(0.0, self.deadline - time.monotonic()), **lock_args),
+            svc._acquire_cross_process_lock(timeout=max(0.0, self.deadline - time.monotonic()), **lock_args),
+            ExitStack() as borrow,
+        ):
+            if time.monotonic() >= self.deadline:
+                raise TimeoutError('dispatch_lock_timeout')
+            if error := self._begin_dispatch():
+                return error
+            open_target = self.entry['conversation_id']
+            need_new_conv = self.is_new_session or (not open_target and int(self.session.get('turns') or 0) == 0)
+            if not need_new_conv and not open_target:
+                return self.finish('failed', error_code='missing_conversation_id',
+                                   error_message=f"会话 {self.session['session_id']} 缺少已保存的对话 ID，无法继续。")
+            # A legacy session without a saved directory has no verified folder for this turn.
+            if not need_new_conv and not str(self.session.get('cwd') or '').strip():
+                pointer_text = ''
+            self._update_session()
+            if error := self._ensure_ready(borrow):
+                return error
+            submit_res = self._submit(outbound_text, pointer_text, need_new_conv, open_target)
+            if error := self._check_submission(submit_res, open_target):
+                return error
+            self.borrow_seconds = submit_res.get('borrow_seconds')
+
+        # Both UI locks are now free, including for any targeted stop.
+        if self.cancelled():
+            svc._stop_once(self.entry)
+            return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
+        if submit_res.get('error') == 'timed_out':
+            svc._stop_once(self.entry)
+            return self.finish('timed_out', error_code='timed_out',
+                               error_message=_format_timeout_message(self.timeout, self.session.get('conversation_url', '')))
+        if _is_blocked_state(submit_res):
+            blocked = svc._finish_if_blocked(
+                self.session, submit_res, self.finish, approval_dir=self.approval_dir_for(submit_res),
+            )
+            if blocked:
+                return svc._ensure_cancelled_stopped(self.entry, blocked)
+        if submit_res.get('ok') is False:
+            svc._stop_once(self.entry)
+            return self._send_failed(submit_res)
+        raw_brc = submit_res.get('baseline_resp_count')
+        return svc._wait_for_result(
+            active_entry=self.entry, resolved_cwd=self.cwd, result_path=self.result_path, session=self.session,
+            timeout=self.timeout, deadline=self.deadline, heartbeat=self.heartbeat, is_followup=not need_new_conv,
+            baseline_reply=str(submit_res.get('baseline_reply') or ''),
+            baseline_resp_count=raw_brc if type(raw_brc) is int else None,
+            baseline_response_action_count=submit_res.get('baseline_response_action_count'),
+            combined_cancel=self.combined_cancel, cancelled=self.cancelled, finish=self.finish,
+            folder_bound=submit_res.get('folder_bound'),
+        )
+
+    def _begin_dispatch(self) -> dict | None:
+        svc = self.service
+        cur_session_id = self.session['session_id']
+        # A queued follow-up may have waited for an earlier submit to save its identity.
+        fresh_sess = svc.db.get_dock_session(cur_session_id)
+        if fresh_sess is not None:
+            self.session = fresh_sess
+        session = self.session
+        if self.cancelled():
+            return self.finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
+        saved = str(session.get('cwd') or '').strip()
+        if not self.is_new_session and saved and not _matches_session_cwd(saved, self.cwd):
+            return self.finish('failed', error_code='invalid_cwd', error_message='续聊的工作目录必须与已保存的会话目录一致。')
+        cur_conv_id = str(session.get('conversation_id') or _extract_conversation_id(session.get('conversation_url') or ''))
+        busy_task = svc._find_busy_session_task(
+            cur_session_id, cur_conv_id, exclude_task_id=self.task_id, include_queued=False,
+        )
+        if busy_task:
+            return self.finish('failed', error_code='session_busy',
+                               error_message=_session_busy_message(busy_task))
+
+        if not self.is_new_session and not self.explicit_model:
+            try:
+                self.model = normalize_dock_model(session.get('model'))
+            except ValueError:
+                self.model = DEFAULT_DOCK_MODEL
+        with svc._state_lock:
+            if not svc.db.update_dock_task(
+                self.task_id, expected_status='queued', status='running', model=self.model, mode='task',
+            ):
+                return self.finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
+            self.entry.update(status='running', conversation_id=cur_conv_id)
+
+        if self.cancelled():
+            return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
+
+        return None
+
+    def _update_session(self) -> None:
+        sess_upd = {'last_task_id': self.task_id, 'mode': 'task'}
+        if not self.session.get('cwd'):
+            sess_upd['cwd'] = str(self.cwd)
+        if not self.session.get('model') and not self.explicit_model:
+            sess_upd['model'] = self.model
+        self.service.db.update_dock_session(self.session['session_id'], **sess_upd)
+        self.session.update(sess_upd)
+
+    def _ensure_ready(self, borrow: ExitStack) -> dict | None:
+        svc = self.service
+        session, deadline, eff_timeout = self.session, self.deadline, self.timeout
+        # A running desktop stays cloaked through readiness and submission. A cold
+        # launch has no window yet and will acquire its cloak in fast_submit_task.
+        cloak = getattr(svc.driver, 'temporary_primary_cloak', None)
+        if callable(cloak):
+            cloak_kwargs = {}
+            if _fn_accepts_kwarg(cloak, 'lease_seconds'):
+                startup_s = float(getattr(svc.driver, 'startup_timeout', 60.0))
+                rem = max(0.0, deadline - time.monotonic())
+                cloak_kwargs['lease_seconds'] = max(90, min(3600, math.ceil(min(rem, startup_s + 120.0) + 60.0)))
+            if _fn_accepts_kwarg(cloak, 'deadline'):
+                cloak_kwargs['deadline'] = deadline
+            opened = borrow.enter_context(cloak(**cloak_kwargs))
+            if opened and opened.get('ok') is False and opened.get('error') != 'dock_not_running':
+                if opened.get('error') == 'timed_out':
+                    return self.finish(
+                        'timed_out', error_code='timed_out',
+                        error_message=opened.get('message') or _format_timeout_message(
+                            eff_timeout, session.get('conversation_url', ''),
+                        ),
+                    )
+                return self.finish('failed', error_code=opened.get('error') or 'cloak_failed',
+                                   error_message=opened.get('message') or '无法进入后台操作模式。')
+        started = svc._ensure_driver_running(visible=False, cancel_event=self.combined_cancel, deadline=deadline)
+        if started.get('cancelled') or started.get('error') == 'cancelled' or self.cancelled():
+            return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
+        if started.get('error') == 'timed_out':
+            return self.finish('timed_out', error_code='timed_out',
+                               error_message=started.get('message') or _format_timeout_message(eff_timeout))
+        blocked = svc._finish_if_blocked(
+            session, started, self.finish, sync_identity=False, approval_dir=self.approval_dir_for(started),
+        )
+        if blocked:
+            return blocked
+        if started.get('ok') is False or started.get('alive') is False:
+            return self.finish(
+                'failed',
+                error_code=started.get('error') or started.get('error_code') or 'dock_start_failed',
+                error_message=started.get('message') or started.get('error_message') or '无法启动 Gemini Desktop。',
+            )
+        if self.cancelled():
+            return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
+        self.heartbeat()
+        if time.monotonic() >= deadline:
+            return self.finish('timed_out', error_code='timed_out',
+                               error_message=_format_timeout_message(eff_timeout, session.get('conversation_url', '')))
+        return None
+
+    def _submit_arguments(self, submit_fn: Callable, outbound_text: str, pointer_text: str) -> tuple[str, dict]:
+        submit_kwargs = {}
+        if _fn_accepts_kwarg(submit_fn, 'cwd'):
+            submit_kwargs['cwd'] = str(self.cwd)
+        if _fn_accepts_kwarg(submit_fn, 'cancel_event'):
+            submit_kwargs['cancel_event'] = self.combined_cancel
+        if _fn_accepts_kwarg(submit_fn, 'deadline'):
+            submit_kwargs['deadline'] = self.deadline
+        if pointer_text:
+            if _fn_accepts_kwarg(submit_fn, 'pointer_text'):
+                submit_kwargs['pointer_text'] = pointer_text
+            else:
+                # Legacy drivers only accept one message. Probe under both dispatch locks.
+                with suppress(Exception):
+                    if self.service.driver.is_folder_mounted(self.cwd):
+                        outbound_text = pointer_text
+        return outbound_text, submit_kwargs
+
+    def _submit(self, outbound_text: str, pointer_text: str, need_new_conv: bool, open_target: str) -> dict:
+        svc = self.service
+        submit_fn = svc.driver.fast_submit_task
+        outbound_text, submit_kwargs = self._submit_arguments(submit_fn, outbound_text, pointer_text)
+        with svc._state_lock:
+            if self.cancelled():
+                return {'ok': False, 'error': 'cancelled'}
+            self.entry['submitting'] = True
+        was_submitted = stoppable = False
+        self.submit_invoked = True
+        try:
+            res = submit_fn(
+                outbound_text, new_conversation=need_new_conv,
+                conversation_id='' if need_new_conv else open_target,
+                model=self.model, return_to_original=True, **submit_kwargs,
+            )
+            res = dict(res) if isinstance(res, dict) else {}
+            conv_id = str(res.get('conversation_id') or _extract_conversation_id(str(res.get('url') or '')))
+            if not need_new_conv and not conv_id and (res.get('ok') or res.get('submitted')):
+                conv_id = open_target
+            res['conversation_id'] = conv_id
+            valid_id = bool(conv_id and (not open_target or _same_conv_id(conv_id, open_target)))
+            # Send can succeed before a new chat exposes its conversation ID.
+            interrupted = res.get('cancelled') or res.get('error') in ('cancelled', 'timed_out')
+            was_submitted = res.get('submitted') is True or (
+                valid_id and (res.get('ok') or (interrupted and res.get('submitted', True)))
+            )
+            stoppable = valid_id and was_submitted
+            self.submit_invoked = False
+            return res
+        finally:
+            with svc._stop_condition:
+                self.entry['submitting'] = False
+                if was_submitted:
+                    self.entry['submitted'] = True
+                if stoppable:
+                    self.entry['conversation_id'] = conv_id
+                svc._stop_condition.notify_all()
+
+    def _send_failed(self, res: dict) -> dict:
+        return self.finish(
+            'failed', error_code=res.get('error') or res.get('error_code') or 'send_failed',
+            error_message=res.get('message') or res.get('error_message') or '无法提交 Gemini 任务。',
+        )
+
+    def _check_submission(self, res: dict, open_target: str) -> dict | None:
+        svc = self.service
+        conv_id = res.get('conversation_id', '')
+        stoppable = self.entry['submitted'] and conv_id and _same_conv_id(conv_id, self.entry['conversation_id'])
+        if res.get('cancelled') or res.get('error') == 'cancelled' or (stoppable and self.cancelled()):
+            if not stoppable:
+                return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
+            self.task_cancel.set()
+        elif res.get('error') == 'timed_out':
+            if not stoppable:
+                return self.finish('timed_out', error_code='timed_out',
+                                   error_message=_format_timeout_message(self.timeout, self.session.get('conversation_url', '')))
+        elif not stoppable:
+            blocked = svc._finish_if_blocked(self.session, res, self.finish, approval_dir=self.approval_dir_for(res))
+            if blocked:
+                return blocked
+            if res.get('ok') is False:
+                return self._send_failed(res)
+        if not conv_id:
+            return self.finish('failed', error_code='missing_conversation_id',
+                               error_message='提交任务后未获取到对话 ID。')
+        if open_target and not _same_conv_id(conv_id, open_target):
+            return self.finish('failed', error_code='conversation_switch_mismatch',
+                               error_message='实际提交的对话与目标对话不一致。')
+        if res.get('error') != 'window_blocked_by_approval':
+            svc._sync_session_identity(self.session, conv_id=conv_id, conv_url=str(res.get('url') or ''))
+        if (self.explicit_model and self.session.get('model') != self.explicit_model
+                and res.get('ok') is not False and res.get('error') != 'timed_out'
+                and not _is_blocked_state(res) and not self.cancelled()):
+            svc.db.update_dock_session(self.session['session_id'], model=self.explicit_model)
+            self.session['model'] = self.explicit_model
+        return None

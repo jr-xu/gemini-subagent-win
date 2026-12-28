@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 import io
 import json
@@ -379,6 +379,110 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertEqual(result['status'], 'timed_out', result)
                 self.assertEqual(visits, expected)
 
+    def test_new_chat_without_binding_checks_approval_early_even_if_mounted(self):
+        clock = PollClock(self)
+        self.svc._DISK_POLL_INTERVAL = 5
+        self.driver.next_fast_submit_result = {'ok': True, 'conversation_id': 'new999', 'folder_bound': False}
+        visits = []
+        start = clock.now
+
+        def inspect(*args, **kwargs):
+            visits.append(clock.now - start)
+            if len(visits) == 1:
+                return {'ok': True, 'busy': True}
+            return {'ok': False, 'needs_approval': True}
+
+        with mock.patch.object(self.driver, 'inspect_conversation', side_effect=inspect):
+            result = self.svc.run_task('wait', cwd=str(self.proj), timeout=100, cancel_event=threading.Event())
+        self.assertEqual(visits, [15, 40])
+        self.assertEqual(result['status'], 'needs_approval')
+        self.assertIn(str(self.proj), result['error_message'])
+
+    def test_receipt_scan_tolerates_disappearing_entries_and_uppercase_extension(self):
+        channel = self.proj / cfg_mod.CHANNEL_SUBDIR
+        out = channel / 'out'
+        channel.mkdir()
+        self.assertEqual(dock_mod._latest_receipt_mtime(channel), 0)
+        out.mkdir()
+        receipt = out / 'done.JSON'
+        receipt.write_text('{}', encoding='utf-8')
+        expected = receipt.stat().st_mtime_ns
+        self.assertEqual(dock_mod._latest_receipt_mtime(channel), expected)
+
+        def entry(name, exc=None):
+            item = mock.Mock()
+            item.name = name
+            item.stat.side_effect = exc
+            item.stat.return_value = receipt.stat()
+            return item
+
+        entries = [entry('deleted.json', FileNotFoundError()), entry('locked.json', PermissionError()), entry('done.JSON')]
+        with mock.patch.object(dock_mod.os, 'scandir') as scan:
+            scan.return_value.__enter__.return_value = entries
+            self.assertEqual(dock_mod._latest_receipt_mtime(channel), expected)
+            entries[-1].stat.assert_called_once_with(follow_symlinks=False)
+            scan.side_effect = OSError('unavailable')
+            self.assertIsNone(dock_mod._latest_receipt_mtime(channel))
+
+    def test_receipt_deferral_has_freshness_limit_and_cannot_starve_inspections(self):
+        clock = PollClock(self)
+        self.svc._DISK_POLL_INTERVAL = 5
+        self.driver.on_fast_submit = None
+        wall = time.time_ns()
+        for age, expected in ((0, [165, 345, 360]), (65, [75, 165, 255, 345, 360])):
+            visits = []
+            start = clock.now
+
+            def receipt(channel):
+                # A sibling task writes a newer receipt before every check.
+                return wall - age * 1_000_000_000 + int(clock.now - start)
+
+            def inspect(*args, **kwargs):
+                visits.append(clock.now - start)
+                return {'ok': True, 'busy': True}
+
+            with (
+                self.subTest(age=age),
+                mock.patch.object(dock_mod, '_latest_receipt_mtime', side_effect=receipt),
+                mock.patch.object(self.driver, 'inspect_conversation', side_effect=inspect),
+            ):
+                result = self.svc.run_task('wait', cwd=str(self.proj), timeout=360, cancel_event=threading.Event())
+                self.assertEqual(result['status'], 'timed_out', result)
+                self.assertEqual(visits, expected)
+
+    def test_receipt_scan_failure_preserves_baseline_and_visits_refresh_it(self):
+        clock = PollClock(self)
+        self.svc._DISK_POLL_INTERVAL = 5
+        self.driver.on_fast_submit = None
+        wall = time.time_ns()
+        for unavailable, expected in ((True, [75, 180]), (False, [75, 165, 180])):
+            visits = []
+            start = clock.now
+
+            def receipt(channel):
+                if clock.now == start:
+                    return wall
+                if clock.now == start + 75:
+                    if unavailable:
+                        return None
+                    if not visits:
+                        return wall
+                # This receipt is new only if the scan failed during the previous visit.
+                return wall + 1
+
+            def inspect(*args, **kwargs):
+                visits.append(clock.now - start)
+                return {'ok': True, 'busy': True}
+
+            with (
+                self.subTest(unavailable=unavailable),
+                mock.patch.object(dock_mod, '_latest_receipt_mtime', side_effect=receipt),
+                mock.patch.object(self.driver, 'inspect_conversation', side_effect=inspect),
+            ):
+                result = self.svc.run_task('wait', cwd=str(self.proj), timeout=180, cancel_event=threading.Event())
+                self.assertEqual(result['status'], 'timed_out', result)
+                self.assertEqual(visits, expected)
+
     def test_boolean_action_fallback_finishes_before_timeout_and_yields_to_disk(self):
         for write_result in (False, True):
             elapsed = 0
@@ -549,6 +653,55 @@ class TestDockService(IsolatedBusTestCase):
                     child.kill()
                     child.wait(timeout=3)
 
+    def test_worker_start_lock_observes_cancellation_and_deadline(self):
+        cancel = threading.Event()
+        with (
+            mock.patch.object(dock_mod, '_WORKER_START_LOCK') as lock,
+            mock.patch.object(dock_mod, 'worker_is_alive') as probe,
+        ):
+            def contend(*, timeout):
+                self.assertLessEqual(timeout, 0.05)
+                cancel.set()
+                return False
+
+            lock.acquire.side_effect = contend
+            self.assertEqual(dock_mod.ensure_bus_worker_running(cancel_event=cancel), (False, 'cancelled'))
+            lock.acquire.assert_called_once()
+            lock.release.assert_not_called()
+            self.assertEqual(dock_mod.ensure_bus_worker_running(deadline=time.monotonic()), (False, 'timed_out'))
+            probe.assert_not_called()
+
+    def test_worker_readiness_poll_observes_cancellation_and_deadline(self):
+        clock = PollClock(self)
+        with mock.patch.object(dock_mod, 'worker_is_alive', return_value=(True, {})) as probe:
+            deadline = clock.now + 0.05
+            cancel = dock_mod._CombinedCancelEvent(threading.Event(), None)
+            self.assertEqual(dock_mod.ensure_bus_worker_running(cancel_event=cancel, deadline=deadline),
+                             (False, 'timed_out'))
+            self.assertEqual(clock.now, deadline)
+            probe.assert_called_once()
+            event = threading.Event()
+            with mock.patch.object(event, 'wait', side_effect=lambda _: event.set() or True) as wait:
+                self.assertEqual(dock_mod.ensure_bus_worker_running(cancel_event=event), (False, 'cancelled'))
+                wait.assert_called_once()
+            self.assertFalse(dock_mod._WORKER_START_LOCK.locked())
+
+    def test_worker_start_uses_task_budget_and_maps_interruption(self):
+        clock = PollClock(self)
+        svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver)
+        for code in ('cancelled', 'timed_out'):
+            event = threading.Event()
+            with (
+                self.subTest(code=code),
+                mock.patch.object(dock_mod, 'ensure_bus_worker_running', return_value=(False, code)) as start,
+            ):
+                result = svc.run_task('wait', cwd=str(self.proj), timeout=2, cancel_event=event)
+                self.assertEqual((result['status'], result['error_code']), (code, code))
+                self.assertEqual(start.call_args.kwargs['deadline'], clock.now + 2)
+                event.set()
+                self.assertTrue(start.call_args.kwargs['cancel_event'].is_set())
+        self.assertFalse(self.driver.calls)
+
     def test_f56_bus_worker_start_failure_paths(self):
         entry = self.app / 'gemini_bus/run.py'
 
@@ -708,6 +861,86 @@ class TestDockService(IsolatedBusTestCase):
                     self.assertEqual(text, dock_mod._render_inline_bus_message(
                         self.proj, prompt_path, result_path, prompt,
                     ))
+
+    def test_large_prompt_waits_for_locked_driver_and_preserves_inline_fallback(self):
+        PollClock(self)
+        prompt = 'x' * 6001 + 'TAIL'
+        created = []
+        probes = []
+        svc = dock_mod.GeminiDockService(db=self.db, cfg=self.cfg)
+        original = self.driver.fast_submit_task
+
+        def create(**kwargs):
+            probes.append((len(created), svc._dispatch_lock.locked()))
+            return self.driver
+
+        def submit(text, *, pointer_text='', **kwargs):
+            self.assertTrue(svc._dispatch_lock.locked())
+            self.assertTrue(text.endswith(prompt))
+            self.assertIn('view_file', pointer_text)
+            self.assertNotIn('TAIL', pointer_text)
+            return original(text, **kwargs)
+
+        with (
+            mock.patch.object(dock_mod, '_create_default_driver', side_effect=create),
+            mock.patch.object(self.driver, 'fast_submit_task', submit),
+        ):
+            first = svc.run_task(prompt, cwd=str(self.proj), cancel_event=threading.Event(), on_task_created=created.append)
+            self.assertTrue(first['ok'], first)
+            self.assertEqual(probes, [(1, True)])
+            follow = svc.run_task(prompt, cwd=str(self.proj).swapcase(), session_id=first['session_id'],
+                                  cancel_event=threading.Event())
+            self.assertTrue(follow['ok'], follow)
+        other = self.proj / 'another'
+        other.mkdir()
+        rejected = svc.run_task(prompt, cwd=str(other), session_id=first['session_id'])
+        self.assertEqual(rejected['error_code'], 'invalid_cwd')
+        self.assertFalse((other / cfg_mod.CHANNEL_SUBDIR).exists())
+        self.assertEqual(len(self.driver.fast_submits), 2)
+
+    def test_followup_confirmed_at_deadline_restores_settings_before_file_completion(self):
+        clock = PollClock(self)
+        driver = uia_mod.GeminiDockDriver()
+        service = dock_mod.GeminiDockService(db=self.db, driver=driver, cfg=self.cfg)
+        self.db.create_dock_session({'session_id': 'saved', 'conversation_id': 'conv123', 'cwd': str(self.proj)})
+        original = {
+            'ok': True, 'has_doc': True, 'has_quill': True, 'conversation_id': 'conv123',
+            'url': 'https://gemini.google.com/app/conv123', 'ui_mode': 'chat', 'current_model': 'auto',
+            'busy': False, 'last_reply': 'same', 'resp_count': 1, 'response_action_count': 1,
+        }
+        task = dict(original, ui_mode='task', current_model='neon')
+        created = []
+        sent = False
+        restored = []
+
+        def helper(action, *args, **kwargs):
+            nonlocal sent
+            if action == 'inspect':
+                return original
+            if action == 'send':
+                sent = True
+                return task
+            if action == 'poll' and sent:
+                clock.wait(1)
+                result_path = self.db.get_dock_task(created[0])['result_path']
+                Path(result_path).write_text('on time', encoding='utf-8')
+                return dict(task, response_action_count=2)
+            if sent:
+                restored.append((action, args[0], kwargs['timeout']))
+                return dict(original, current_model='neon') if action == 'set_mode' else original
+            return task if action != 'set_mode' else dict(original, ui_mode='task')
+
+        with (
+            mock.patch.object(uia_mod, 'time', dock_mod.time),
+            mock.patch.object(driver, 'ensure_running', return_value={'ok': True}),
+            mock.patch.object(driver, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(driver, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(driver, '_run_helper', side_effect=helper),
+        ):
+            result = service.followup('saved', 'continue', timeout=1, cancel_event=threading.Event(),
+                                      on_task_created=created.append)
+        self.assertEqual(result.get('reply_text'), 'on time', result)
+        self.assertEqual(restored, [('set_mode', 'chat', 4.0), ('set_model', 'auto', 4.0)])
 
     def test_login_approval_and_failed_submission(self):
         for status in ('needs_login', 'needs_approval'):

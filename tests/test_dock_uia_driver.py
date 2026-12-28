@@ -1077,52 +1077,99 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertIn('spawn denied', launch_res['message'])
 
     def test_fast_submit_binds_mounted_folder_only_on_new_chat(self):
-        bare = self._doc(url='https://gemini.google.com/app')
-        sent = {'ok': True, 'invoked': True, 'url': 'https://gemini.google.com/app/new999', 'conversation_id': 'new999'}
-        # 1. Mounted cwd on new_conversation=True calls set_folder and refreshes pre_poll when newly bound
+        bare = self._doc()
+        sent = self._doc('new999')
+        self.assertTrue(self.drv._clean_composer(bare))
+        self.assertFalse(self.drv._clean_composer(dict(bare, has_folder_selection=True)))
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
+        for mounted, selection, expected, bound in (
+            (True, {'ok': True, 'bound': True, 'already_selected': False}, 'pointer', True),
+            (True, {'ok': True, 'bound': True, 'already_selected': True}, 'pointer', True),
+            (True, {'ok': True, 'bound': False, 'reason': 'folder_chip_not_found'}, 'inline', False),
+            (False, None, 'inline', False),
+        ):
+            steps = [('inspect', bare)]
+            if selection:
+                steps.append(('set_folder', selection))
+            if bound and not selection['already_selected']:
+                steps.append(('poll', bare))
+            steps.extend([('send', sent), ('new_chat', bare)])
+            with (
+                self.subTest(selection=selection),
+                mock.patch.object(self.drv, 'is_folder_mounted', return_value=mounted),
+                mock.patch.object(self.drv, '_run_helper', side_effect=[state for _, state in steps]) as run,
+            ):
+                result = self.drv.fast_submit_task('inline', pointer_text='pointer', cwd=self.app)
+                self.assertTrue(result['ok'], result)
+                self.assertIs(result['folder_bound'], bound)
+                self.assertEqual([c.args[0] for c in run.call_args_list], [name for name, _ in steps])
+                self.assertEqual(run.call_args_list[-2].kwargs['stdin_text'], expected)
+                if mounted:
+                    self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(str(self.app)))
+
+        for mounted in (True, False):
+            before = self._doc('conv123', last_reply='unchanged', response_action_count=2)
+            after = dict(before, response_action_count=3)
+            with (
+                self.subTest(followup=True, mounted=mounted),
+                mock.patch.object(self.drv, 'is_folder_mounted', return_value=mounted),
+                mock.patch.object(self.drv, '_run_helper', side_effect=[before, before, before, after]) as run,
+            ):
+                result = self.drv.fast_submit_task(
+                    'inline', new_conversation=False, conversation_id='conv123', pointer_text='pointer', cwd=self.app,
+                )
+                self.assertTrue(result['ok'], result)
+                self.assertEqual(result['baseline_response_action_count'], 2)
+                self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'poll', 'send', 'poll'])
+                self.assertEqual(run.call_args_list[2].kwargs['stdin_text'], 'pointer' if mounted else 'inline')
+
+    def test_folder_errors_abort_before_send(self):
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
+        self.enterContext(mock.patch.object(self.drv, 'is_folder_mounted', return_value=True))
+        for code in ('no_main_doc', 'invalid_cwd', 'uia_empty_output', 'uia_invalid_json', 'uia_unhandled_exception',
+                     'dock_busy', 'user_draft_present', 'needs_login', 'needs_approval', 'uia_timeout', 'timed_out'):
+            failure = {'ok': False, 'error': code, 'input_draft_len': 5}
+            with (
+                self.subTest(code=code),
+                mock.patch.object(self.drv, '_run_helper', side_effect=[self._doc(), failure]) as run,
+            ):
+                result = self.drv.fast_submit_task('inline', pointer_text='pointer', cwd=self.app)
+                self.assertFalse(result['ok'])
+                self.assertFalse(result['submitted'])
+                self.assertEqual(result['error'], code)
+                self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder'])
+                if code == 'user_draft_present':
+                    self.assertEqual(result['input_draft_len'], 5)
+
+    def test_aborted_folder_change_clears_bare_composer(self):
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
+        self.enterContext(mock.patch.object(self.drv, 'is_folder_mounted', return_value=True))
+        for selection in ({'ok': True, 'bound': True},
+                          {'ok': True, 'bound': False, 'reason': 'folder_select_unconfirmed'}):
+            with (
+                self.subTest(selection=selection),
+                mock.patch.object(self.drv, '_run_helper', side_effect=[self._doc(), selection, self._doc()]) as run,
+                mock.patch.object(self.drv, '_poll_before_send', return_value={'ok': False, 'error': 'timed_out'}),
+                mock.patch.object(self.drv, '_restore_after_borrow', wraps=self.drv._restore_after_borrow) as restore,
+            ):
+                result = self.drv.fast_submit_task('inline', cwd=self.app)
+                self.assertEqual(result['error'], 'timed_out')
+                self.assertTrue(restore.call_args.kwargs['restore_navigation'])
+                self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder', 'new_chat'])
+
+    def test_expired_borrow_restores_mode_and_model_with_shared_grace(self):
         with (
-            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
-            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
-            mock.patch.object(self.drv, 'is_folder_mounted', return_value=True),
+            mock.patch.object(uia_mod.time, 'monotonic', return_value=12.0),
             mock.patch.object(self.drv, '_run_helper', side_effect=[
-                bare,
-                {'ok': True, 'bound': True, 'already_selected': False, 'folder_path': r'e:\work\proj'},
-                bare,
-                sent,
-                bare,
+                self._doc(), self._doc(ui_mode='chat'), self._doc(ui_mode='chat', current_model='auto'),
             ]) as run,
         ):
-            r1 = self.drv.fast_submit_task('hello', new_conversation=True, cwd=r'E:\Work\Proj')
-        self.assertTrue(r1['ok'], r1)
-        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder', 'poll', 'send', 'new_chat'])
-        self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(r'E:\Work\Proj'))
-
-        # 2. Unmounted cwd skips set_folder completely
-        with (
-            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
-            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
-            mock.patch.object(self.drv, 'is_folder_mounted', return_value=False),
-            mock.patch.object(self.drv, '_run_helper', side_effect=[bare, sent, bare]) as run,
-        ):
-            r2 = self.drv.fast_submit_task('hello', new_conversation=True, cwd=r'E:\Unmounted')
-        self.assertTrue(r2['ok'], r2)
-        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'send', 'new_chat'])
-
-        # 3. Draft or approval reported by set_folder aborts cleanly without sending
-        with (
-            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
-            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
-            mock.patch.object(self.drv, 'is_folder_mounted', return_value=True),
-            mock.patch.object(self.drv, '_run_helper', side_effect=[
-                bare,
-                {'ok': False, 'error': 'user_draft_present', 'input_draft_len': 5},
-            ]) as run,
-        ):
-            r3 = self.drv.fast_submit_task('hello', new_conversation=True, cwd=r'E:\Work\Proj')
-        self.assertFalse(r3['ok'])
-        self.assertEqual(r3['error'], 'user_draft_present')
-        self.assertEqual(r3['input_draft_len'], 5)
-        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder'])
+            self.drv._restore_after_borrow(['42'], '', 'chat', orig_model='auto', deadline=10.0)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['new_chat', 'set_mode', 'set_model'])
+        self.assertEqual([c.kwargs['timeout'] for c in run.call_args_list], [3.0, 4.0, 4.0])
 
 
 class TestDockUiaDriverCompiled(CompiledHelperCase):
