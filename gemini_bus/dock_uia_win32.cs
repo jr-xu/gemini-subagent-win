@@ -79,6 +79,8 @@ partial class GeminiDockUiaHelper {
     [DllImport("user32.dll")]
     static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")]
+    static extern bool RedrawWindow(IntPtr hWnd, IntPtr updateRect, IntPtr updateRegion, uint flags);
+    [DllImport("user32.dll")]
     static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")]
     static extern IntPtr GetForegroundWindow();
@@ -180,7 +182,9 @@ partial class GeminiDockUiaHelper {
     const uint SWP_NOMOVE = 0x0002;
     const uint SWP_NOACTIVATE = 0x0010;
     const uint SWP_FRAMECHANGED = 0x0020;
+    const uint SWP_SHOWWINDOW = 0x0040;
     const uint SWP_NOOWNERZORDER = 0x0200;
+    const uint RDW_INVALIDATE = 0x0001, RDW_ALLCHILDREN = 0x0080, RDW_FRAME = 0x0400;
     const uint WM_GETOBJECT = 0x003D;
     const uint WM_KEYDOWN = 0x0100;
     const uint WM_KEYUP = 0x0101;
@@ -913,6 +917,7 @@ partial class GeminiDockUiaHelper {
             res["orig_ex_style"] = origEx;
             res["prev_fg"] = prevFg.ToInt64();
             res["was_iconic"] = wasIconicNow;
+            res["iconic"] = wasIconicNow;
             res["was_visible"] = wasVisible;
             res["was_topmost"] = wasTopmostNow;
             res["restore_maximized"] = restoreMaxNow;
@@ -942,9 +947,16 @@ partial class GeminiDockUiaHelper {
                 res["error"] = "cloak_failed";
                 return res;
             }
-            if (wasIconicNow || !wasVisible) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            bool wake = wasIconicNow || !wasVisible;
+            if (wake) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             // Keep 100% invisible click-through primary window un-occluded so Chromium BeginMainFrame / Angular Router stays live.
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            uint wakeFlags = wake && (IsIconic(hwnd) || !IsWindowVisible(hwnd)) ? SWP_SHOWWINDOW : 0;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags | wakeFlags);
+            if (wake) {
+                // Chromium can stay suspended even when the window no longer reports as iconic.
+                RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                res["iconic"] = IsIconic(hwnd);
+            }
             res["ok"] = true;
             res["cloaked"] = true;
             long finalEx;

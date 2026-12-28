@@ -165,6 +165,100 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(result['error'], 'startup_timeout')
 
+    def test_shell_readiness_requires_gemini_login_and_new_chat_outside_app(self):
+        base = 'https://gemini.google.com'
+        shell = self._doc(has_quill=False, logged_in=True, controls_summary={'has_new_chat': True})
+        ready = self._doc(logged_in=True, controls_summary={'has_new_chat': True})
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(uia_mod, '_wait_or_cancel', return_value=False))
+        for path in ('/usage', '/u/2/settings', '/gems', '/mystuff', '/apparel'):
+            state = dict(shell, url=base + path + '?private=1#section')
+            with self.subTest(path=path), mock.patch.object(self.drv, '_run_helper', side_effect=[state]):
+                result = self.drv.ensure_running()
+                self.assertTrue(result['ok'] and result['logged_in'], result)
+                self.assertEqual(result['url'], base + path)
+        for fields in (
+            {'url': base + '/app'}, {'url': base + '/u/2/app/abc123'}, {'url': base + '/APP/settings'},
+            {'url': base + '/u/2/signin'}, {'url': 'https://other.test/usage'},
+            {'url': 'https://user@gemini.google.com/usage'}, {'url': base + ':444/usage'},
+            {'url': base + '/usage', 'logged_in': False}, {'url': base + '/usage', 'controls_summary': {}},
+        ):
+            with self.subTest(fields=fields), mock.patch.object(
+                self.drv, '_run_helper', side_effect=[dict(shell, **fields), ready],
+            ) as run:
+                self.assertTrue(self.drv.ensure_running()['ok'])
+                self.assertEqual(run.call_count, 2)
+
+    def test_failed_shell_navigation_preserves_same_route_only(self):
+        base = 'https://gemini.google.com/u/1'
+        initial = self._doc(url=base + '/usage?before=1', has_quill=False, logged_in=True,
+                            controls_summary={'has_new_chat': True})
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
+        self.enterContext(mock.patch.object(self.drv, '_inspect_before_borrow', return_value=initial))
+        for invoke, method, error in (
+            (lambda: self.drv.fast_submit_task('test'), '_new_chat', 'new_chat_not_found'),
+            (lambda: self.drv.inspect_conversation('target01'), '_open_conversation', 'conversation_not_found'),
+        ):
+            for path, clicked, restore_expected in (
+                ('/usage#after', False, False), ('/usage/', True, False),
+                ('/settings', False, True), ('/app/other01', True, True),
+            ):
+                failure = dict(ok=False, error=error, url=base + path, clicked=clicked)
+                with (
+                    self.subTest(method=method, path=path),
+                    mock.patch.object(self.drv, method, return_value=failure) as navigate,
+                    mock.patch.object(self.drv, '_restore_after_borrow') as restore,
+                ):
+                    self.assertEqual(invoke()['error'], error)
+                    navigate.assert_called_once()
+                    self.assertIs(restore.called, restore_expected)
+
+    def test_stalled_wake_uses_elapsed_time_and_sanitized_diagnostics(self):
+        minimized = dict(ok=True, iconic=True, has_doc=False)
+        empty = dict(edits=0, hyperlinks=0, has_account=False, has_new_chat=False)
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        for iconic, summary, elapsed in (
+            (True, {}, 15), (False, empty, 15), (False, {}, 60), (False, {'edits': 0}, 60),
+            (False, dict(empty, has_account=True), 60), (False, dict(empty, hyperlinks=1), 60),
+        ):
+            state = self._doc(has_quill=False, iconic=iconic, controls_summary=dict(summary, draft='private'))
+            with (
+                self.subTest(iconic=iconic, summary=summary),
+                mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+                mock.patch.object(self.drv, '_run_helper', side_effect=[minimized] + [state] * 120),
+                mock.patch.object(uia_mod, 'time') as clock,
+            ):
+                clock.monotonic.side_effect = lambda: clock.sleep.call_count * 0.5
+                result = self.drv.ensure_running()
+            self.assertEqual(clock.sleep.call_count * 0.5, elapsed)
+            self.assertEqual(result['error'], 'startup_timeout')
+            self.assertIs(result['iconic'], iconic)
+            self.assertTrue(result['has_doc'])
+            self.assertFalse(result['has_quill'])
+            self.assertEqual(result['controls_summary'], summary)
+            self.assertIn('挂起' if elapsed == 15 else '对话页面', result['message'])
+
+    def test_outer_cloak_stall_resets_on_progress_and_releases_after_timeout(self):
+        empty = self._doc(has_quill=False, controls_summary={'edits': 0, 'hyperlinks': 0})
+        progress = self._doc(has_quill=False, controls_summary={'edits': 1, 'hyperlinks': 0})
+        begin = dict(ok=True, cloaked=True, was_iconic=True, iconic=False, hwnd=123)
+        states = [begin] + [empty] * 20 + [progress] + [empty] * 31 + [dict(ok=True, restored=True)]
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, '_spawn_cloak_watchdog', return_value=True),
+            mock.patch.object(self.drv, '_run_helper', side_effect=states) as run,
+            mock.patch.object(uia_mod, 'time') as clock,
+        ):
+            clock.monotonic.side_effect = lambda: clock.sleep.call_count * 0.5
+            with self.drv.temporary_primary_cloak():
+                result = self.drv.ensure_running(deadline=45.0)
+                self.assertTrue(self.drv.is_primary_cloaked)
+        self.assertEqual(result['error'], 'startup_timeout')
+        self.assertEqual(clock.sleep.call_count, 51)
+        self.assertEqual(run.call_args.args[:2], ('primary_cloak', 'end'))
+        self.assertFalse(self.drv.is_primary_cloaked)
+
     def test_a4_01_ensure_running_real_cloak_lifo_pid_cache_and_already_foreground(self):
         # A4-01: Exercise ensure_running with REAL temporary_primary_cloak (no nullcontext mock).
         drv = uia_mod.GeminiDockDriver(state_dir=self.state, startup_timeout=5)
@@ -303,6 +397,24 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             self.assertEqual(drv.list_mounted_folders(), [unc, folder])
             self.assertTrue(drv.is_folder_mounted(unc + r'\src'))
             self.assertFalse(drv.is_folder_mounted(unc + '-other'))
+
+    def test_mounted_hashed_hint_matches_plain_key_and_falls_back_safely(self):
+        email = 'Active@Example.test'
+        wanted, active, legacy, other = (str(self.tmp / name) for name in ('wanted', 'active', 'legacy', 'other'))
+        accounts = {email: {'mounted': [wanted]}, 'other': {'mounted': [other]}}
+        data = {'accounts': accounts, 'mounted': [legacy]}
+        with mock.patch.object(uia_mod, 'load_json', return_value=data):
+            for name in (email, email.casefold()):
+                data['activeAccount'] = hashlib.sha256(name.encode('utf-8')).hexdigest()
+                self.assertEqual(self.drv.list_mounted_folders(), [wanted])
+            data['activeAccount'] = 'unmatched'
+            for marker in ('active', 'isActive'):
+                accounts['selected'] = {marker: True, 'mounted': [active]}
+                self.assertEqual(self.drv.list_mounted_folders(), [active])
+            del accounts['selected']
+            self.assertEqual(self.drv.list_mounted_folders(), [legacy])
+            del data['mounted']
+            self.assertEqual(self.drv.list_mounted_folders(), [])
 
     def test_f03_cloak_persists_lease_retries_and_clears_only_on_restore(self):
         prim = self.drv
@@ -1160,6 +1272,21 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 self.assertTrue(restore.call_args.kwargs['restore_navigation'])
                 self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder', 'new_chat'])
 
+    def test_near_deadline_cleanup_gives_navigation_and_settings_minimum_grace(self):
+        for conv, command in (('', 'new_chat'), ('original01', 'open_conv')):
+            with (
+                self.subTest(conv=conv),
+                mock.patch.object(uia_mod.time, 'monotonic', return_value=12.0),
+                mock.patch.object(self.drv, '_run_helper', return_value=self._doc(conv)) as run,
+                mock.patch.object(self.drv, '_select_mode', return_value=self._doc(conv)) as mode,
+                mock.patch.object(self.drv, '_select_model') as model,
+            ):
+                self.drv._restore_after_borrow(['42'], conv, 'chat', orig_model='auto', deadline=12.1)
+            run.assert_called_once()
+            self.assertEqual((run.call_args.args[0], run.call_args.kwargs['timeout']), (command, 3.0))
+            self.assertEqual(mode.call_args.kwargs['deadline'], 16.0)
+            self.assertEqual(model.call_args.kwargs['deadline'], 16.0)
+
     def test_expired_borrow_restores_mode_and_model_with_shared_grace(self):
         with (
             mock.patch.object(uia_mod.time, 'monotonic', return_value=12.0),
@@ -1300,6 +1427,8 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
                 self.assertIs(begin['restore_maximized'], iconic)
                 self.assertTrue(during['visible'])
                 self.assertFalse(during['iconic'])
+                self.assertIs(begin['iconic'], during['iconic'])
+                self.assertFalse(during['foreground'])
                 for observed in (begin, during):
                     self.assertEqual(observed['alpha'], 0)
                     self.assertEqual(observed['ex_style'] & mask, mask)
