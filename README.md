@@ -8,12 +8,12 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 
 1. 准备 Windows、Python 3.11+ 和 Gemini Desktop。无需安装第三方 Python 包。打开 Gemini Desktop 主窗口并登录。
 2. 双击 [一键启用.cmd](./一键启用.cmd)，安装当前用户的登录自启项、启动命令总线并执行体检。
-3. 在安装目录的 PowerShell 中执行以下命令。把 `E:\my-project` 换成实际项目目录。
+3. 在安装目录的 PowerShell 中执行以下命令。把 `<project-dir>` 换成实际项目绝对路径。
 
 ```powershell
-.\gemini-bus.cmd attach "E:\my-project"
+.\gemini-bus.cmd attach "<project-dir>"
 .\gemini-bus.cmd dock status --json
-.\gemini-bus.cmd dock run "阅读 README，列出测试步骤和依赖" --cwd "E:\my-project" --json
+.\gemini-bus.cmd dock run "阅读 README，列出测试步骤和依赖" --cwd "<project-dir>" --json
 ```
 
 4. 若返回 `needs_approval`，打开 `conversation_url` 对应的对话，核对目录后手动点击「允许」。若返回 `needs_login`，请在主窗口完成登录。窗口最小化或仍在加载时，先展开窗口再查状态。 若错误码为 `window_blocked_by_approval`，请先打开 `blocked_url` 处理另一个标签页的授权请求，再重试当前任务。
@@ -26,10 +26,10 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 
 ## Task Mode 与会话
 
-提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。不同对话可以并发等待结果。默认模型为 `neon`，默认等待 300 秒。 若 Gemini 漏写 `result.md`，程序会在连续两次空闲检查中确认新回复的操作按钮已出现且正文稳定后，提前返回界面中的回复（`reply_source: "uia"`）。
+提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。若 Gemini 漏写 `result.md`，程序会在连续 2 次（动作栏计数增长或无整型计数）或 3 次（虚拟化动作栏计数不变）稳定空闲检查后返回界面回复（`reply_source: "uia"`）。
 
 ```powershell
-.\gemini-bus.cmd dock run "检查构建失败的原因" --cwd "E:\my-project" --timeout 300 --json
+.\gemini-bus.cmd dock run "检查构建失败的原因" --cwd "<project-dir>" --timeout 300 --json
 .\gemini-bus.cmd dock sessions --limit 10
 .\gemini-bus.cmd dock followup "<session_id>" "给出最小修复方案" --json
 .\gemini-bus.cmd dock task-status "<task_id>" --json
@@ -43,22 +43,22 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 `dock run` 和 `dock followup` 都支持用 `--prompt-file <path>` 读取 UTF-8 文件，或用 `--prompt-file -` 从标准输入读取 UTF-8 文本。使用该选项时，省略命令行中的提示词。
 
 ```powershell
-.\gemini-bus.cmd dock run --prompt-file .\prompt.md --cwd "E:\my-project" --json
+.\gemini-bus.cmd dock run --prompt-file .\prompt.md --cwd "<project-dir>" --json
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 '解释 "a & b" 的含义' | .\gemini-bus.cmd dock followup "<session_id>" --prompt-file -
 ```
 
-提示词含引号、多行代码或 `&`、`|`、`<`、`>`、`^`、`%VAR%` 等特殊字符时，请用 `--prompt-file` 文件或标准输入，避免 `gemini-bus.cmd` 再次解析原文。同理，向 `attach`、`detach`、`unlock` 或 `logs --search` 传入含 `&`、`|`、`<`、`>`、`^`、`%VAR%` 或引号的路径（例如 `E:\R&D`）和搜索词时，`attach` 可改用 `GEMINI_BUS_ATTACH_DIR` 配合 `--from-env`（或将目录拖放到 [一键启用.cmd](./一键启用.cmd)），其余子命令及自动化调用请直接运行 `python.exe -I -B -X utf8 gemini_bus\run.py ...` 绕过 `cmd.exe` 解析。
+提示词含引号、多行代码或 `&`、`|`、`<`、`>`、`^`、`%VAR%` 等特殊字符时，请用 `--prompt-file` 文件或标准输入，避免 `gemini-bus.cmd` 再次解析原文。同理，向 `attach`、`detach`、`unlock` 或 `logs --search` 传入含 `&`、`|`、`<`、`>`、`^`、`%VAR%` 或引号的路径（例如 `<path-with-&>`）和搜索词时，`attach` 可改用 `GEMINI_BUS_ATTACH_DIR` 配合 `--from-env`（或将目录拖放到 [一键启用.cmd](./一键启用.cmd)），其余子命令及自动化调用请直接运行 `python.exe -I -B -X utf8 gemini_bus\run.py ...` 绕过 `cmd.exe` 解析。
 
 ## MCP 接入
 
-将以下配置合并到 Antigravity 的 `mcp_config.json`，保留其他服务。按实际安装位置修改路径，保存后刷新 MCP。`doctor` 输出中的 `mcp_config_file` 指出配置文件位置。
+将以下配置合并到 Antigravity 的 `mcp_config.json`，保留其他服务。按实际安装位置替换 `<install-dir>`，保存后刷新 MCP。`doctor` 输出中的 `mcp_config_file` 指出配置文件位置。
 
 ```json
 {
   "mcpServers": {
     "gemini-subagent": {
-      "command": "E:\\gemini-subagent-win\\gemini-subagent-mcp.cmd",
+      "command": "<install-dir>/gemini-subagent-mcp.cmd",
       "args": []
     }
   }
@@ -67,12 +67,12 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 [gemini-subagent-mcp.cmd](./gemini-subagent-mcp.cmd) 调用 [gemini-bus.cmd](./gemini-bus.cmd) 的 `mcp` 子命令。启动器从 uv 和 PATH 查找 Python 3.11+，解释器探测不读取 MCP 输入，标准输出仅传输协议消息。
 
-如需固定解释器版本，可将 `command` 改为本机 `python.exe` 的绝对路径，`args` 改为 `["-I", "-B", "-u", "-X", "utf8", "E:/gemini-subagent-win/gemini_bus/run.py", "mcp"]`，并按实际位置调整入口路径。
+如需固定解释器版本，可将 `command` 改为本机 `python.exe` 的绝对路径，`args` 改为 `["-I", "-B", "-u", "-X", "utf8", "<install-dir>/gemini_bus/run.py", "mcp"]`，并按实际位置调整入口路径。
 
 调用 `gemini_run_task` 时，`prompt` 和 `cwd` 都是必填字段。示例参数如下。
 
 ```json
-{"prompt":"检查构建失败的原因","cwd":"E:/my-project","timeout":300,"model":"neon"}
+{"prompt":"检查构建失败的原因","cwd":"<project-dir>","timeout":300,"model":"neon"}
 ```
 
 | 工具 | 用途 |
@@ -93,11 +93,11 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 3. 命令和脚本二选一。命令默认使用 PowerShell（`"shell":"pwsh"`），也可指定 `"shell":"cmd"`。脚本的 `engine` 可选 `python`、`node` 或 `powershell`。两者都支持 `timeout`（整数秒）和字符串键值的 `env`。
 
 ```json
-{"id":"<unique_id>","cwd":"E:/my-project","cmd":"git status --short"}
+{"id":"<unique_id>","cwd":"<project-dir>","cmd":"git status --short"}
 ```
 
 ```json
-{"id":"<unique_id>","cwd":"E:/my-project","engine":"python","script":"print('你好')","timeout":120}
+{"id":"<unique_id>","cwd":"<project-dir>","engine":"python","script":"print('你好')","timeout":120}
 ```
 
 4. 等待 1–2 秒，用 `view_file` 读取 `.gemini-bus/out/<unique_id>.json`。尚未出现或仍在排队、运行时，稍后再读。出错或摘要截断时，按 `next_read` 查看 `.gemini-bus/logs/<unique_id>.log`。日志默认最多落盘 10 MiB。
@@ -141,11 +141,11 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 .\gemini-bus.cmd logs "<unique_id>" --cursor b:0:1 --json
 .\gemini-bus.cmd cancel "<unique_id>"
 .\gemini-bus.cmd unlock
-.\gemini-bus.cmd unlock "E:\my-project"
+.\gemini-bus.cmd unlock "<project-dir>"
 .\gemini-bus.cmd refresh-env
 .\gemini-bus.cmd clean --dry-run
 ```
 
 `start`、`stop` 和 `restart` 管理命令总线进程。`install-startup` 和 `uninstall-startup` 通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（直接静默调用 `pythonw.exe`，不依赖 VBScript/WSH）管理登录自启；若安装目录 ACL 过宽，`install-startup` 默认拒绝安装并输出修复建议（确认仅单用户使用时可附加 `--force` 强制覆盖）。使用 `.\gemini-bus.cmd --help` 查看全部命令。
 
-在项目根目录运行 `python -B -m unittest discover -s tests` 执行单元测试，或运行 `python -B -X utf8 scripts/verify.py` 一键执行仓库规范检查、`py_compile`、64 位 C# Helper 编译与全量测试。
+在项目根目录运行 `python -B -m unittest discover -s tests` 执行单元测试，或运行 `python -B -X utf8 scripts/verify.py` 一键执行仓库规范检查、`py_compile`、64 位 C# Helper 编译与全量测试；提交前可执行 `maxwell check --strict` 检查文档、磁盘与 Python AST/DAG 防熵增门禁（规则见 [maxwell.toml](./maxwell.toml) 与 [doc/ARCHITECTURE.md](./doc/ARCHITECTURE.md)）。

@@ -39,3 +39,18 @@ jobs:
             Remove-Item Env:GEMINI_VERIFY_ALLOW_SKIPS -ErrorAction SilentlyContinue
           }
           python -B -X utf8 scripts/verify.py
+
+  maxwell:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install maxwell
+        run: python -m pip install git+https://github.com/jr-xu/maxwell@b7260bedd015afcf1489df1289a68542cd33966f
+      - name: Run maxwell strict gate
+        run: maxwell check --strict

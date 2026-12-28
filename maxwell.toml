@@ -1,0 +1,157 @@
+[docs]
+mode = "strict"
+allowed_md = [
+    "AGENTS.md",
+    "README.md",
+    "bus/INSTRUCTIONS.md",
+    "doc/*.md",
+]
+check_links = true
+check_local_paths = true
+ignore_gitignored = true
+path_scan_extra = [
+    "maxwell.toml",
+    ".github/workflows/ci.yml",
+    "Gemini提示词.txt",
+]
+skip_dirs = [
+    "__pycache__",
+    ".git",
+    ".venv",
+    ".build",
+    ".pytest_cache",
+    ".tmp",
+    "node_modules",
+    "dist",
+    "build",
+    "state",
+    ".gemini-bus",
+]
+
+[docs.line_limits]
+"AGENTS.md" = 55
+"README.md" = 160
+"doc/ARCHITECTURE.md" = 60
+
+[code]
+mode = "strict"
+source_roots = ["."]
+extra_reference_roots = ["tests", "scripts"]
+max_cc = 35
+max_func_lines = 120
+max_file_lines = 0
+forbidden_tokens = ["ctypes.windll"]
+skip_dirs = [
+    "__pycache__",
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    ".build",
+    "node_modules",
+    "dist",
+    "build",
+    "tests",
+    "scripts",
+    "state",
+    "bus",
+    "doc",
+    "docs",
+    ".gemini-bus",
+    "_archive_v4",
+]
+
+[code.dag]
+"gemini_bus" = []
+"gemini_bus.config" = []
+"gemini_bus.db" = ["gemini_bus.config"]
+"gemini_bus.logs" = ["gemini_bus.config"]
+"gemini_bus.notify" = ["gemini_bus.config"]
+"gemini_bus.shims" = ["gemini_bus.config"]
+"gemini_bus.startup" = ["gemini_bus.config"]
+"gemini_bus.dock_uia_win32" = ["gemini_bus.config"]
+"gemini_bus.executor" = ["gemini_bus.config", "gemini_bus.logs"]
+"gemini_bus.dock_uia" = ["gemini_bus.config", "gemini_bus.dock_uia_win32"]
+"gemini_bus.dock" = [
+    "gemini_bus.config",
+    "gemini_bus.db",
+    "gemini_bus.dock_uia",
+    "gemini_bus.dock_uia_win32",
+    "gemini_bus.shims",
+]
+"gemini_bus.mcp_server" = [
+    "gemini_bus",
+    "gemini_bus.config",
+    "gemini_bus.dock",
+]
+"gemini_bus.worker" = [
+    "gemini_bus",
+    "gemini_bus.config",
+    "gemini_bus.db",
+    "gemini_bus.executor",
+    "gemini_bus.logs",
+    "gemini_bus.notify",
+    "gemini_bus.shims",
+]
+"gemini_bus.cli" = [
+    "gemini_bus",
+    "gemini_bus.config",
+    "gemini_bus.db",
+    "gemini_bus.dock",
+    "gemini_bus.dock_uia",
+    "gemini_bus.logs",
+    "gemini_bus.mcp_server",
+    "gemini_bus.shims",
+    "gemini_bus.startup",
+    "gemini_bus.worker",
+]
+"gemini_bus.run" = ["gemini_bus.cli"]
+"gemini_bus.__main__" = ["gemini_bus.cli"]
+
+[disk]
+mode = "strict"
+build_dir = ".build"
+allowed_build_entries = ["pytest-cache", "pytest-temp"]
+build_limit_mb = 512.0
+pycache_roots = ["gemini_bus", "tests", "scripts"]
+ephemeral_root_dirs = [".pytest_cache", ".tmp"]
+check_git_garbage = true
+max_tracked_file_kb = 1024.0
+
+[baseline]
+file = ".maxwell_baseline.json"
+
+[main_gate]
+enabled = true
+branches = ["main"]
+protected_files = [
+    "AGENTS.md",
+    "doc/ARCHITECTURE.md",
+    "maxwell.toml",
+    "scripts/verify.py",
+    ".github/workflows/ci.yml",
+]
+require_checklist = true
+allow_agent_ack = true
+protected_files_require_tty = false
+ack_env_var = "MAIN_CHECKLIST_ACK"
+checklist = """
+========================================
+   合入受保护分支前代码原则检查清单
+========================================
+1. 目标与边界先行
+  [ ] 已明确验收标准（预期行为与边界条件）
+  [ ] 所有 Diff 均直接服务于当前目标，无顺手重构或夹带变更
+  [ ] 改动范围已收敛至最小，未波及无关模块或接口
+
+2. 克制抽象，拒绝冗余
+  [ ] 未为假设的未来需求提前预留配置、钩子或扩展接口
+  [ ] 未引入非必要的类、中间层、设计模式或外部依赖
+  [ ] 无死代码、未使用变量及无语义价值的单次包装函数
+
+3. 根因修复，拒绝特判补丁
+  [ ] 修复针对底层逻辑或业务规则的根因，而非表层绕过
+  [ ] 无针对特定测试输入、特定 ID 或单个用例的硬编码特判
+  [ ] 测试用例覆盖了“这一类问题”的边界条件
+========================================
+"""

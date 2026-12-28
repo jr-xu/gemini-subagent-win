@@ -7,10 +7,13 @@ bus/state.json
 bus/.tmp-*
 .gemini-bus/
 
-# Python caches
+# Python caches & build artifacts
 __pycache__/
 *.py[cod]
 *$py.class
+.build/
+.pytest_cache/
+.tmp/
 
 # Legacy backups & editor files
 _archive_v4/
