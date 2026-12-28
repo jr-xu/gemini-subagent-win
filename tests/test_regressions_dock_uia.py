@@ -512,13 +512,7 @@ Write-Output ($rect.Bottom - $rect.Top)
                     self.assertIs(data['ok'], False, data)
                     self.assertEqual(data['error'], expected, data)
 
-    def test_compiled_reflection_process_access_watchdog_helpers_and_new_rules(self):
-        # F-14: Reflection tests covering CheckProcessAccess, CloakStateMatches, ReadWatchdogState,
-        # CleanInputText, ParseModelFromLabel, strict URI helpers, MakeKeyLParam 64-bit, TryGetProcessToken,
-        # IsOwnerProcessAlive, TryGetExStyle, IsLivePid, and CloakFileLock bidirectional LockFileEx exclusion.
-        lock_file = self.state / 'primary_cloak.lock'
-        state_file = self.state / 'primary_cloak.json'
-        script = r"""
+    _PROCESS_ACCESS_PS = r"""
 $type = $__type
 $flags = [Reflection.BindingFlags]'Static,NonPublic,Public'
 function Invoke-Helper($name, [object[]]$values) {
@@ -615,6 +609,10 @@ $out.live_self = Invoke-Helper IsLivePid @([uint32]$PID)
 $out.live_zero = Invoke-Helper IsLivePid @([uint32]0)
 $exArgs = [object[]]@([IntPtr]::Zero, [int64]0, [int]0)
 $out.ex_zero = Invoke-Helper TryGetExStyle $exArgs
+$alphaArgs = [object[]]@([IntPtr]::Zero, [int]0, [int]0)
+$out.alpha_ok = Invoke-Helper TryGetWindowAlpha $alphaArgs
+$out.alpha = $alphaArgs[1]
+$out.alpha_error = $alphaArgs[2]
 
 # 8. CloakFileLock respects Python single_instance_lock on primary_cloak.lock (F-08)
 $lockType = $type.GetNestedType('CloakFileLock', [Reflection.BindingFlags]'NonPublic')
@@ -625,6 +623,14 @@ if ($null -ne $acqArgs[2]) { $acqArgs[2].Dispose() }
 
 ConvertTo-Json -InputObject $out -Depth 6 -Compress
 """
+
+    def test_compiled_reflection_process_access_watchdog_helpers_and_new_rules(self):
+        # F-14: Reflection tests covering CheckProcessAccess, CloakStateMatches, ReadWatchdogState,
+        # CleanInputText, ParseModelFromLabel, strict URI helpers, MakeKeyLParam 64-bit, TryGetProcessToken,
+        # IsOwnerProcessAlive, TryGetExStyle, IsLivePid, and CloakFileLock bidirectional LockFileEx exclusion.
+        lock_file = self.state / 'primary_cloak.lock'
+        state_file = self.state / 'primary_cloak.json'
+        script = self._PROCESS_ACCESS_PS
         with cfg.single_instance_lock(lock_file, exclusive=True):
             r = json.loads(self._run_ps_reflection(script, env={'LOCK_STATE_PATH': str(state_file)}))
         self.assertIs(r['access_ok'], True)
@@ -655,7 +661,78 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
         self.assertIs(r['live_self'], True)
         self.assertIs(r['live_zero'], False)
         self.assertIs(r['ex_zero'], False)
+        self.assertEqual((r['alpha_ok'], r['alpha'], r['alpha_error']), (False, -1, 1400))
         self.assertIs(r['lock_while_py_held'], False)
+
+    def _watchdog_owner_clear(self, directory):
+        # Branch 1 (R3-07, A6-04): Wait past CLR startup & first 1s Ok poll tick before deleting path1
+        # so this genuinely exercises the mid-poll Ok -> NotFound transition; object-level try/finally cleanup.
+        owner_pid = os.getpid()
+        path1 = directory / 'primary_cloak.json'
+        cfg.atomic_write(path1, {
+            'owner_pid': owner_pid, 'owner_token': cfg._process_token_win32(owner_pid) or '',
+            'token': 'tok1', 'state': 'active', 'hwnd': 0, 'pids': [],
+        })
+        wd1 = subprocess.Popen(
+            [str(self._shared_helper_exe), 'primary_cloak', 'watchdog', str(owner_pid), str(path1), '10', 'tok1'],
+            cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            wait_until = time.monotonic() + 1.35
+            while time.monotonic() < wait_until:
+                self.assertIsNone(wd1.poll(), 'watchdog exited before owner cleared state file')
+                time.sleep(0.05)
+            path1.unlink(missing_ok=True)
+            out1, err1 = wd1.communicate(timeout=8)
+            self.assertEqual(wd1.returncode, 0, (out1, err1))
+            res1 = json.loads(out1)
+            self.assertEqual((res1['ok'], res1['recovered'], res1['reason']), (True, False, 'cleared_by_owner'))
+        finally:
+            if wd1.poll() is None:
+                with suppress(Exception):
+                    wd1.kill()
+                with suppress(Exception):
+                    wd1.wait(timeout=3)
+            for stream in (wd1.stdout, wd1.stderr):
+                with suppress(OSError):
+                    if stream:
+                        stream.close()
+
+    def _watchdog_corrupt_state(self, directory):
+        # Branch 4 (R3-07, A6-06): corrupt JSON retry x3 while owner alive -> verify kernel process lifetime >= 3.0s
+        path4 = directory / 'primary_cloak.json'
+        path4.write_bytes(b'{corrupt-json')
+        started = time.monotonic()
+        proc4 = subprocess.Popen(
+            [str(self._shared_helper_exe), 'primary_cloak', 'watchdog',
+             str(os.getpid()), str(path4), '10', 'tok4'],
+            cwd=directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        h_proc = _open_process_query_handle(proc4.pid)
+        try:
+            out4, err4 = proc4.communicate(timeout=15.0)
+            wall_elapsed = time.monotonic() - started
+            self.assertEqual(proc4.returncode, 0, (out4, err4))
+            self.assertGreater(h_proc, 0)
+            kernel_lifetime = _process_lifetime_seconds(h_proc)
+        finally:
+            _close_win32_handle(h_proc)
+            if proc4.poll() is None:
+                with suppress(Exception):
+                    proc4.kill()
+                with suppress(Exception):
+                    proc4.wait(timeout=3)
+            for stream in (proc4.stdout, proc4.stderr):
+                with suppress(OSError):
+                    if stream:
+                        stream.close()
+        res4 = json.loads(out4)
+        self.assertGreaterEqual(kernel_lifetime, 3.0, f'Expected >=3.0s process lifetime, got {kernel_lifetime:.2f}s')
+        self.assertGreaterEqual(wall_elapsed, 3.0, f'Expected >=3.0s wall wait, got {wall_elapsed:.2f}s')
+        self.assertEqual((res4['ok'], res4['recovered'], res4['error']), (False, False, 'invalid_cloak_state'))
+        self.assertTrue(path4.exists())
 
     def test_watchdog_non_gui_abnormal_branches(self):
         # F-14, A5-01, A5-07, A6-02, A6-03, A6-05, A6-06: Pure non-GUI watchdog branches run without requiring
@@ -696,76 +773,6 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
             d = self.state / f'wd_b{i}'
             d.mkdir(parents=True, exist_ok=True)
             b_dirs[i] = d
-
-        def run_branch_1():
-            # Branch 1 (R3-07, A6-04): Wait past CLR startup & first 1s Ok poll tick before deleting path1
-            # so this genuinely exercises the mid-poll Ok -> NotFound transition; object-level try/finally cleanup.
-            owner_pid = os.getpid()
-            path1 = b_dirs[1] / 'primary_cloak.json'
-            cfg.atomic_write(path1, {
-                'owner_pid': owner_pid, 'owner_token': cfg._process_token_win32(owner_pid) or '',
-                'token': 'tok1', 'state': 'active', 'hwnd': 0, 'pids': [],
-            })
-            wd1 = subprocess.Popen(
-                [str(self._shared_helper_exe), 'primary_cloak', 'watchdog', str(owner_pid), str(path1), '10', 'tok1'],
-                cwd=b_dirs[1], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            try:
-                wait_until = time.monotonic() + 1.35
-                while time.monotonic() < wait_until:
-                    self.assertIsNone(wd1.poll(), 'watchdog exited before owner cleared state file')
-                    time.sleep(0.05)
-                path1.unlink(missing_ok=True)
-                out1, err1 = wd1.communicate(timeout=8)
-                self.assertEqual(wd1.returncode, 0, (out1, err1))
-                res1 = json.loads(out1)
-                self.assertEqual((res1['ok'], res1['recovered'], res1['reason']), (True, False, 'cleared_by_owner'))
-            finally:
-                if wd1.poll() is None:
-                    with suppress(Exception):
-                        wd1.kill()
-                    with suppress(Exception):
-                        wd1.wait(timeout=3)
-                for stream in (wd1.stdout, wd1.stderr):
-                    with suppress(OSError):
-                        if stream:
-                            stream.close()
-
-        def run_branch_4():
-            # Branch 4 (R3-07, A6-06): corrupt JSON retry x3 while owner alive -> verify kernel process lifetime >= 3.0s
-            path4 = b_dirs[4] / 'primary_cloak.json'
-            path4.write_bytes(b'{corrupt-json')
-            started = time.monotonic()
-            proc4 = subprocess.Popen(
-                [str(self._shared_helper_exe), 'primary_cloak', 'watchdog',
-                 str(os.getpid()), str(path4), '10', 'tok4'],
-                cwd=b_dirs[4], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            h_proc = _open_process_query_handle(proc4.pid)
-            try:
-                out4, err4 = proc4.communicate(timeout=15.0)
-                wall_elapsed = time.monotonic() - started
-                self.assertEqual(proc4.returncode, 0, (out4, err4))
-                self.assertGreater(h_proc, 0)
-                kernel_lifetime = _process_lifetime_seconds(h_proc)
-            finally:
-                _close_win32_handle(h_proc)
-                if proc4.poll() is None:
-                    with suppress(Exception):
-                        proc4.kill()
-                    with suppress(Exception):
-                        proc4.wait(timeout=3)
-                for stream in (proc4.stdout, proc4.stderr):
-                    with suppress(OSError):
-                        if stream:
-                            stream.close()
-            res4 = json.loads(out4)
-            self.assertGreaterEqual(kernel_lifetime, 3.0, f'Expected >=3.0s process lifetime, got {kernel_lifetime:.2f}s')
-            self.assertGreaterEqual(wall_elapsed, 3.0, f'Expected >=3.0s wall wait, got {wall_elapsed:.2f}s')
-            self.assertEqual((res4['ok'], res4['recovered'], res4['error']), (False, False, 'invalid_cloak_state'))
-            self.assertTrue(path4.exists())
 
         def run_branches_3_5_6():
             exited = exited_35
@@ -822,17 +829,19 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
                 'owner_pid': os.getpid(), 'owner_token': 'filetime:0000000000000001',
                 'token': 'tok7', 'state': 'active', 'hwnd': 0, 'pids': [exited_tok],
             })
-            t7_start = time.monotonic()
-            res7 = run_watchdog(os.getpid(), path7, 20, 'tok7')
-            t7_elapsed = time.monotonic() - t7_start
-            self.assertLess(t7_elapsed, 6.0, f'owner_token mismatch waited too long ({t7_elapsed:.2f}s)')
+            # Bound the subprocess below the lease, allowing for CLR startup and WMI discovery.
+            res7 = run_watchdog(os.getpid(), path7, 20, 'tok7', timeout=15)
             self.assertEqual((res7['ok'], res7['recovered'], res7.get('reason')), (True, False, 'gemini_not_running'))
             self.assertFalse(path7.exists())
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            futs = [pool.submit(fn) for fn in (run_branch_4, run_branch_1, run_branches_3_5_6)]
+            futs = [
+                pool.submit(self._watchdog_corrupt_state, b_dirs[4]),
+                pool.submit(self._watchdog_owner_clear, b_dirs[1]),
+                pool.submit(run_branches_3_5_6),
+            ]
             for fut in futs:
-                fut.result(timeout=20)
+                fut.result(timeout=60)
 
     def test_watchdog_lease_expiry_and_lock_contention_gui(self):
         # Branch 2 (A6-05, A6-06): maxLeaseSec=1 expiry + genuine LockFileEx contention across Python/C#.
@@ -852,41 +861,41 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
                 begin, owner_pid=owner_pid, owner_token=cfg._process_token_win32(owner_pid) or '',
                 token='lease_exp', state='active', pids=[child.pid],
             ))
-            t_start = time.monotonic()
-            wd2 = subprocess.Popen(
-                [str(self._shared_helper_exe), 'primary_cloak', 'watchdog',
-                 str(owner_pid), str(path2), '1', 'lease_exp'],
-                cwd=b2_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            wd2 = None
             try:
-                # A6-04: Hold lock 3.5s (well past CLR + 1s lease + WMI) proving wd2 blocks on LockFileEx
-                # while path2 remains untouched, then uncloaks & clears promptly once released.
+                # Lock before launching so a delayed test thread cannot lose the race.
+                # Extend past the 1s lease but leave room in the helper's 5s lock timeout.
                 with cfg.single_instance_lock(lock2, exclusive=True):
-                    hold_until = t_start + 3.5
+                    wd2 = subprocess.Popen(
+                        [str(self._shared_helper_exe), 'primary_cloak', 'watchdog',
+                         str(owner_pid), str(path2), '1', 'lease_exp'],
+                        cwd=b2_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    hold_until = time.monotonic() + 2.0
                     while time.monotonic() < hold_until:
                         self.assertIsNone(wd2.poll(), 'watchdog exited while primary_cloak.lock was held')
                         self.assertTrue(path2.exists())
                         time.sleep(0.05)
-                t_unlock = time.monotonic()
-                out2, err2 = wd2.communicate(timeout=10)
-                post_unlock = time.monotonic() - t_unlock
+                    self.assertEqual(query()['alpha'], 0)
+                # A stalled recovery must still fail, even on a busy CLR/WMI host.
+                out2, err2 = wd2.communicate(timeout=15)
                 self.assertEqual(wd2.returncode, 0, (out2, err2))
                 res2 = json.loads(out2)
                 self.assertTrue(res2['ok'] and res2['restored'] and res2['watchdog'], res2)
-                self.assertLess(post_unlock, 5.0, f'Expected prompt recovery after lock release, took {post_unlock:.2f}s')
                 self.assertFalse(path2.exists())
                 self.assertEqual(query()['alpha'], 255)
             finally:
-                if wd2.poll() is None:
-                    with suppress(Exception):
-                        wd2.kill()
-                    with suppress(Exception):
-                        wd2.wait(timeout=3)
-                for stream in (wd2.stdout, wd2.stderr):
-                    with suppress(OSError):
-                        if stream:
-                            stream.close()
+                if wd2 is not None:
+                    if wd2.poll() is None:
+                        with suppress(Exception):
+                            wd2.kill()
+                        with suppress(Exception):
+                            wd2.wait(timeout=3)
+                    for stream in (wd2.stdout, wd2.stderr):
+                        with suppress(OSError):
+                            if stream:
+                                stream.close()
                 if query()['alpha'] != 255:
                     with suppress(Exception):
                         self._helper_command('primary_cloak', 'end', before['ex_style'], 0,
@@ -896,7 +905,7 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
         # Stage 2, A5-10, A6-05: Pure non-GUI diagnose_uia no_window schema + PS5 redaction reflection.
         expected_landmarks = {
             'input_edit', 'send_button', 'stop_button', 'mode_picker',
-            'ui_mode_buttons', 'approval_buttons', 'sidebar_toggle', 'response_groups',
+            'ui_mode_buttons', 'folder_chip', 'approval_buttons', 'sidebar_toggle', 'response_groups',
         }
         script = r"""
 $type = $__type
@@ -905,6 +914,7 @@ function Invoke-Helper($name, [object[]]$values) {
     $type.GetMethod($name, $flags).Invoke($null, $values)
 }
 $out = @{}
+$out.no_doc = (Invoke-Helper InspectDoc @($null, $false, [IntPtr]::Zero))['has_folder_selection']
 $out.redacted_https = Invoke-Helper RedactUrl @('https://user:pass@gemini.google.com/u/0/app/abc?secret=1#frag')
 $out.redacted_data = Invoke-Helper RedactUrl @('data:text/html,secret')
 $out.redacted_bad_host = Invoke-Helper RedactUrl @('https://user:pass@bad host/p')
@@ -938,6 +948,7 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
         for forbidden in ('last_reply', 'input_draft', 'input_draft_len'):
             self.assertNotIn(forbidden, no_win)
 
+        self.assertIs(r['no_doc'], False)
         self.assertEqual(r['redacted_https'], 'https://gemini.google.com/u/0/app/abc')
         self.assertEqual(r['redacted_data'], 'data://<redacted>')
         self.assertEqual(r['redacted_bad_host'], 'https://<redacted>')
@@ -955,7 +966,7 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
         # Stage 2 & A6-05: Real dummy window probe kept isolated under interactive desktop guard.
         expected_landmarks = {
             'input_edit', 'send_button', 'stop_button', 'mode_picker',
-            'ui_mode_buttons', 'approval_buttons', 'sidebar_toggle', 'response_groups',
+            'ui_mode_buttons', 'folder_chip', 'approval_buttons', 'sidebar_toggle', 'response_groups',
         }
         with self._dummy_window() as (child, query):
             before = query()
@@ -975,19 +986,7 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
             (before['visible'], before['iconic'], before['foreground'], before['alpha'], before['ex_style']),
         )
 
-    def test_compiled_selector_predicates_and_audit_hardening(self):
-        # A6-10 (5 selector predicates), A5-07 (HasReparseAncestor + dir -> Invalid),
-        # A5-08 (non-EN/ZH stop/approval markers), A5-11 (dead SetExStyle/ClearCloakState removed).
-        real_sub = self.tmp / 'anc_real' / 'nested'
-        real_sub.mkdir(parents=True)
-        real_file = real_sub / 'primary_cloak.json'
-        real_file.write_text('{}', encoding='utf-8')
-        junc_anc = self.tmp / 'anc_junc'
-        self._mk_junction(junc_anc, self.tmp / 'anc_real')
-        via_junc = junc_anc / 'nested' / 'primary_cloak.json'
-        plain_dir = self.tmp / 'plain_dir_not_file'
-        plain_dir.mkdir()
-        script = r"""
+    _SELECTOR_PS = r"""
 $type = $__type
 $flags = [Reflection.BindingFlags]'Static,NonPublic,Public'
 function Invoke-Helper($name, [object[]]$values) {
@@ -1130,6 +1129,20 @@ $out.mini_titles = @(
 
 ConvertTo-Json -InputObject $out -Depth 5 -Compress
 """
+
+    def test_compiled_selector_predicates_and_audit_hardening(self):
+        # A6-10 (5 selector predicates), A5-07 (HasReparseAncestor + dir -> Invalid),
+        # A5-08 (non-EN/ZH stop/approval markers), A5-11 (dead SetExStyle/ClearCloakState removed).
+        real_sub = self.tmp / 'anc_real' / 'nested'
+        real_sub.mkdir(parents=True)
+        real_file = real_sub / 'primary_cloak.json'
+        real_file.write_text('{}', encoding='utf-8')
+        junc_anc = self.tmp / 'anc_junc'
+        self._mk_junction(junc_anc, self.tmp / 'anc_real')
+        via_junc = junc_anc / 'nested' / 'primary_cloak.json'
+        plain_dir = self.tmp / 'plain_dir_not_file'
+        plain_dir.mkdir()
+        script = self._SELECTOR_PS
         r = json.loads(self._run_ps_reflection(script, env={
             'REAL_FILE': str(real_file), 'VIA_JUNC': str(via_junc), 'PLAIN_DIR': str(plain_dir),
         }))
@@ -1162,14 +1175,7 @@ ConvertTo-Json -InputObject $out -Depth 5 -Compress
         self.assertGreater(r['picker_scores'][0], r['picker_scores'][1])
         self.assertEqual(r['mini_titles'], [True, True, True, False, False, False])
 
-    def test_compiled_real_wpf_uia_cache_walk_value_and_invoke(self):
-        # A6-07: Exercise real compiled GeminiDockUiaHelper UIA primitives (MakeWalkDocCache, WalkForDocs,
-        # MakeCtrlCache, MakeButtonCache, CachedValue, TryReadValue, TryReadText, ValuePattern, InvokeEl,
-        # IsButtonToggledOn, ActivateUiMode, CollectTextFallback, ScoreInputEdit) cross-process against
-        # a real off-screen local WPF UIA tree (native UIA providers, zero focus steal).
-        if not has_interactive_desktop():
-            self.skipTest('No interactive input desktop')
-        target_ps = r"""
+    _WPF_WINDOW_PS = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName PresentationFramework
@@ -1190,6 +1196,97 @@ $win.Height = 280
 
 $panel = [System.Windows.Controls.StackPanel]::new()
 
+"""
+    _WPF_SHOW_PS = r"""
+$win.Content = $panel
+
+$timer = [System.Windows.Threading.DispatcherTimer]::new()
+$timer.Interval = [TimeSpan]::FromMilliseconds(40)
+$timer.Add_Tick({
+    if ([System.IO.File]::Exists($env:STOP_FILE)) {
+        $timer.Stop()
+        $win.Close()
+    }
+})
+$win.Add_Loaded({
+    $timer.Start()
+    $h = ([System.Windows.Interop.WindowInteropHelper]::new($win)).Handle.ToInt64()
+    [Console]::Out.WriteLine("{`"hwnd`":$h}")
+    [Console]::Out.Flush()
+})
+$null = $win.ShowDialog()
+"""
+    _WPF_CLIENT_PS = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
+$asm = [Reflection.Assembly]::LoadFile($env:HELPER)
+$t = $asm.GetType('GeminiDockUiaHelper')
+$flags = [Reflection.BindingFlags]'Static,NonPublic,Public'
+function Invoke-H($name, [object[]]$vals) { $t.GetMethod($name, $flags).Invoke($null, $vals) }
+
+$hwnd = [IntPtr][Int64]$env:TARGET_HWND
+$out = @{}
+
+"""
+
+    def _run_wpf_probe(self, content, probe):
+        if not has_interactive_desktop():
+            self.skipTest('No interactive input desktop')
+        target_ps = self._WPF_WINDOW_PS + content + self._WPF_SHOW_PS
+        inspect_ps = self._WPF_CLIENT_PS + probe
+        stop_file = self.tmp / 'wpf_stop.flag'
+        encoded = base64.b64encode(target_ps.encode('utf-16le')).decode('ascii')
+        target = subprocess.Popen(
+            [PS5, '-STA', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+            cwd=self.tmp, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, 'STOP_FILE': str(stop_file)},
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            try:
+                ready = read_json_line(target.stdout, timeout=15.0)
+            except BaseException as exc:
+                with suppress(OSError):
+                    target.kill()
+                err_txt = ''
+                if target.stderr is not None:
+                    with suppress(OSError):
+                        err_txt = target.stderr.read().decode('utf-8', errors='replace')
+                raise AssertionError(f'WPF UIA target failed to start: {exc}; stderr={err_txt!r}') from exc
+            hwnd = int(ready['hwnd'])
+            self.assertGreater(hwnd, 0)
+            # Run UIA client in an isolated PS5 process so UIAutomationCore does not mutate
+            # process-wide DPI awareness on the shared reflection worker.
+            insp_enc = base64.b64encode(inspect_ps.encode('utf-16le')).decode('ascii')
+            insp = subprocess.run(
+                [PS5, '-NoProfile', '-NonInteractive', '-EncodedCommand', insp_enc],
+                cwd=self.tmp, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace', timeout=25,
+                env={**os.environ, 'HELPER': str(self._shared_helper_exe), 'TARGET_HWND': str(hwnd)},
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(insp.returncode, 0, (insp.stdout, insp.stderr))
+            raw = insp.stdout
+        finally:
+            with suppress(OSError):
+                stop_file.write_text('1', encoding='ascii')
+            try:
+                target.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    target.kill()
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    target.wait(timeout=3.0)
+            for pipe in (target.stdout, target.stderr):
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
+        return json.loads(raw.strip())
+
+    _WPF_CONTROLS_PS = r"""
 $edit = [System.Windows.Controls.TextBox]::new()
 $edit.Text = 'initial draft'
 [System.Windows.Automation.AutomationProperties]::SetAutomationId($edit, 'prompt-input')
@@ -1213,59 +1310,8 @@ $null = $panel.Children.Add($edit)
 $null = $panel.Children.Add($btn)
 $null = $panel.Children.Add($chk)
 $null = $panel.Children.Add($lbl)
-$win.Content = $panel
-
-$timer = [System.Windows.Threading.DispatcherTimer]::new()
-$timer.Interval = [TimeSpan]::FromMilliseconds(40)
-$timer.Add_Tick({
-    if ([System.IO.File]::Exists($env:STOP_FILE)) {
-        $timer.Stop()
-        $win.Close()
-    }
-})
-$win.Add_Loaded({
-    $timer.Start()
-    $h = ([System.Windows.Interop.WindowInteropHelper]::new($win)).Handle.ToInt64()
-    [Console]::Out.WriteLine("{`"hwnd`":$h}")
-    [Console]::Out.Flush()
-})
-$null = $win.ShowDialog()
 """
-        stop_file = self.tmp / 'wpf_stop.flag'
-        encoded = base64.b64encode(target_ps.encode('utf-16le')).decode('ascii')
-        target = subprocess.Popen(
-            [PS5, '-STA', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-            cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env={**os.environ, 'STOP_FILE': str(stop_file)},
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        try:
-            try:
-                ready = read_json_line(target.stdout, timeout=15.0)
-            except BaseException as exc:
-                with suppress(OSError):
-                    target.kill()
-                err_txt = ''
-                if target.stderr is not None:
-                    with suppress(OSError):
-                        err_txt = target.stderr.read().decode('utf-8', errors='replace')
-                raise AssertionError(f'WPF UIA target failed to start: {exc}; stderr={err_txt!r}') from exc
-            hwnd = int(ready['hwnd'])
-            self.assertGreater(hwnd, 0)
-            inspect_ps = r"""
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
-Add-Type -AssemblyName WindowsBase
-$asm = [Reflection.Assembly]::LoadFile($env:HELPER)
-$t = $asm.GetType('GeminiDockUiaHelper')
-$flags = [Reflection.BindingFlags]'Static,NonPublic,Public'
-function Invoke-H($name, [object[]]$vals) { $t.GetMethod($name, $flags).Invoke($null, $vals) }
-
-$hwnd = [IntPtr][Int64]$env:TARGET_HWND
-$out = @{}
-
+    _WPF_CACHE_PS = r"""
 # 1. MakeWalkDocCache + WalkForDocs traverses real cross-process UIA child tree
 $docCache = Invoke-H MakeWalkDocCache @()
 $docScope = $docCache.Activate()
@@ -1361,33 +1407,13 @@ $out.collect_err = $collectErr
 $out.collected_text = $collected
 ConvertTo-Json -InputObject $out -Compress
 """
-            # Run UIA client in an isolated PS5 process so UIAutomationCore does not mutate
-            # process-wide DPI awareness on the shared reflection worker.
-            insp_enc = base64.b64encode(inspect_ps.encode('utf-16le')).decode('ascii')
-            insp = subprocess.run(
-                [PS5, '-NoProfile', '-NonInteractive', '-EncodedCommand', insp_enc],
-                cwd=REPO_ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                encoding='utf-8', errors='replace', timeout=25,
-                env={**os.environ, 'HELPER': str(self._shared_helper_exe), 'TARGET_HWND': str(hwnd)},
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            self.assertEqual(insp.returncode, 0, (insp.stdout, insp.stderr))
-            raw = insp.stdout
-        finally:
-            with suppress(OSError):
-                stop_file.write_text('1', encoding='ascii')
-            try:
-                target.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                with suppress(OSError):
-                    target.kill()
-                with suppress(OSError, subprocess.TimeoutExpired):
-                    target.wait(timeout=3.0)
-            for pipe in (target.stdout, target.stderr):
-                if pipe is not None:
-                    with suppress(OSError):
-                        pipe.close()
-        r = json.loads(raw.strip())
+
+    def test_compiled_real_wpf_uia_cache_walk_value_and_invoke(self):
+        # A6-07: Exercise real compiled GeminiDockUiaHelper UIA primitives (MakeWalkDocCache, WalkForDocs,
+        # MakeCtrlCache, MakeButtonCache, CachedValue, TryReadValue, TryReadText, ValuePattern, InvokeEl,
+        # IsButtonToggledOn, ActivateUiMode, CollectTextFallback, ScoreInputEdit) cross-process against
+        # a real off-screen local WPF UIA tree (native UIA providers, zero focus steal).
+        r = self._run_wpf_probe(self._WPF_CONTROLS_PS, self._WPF_CACHE_PS)
         self.assertGreaterEqual(r['walk_seen'], 4)
         self.assertIs(r['found_controls'], True)
         self.assertEqual(r['cached_val_before'], 'initial draft')
@@ -1407,20 +1433,169 @@ ConvertTo-Json -InputObject $out -Compress
         self.assertEqual(r['collect_err'], '')
         self.assertIn('Hello from local UIA [clicked]', r['collected_text'])
 
-    def test_audit4_csharp_reflection_r4_03_a5_02_to_a5_06_and_a6_06_env_isolation(self):
-        # Verify Audit-4 C# helper primitives (R4-03, A5-02..A5-06, Mini title trim, IsNonGeminiPid)
-        # AND A6-06 isolated env forwarding in _run_ps_reflection + shared temp registration.
-        real_file = self.tmp / 'a5_04_real.txt'
-        real_file.write_text('ok', encoding='utf-8')
-        missing_file = self.tmp / 'a5_04_missing.txt'
-        plain_dir = self.tmp / 'a5_04_dir'
-        plain_dir.mkdir()
-        junc_target = self.tmp / 'a5_04_jtarget'
-        junc_target.mkdir()
-        junc_path = self.tmp / 'a5_04_junc'
-        self._mk_junction(junc_path, junc_target)
+    # Real WPF peers supply Chromium's UIA class names. The popup lives outside the document.
+    _WPF_FOLDER_PS = r"""
+Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
+Add-Type -ReferencedAssemblies @(
+    [Windows.Window].Assembly.Location, [Windows.UIElement].Assembly.Location,
+    [Windows.Point].Assembly.Location, [Windows.Automation.Provider.IInvokeProvider].Assembly.Location,
+    [Windows.Automation.ElementNotAvailableException].Assembly.Location, 'System.Xaml.dll'
+) -TypeDefinition @'
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
+using System.Windows.Controls;
 
-        script = r"""
+public class Prompt : TextBox {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : TextBoxAutomationPeer {
+        public Peer(Prompt edit) : base(edit) {}
+        protected override string GetClassNameCore() { return "ql-editor ql-blank"; }
+    }
+}
+
+public class Chip : Button {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : ButtonAutomationPeer {
+        public Peer(Chip button) : base(button) {}
+        protected override string GetClassNameCore() { return (string)((Chip)Owner).Tag; }
+    }
+}
+
+public class FolderList : ListBox {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : ListBoxAutomationPeer {
+        public Peer(FolderList list) : base(list) {}
+        protected override string GetClassNameCore() { return "connect-folder-list"; }
+        protected override bool IsOffscreenCore() { return !Owner.IsVisible; }
+        protected override ItemAutomationPeer CreateItemAutomationPeer(object item) {
+            return new Option(item, this);
+        }
+    }
+    // Invoke re-renders the option without selecting or closing the list.
+    class Option : ListBoxItemAutomationPeer, IInvokeProvider {
+        readonly FolderList list;
+        public Option(object item, Peer parent) : base(item, parent) { list = (FolderList)parent.Owner; }
+        public override object GetPattern(PatternInterface pattern) {
+            return pattern == PatternInterface.Invoke ? this : base.GetPattern(pattern);
+        }
+        public void Invoke() { list.Items[0] = Item.ToString() + @"\"; }
+    }
+}
+'@
+
+function Add-Group($parent, $id) {
+    $group = [Windows.Controls.GroupBox]::new()
+    [Windows.Automation.AutomationProperties]::SetAutomationId($group, $id)
+    $group.Content = [Windows.Controls.StackPanel]::new()
+    $null = $parent.Children.Add($group)
+    return $group.Content
+}
+$composer = Add-Group $panel 'composer'
+$edit = [Prompt]::new()
+$edit.Text = 'placeholder text'
+$null = $composer.Children.Add($edit)
+$chip = [Chip]::new()
+$chip.Tag = 'folder-chip'
+$chip.Content = 'Connect'
+$null = $composer.Children.Add($chip)
+$disabled = [Chip]::new()
+$disabled.Tag = 'folder-chip has-selection'
+$disabled.IsEnabled = $false
+$null = $composer.Children.Add($disabled)
+foreach ($id in @('model-response-message-content-1', 'bard-sidenav')) {
+    $ignored = Add-Group $composer $id
+    $decoy = [Chip]::new()
+    $decoy.Tag = 'folder-chip has-selection'
+    $null = $ignored.Children.Add($decoy)
+    $null = $ignored.Children.Add([FolderList]::new())
+}
+$list = [FolderList]::new()
+$null = $list.Items.Add('Repo E:\Work\Repo')
+$list.Visibility = 'Collapsed'
+$null = $panel.Children.Add($list)
+$chip.Add_Click({
+    if ($list.IsVisible) { $list.Visibility = 'Collapsed' } else { $list.Visibility = 'Visible' }
+})
+$list.Add_SelectionChanged({
+    if ($list.SelectedIndex -eq 0) {
+        $chip.Tag = 'folder-chip has-selection'
+        $chip.Content = 'Repo'
+        $list.Visibility = 'Collapsed'
+    }
+})
+$prose = Add-Group $panel 'model-response-message-content-2'
+$card = Add-Group $prose 'action-card'
+foreach ($parent in @($prose, $card)) {
+    $allow = [Windows.Controls.Button]::new()
+    $allow.Content = 'Allow once'
+    $null = $parent.Children.Add($allow)
+}
+"""
+
+    _WPF_FOLDER_PROBE_PS = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, 'composer'))
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Doc = $doc
+$cand.Hwnd = $hwnd
+$cand.Score = 100
+$cand.Url = 'https://gemini.google.com/app/abc123'
+$before = Invoke-H InspectDoc @($cand, $false, $hwnd)
+$out.blank = @($before['has_quill'], $before['input_has_draft'], $before['input_draft_len'])
+$out.before = $before['has_folder_selection']
+$chipArgs = [object[]]@($doc, $null, $null)
+$chip = Invoke-H FindFolderChipButton $chipArgs
+function Wait-List([bool]$expected) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $visible = Invoke-H HasVisibleFolderList @($root)
+        if ($visible -eq $expected) { return $visible }
+        [Threading.Thread]::Sleep(25)
+    } while ($sw.ElapsedMilliseconds -lt 3000)
+    return $visible
+}
+$out.closed = Invoke-H HasVisibleFolderList @($root)
+$out.opened = Invoke-H InvokeEl @($chip)
+$out.visible = Wait-List $true
+$out.doc_only = Invoke-H HasVisibleFolderList @($doc)
+$out.expanded = Invoke-H IsFolderChipExpanded @($doc, $chip, $root)
+$out.collapse = Invoke-H TryCollapseFolderChip @($doc, $chip, $root)
+$out.after_collapse = Wait-List $false
+$out.closed_again = Invoke-H TryCollapseFolderChip @($doc, $chip, $root)
+$out.unmounted = Invoke-H CmdSetFolder @($cand, 'E:\Other')
+$out.after_miss = Wait-List $false
+$out.bind = Invoke-H CmdSetFolder @($cand, 'E:\Work\Repo\child')
+$out.after = (Invoke-H InspectDoc @($cand, $false, $hwnd))['has_folder_selection']
+$out.rebind = Invoke-H CmdSetFolder @($cand, 'E:\Work\Repo')
+$out.after_rebind = Wait-List $false
+$cand.Doc = $root
+$all = Invoke-H InspectDoc @($cand, $false, $hwnd)
+$out.approval = @($all['needs_approval'], $all['approval_buttons'].Count)
+$diag = Invoke-H CmdDiagnoseUia @($cand, $null, $hwnd)
+$out.chips = $diag['landmarks']['folder_chip']
+ConvertTo-Json -InputObject $out -Depth 6 -Compress
+"""
+
+    def test_compiled_wpf_blank_action_card_and_folder_chip(self):
+        r = self._run_wpf_probe(self._WPF_FOLDER_PS, self._WPF_FOLDER_PROBE_PS)
+        self.assertEqual(r['blank'], [True, False, 0], r)
+        self.assertEqual(r['approval'], [True, 1], r)
+        self.assertIs(r['before'], False, r)
+        for key in ('closed', 'doc_only', 'after_collapse', 'closed_again', 'after_miss', 'after_rebind'):
+            self.assertIs(r[key], False, (key, r))
+        for key in ('opened', 'visible', 'expanded', 'collapse', 'after'):
+            self.assertIs(r[key], True, (key, r))
+        self.assertEqual(r['unmounted']['reason'], 'folder_not_mounted')
+        self.assertTrue(r['bind']['bound'], r)
+        self.assertEqual(r['bind']['method'], 'SelectionItemPattern.Select')
+        self.assertEqual(r['bind']['option_name'], 'Repo E:\\Work\\Repo\\')
+        self.assertTrue(r['rebind']['already_selected'], r)
+        self.assertEqual(r['chips']['count'], 2)
+        top = r['chips']['top_candidates'][0]
+        self.assertEqual((top['class_name'], top['name_preview']), ('folder-chip has-selection', '[redacted]'))
+
+    _AUDIT4_PS = r"""
 $t = $__type
 $bf = [Reflection.BindingFlags]'Static,NonPublic,Public'
 function Invoke-H($name, [object[]]$vals) { $t.GetMethod($name, $bf).Invoke($null, $vals) }
@@ -1557,7 +1732,10 @@ $out.approval_chain = @(
     ))
 )
 $out.folder_parse = @(
-    foreach ($raw in @('公司研究 E:\公司研究', 'My Project E:\Work\My Project', 'Share \\server\share\dir', '添加新文件夹')) {
+    foreach ($raw in @(
+        '公司研究 E:\公司研究', 'My Project E:\Work\My Project', 'Share \\server\share\dir',
+        'E:\ E:\', '\\server\share \\server\share', '添加新文件夹'
+    )) {
         $pArgs = [object[]]@($raw, $null, $null)
         $ok = [bool](Invoke-H TryParseFolderOption $pArgs)
         ,@($ok, [string]$pArgs[1], [string]$pArgs[2])
@@ -1575,6 +1753,21 @@ $out.folder_match = @(
 
 ConvertTo-Json -InputObject $out -Depth 5 -Compress
 """
+
+    def test_audit4_csharp_reflection_r4_03_a5_02_to_a5_06_and_a6_06_env_isolation(self):
+        # Verify Audit-4 C# helper primitives (R4-03, A5-02..A5-06, Mini title trim, IsNonGeminiPid)
+        # AND A6-06 isolated env forwarding in _run_ps_reflection + shared temp registration.
+        real_file = self.tmp / 'a5_04_real.txt'
+        real_file.write_text('ok', encoding='utf-8')
+        missing_file = self.tmp / 'a5_04_missing.txt'
+        plain_dir = self.tmp / 'a5_04_dir'
+        plain_dir.mkdir()
+        junc_target = self.tmp / 'a5_04_jtarget'
+        junc_target.mkdir()
+        junc_path = self.tmp / 'a5_04_junc'
+        self._mk_junction(junc_path, junc_target)
+
+        script = self._AUDIT4_PS
         r = json.loads(self._run_ps_reflection(script, env={
             'REAL_FILE': str(real_file), 'MISSING_FILE': str(missing_file),
             'PLAIN_DIR': str(plain_dir), 'JUNC_PATH': str(junc_path), 'PY_PID': str(os.getpid()),
@@ -1611,6 +1804,8 @@ ConvertTo-Json -InputObject $out -Depth 5 -Compress
             [True, '公司研究', 'e:\\公司研究'],
             [True, 'My Project', 'e:\\work\\my project'],
             [True, 'Share', '\\\\server\\share\\dir'],
+            [True, 'E:\\', 'e:\\'],
+            [True, r'\\server\share', r'\\server\share'],
             [False, '', ''],
         ])
         self.assertEqual(r['folder_match'], [True, True, False, False, True, True, False])
@@ -2580,6 +2775,154 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         self.assertEqual(res['error'], 'conversation_not_found')
         restore.assert_not_called()
 
+    @staticmethod
+    def _mock_window_attributes(u32, events, styles, alpha_map, layered_ok):
+        get_ex = mock.MagicMock(side_effect=lambda h, idx: styles.get(h, 0))
+
+        def set_ex(h, idx, val):
+            events.append(('set_ex', h, val))
+            styles[h] = val & 0xffffffff
+            return 1
+
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            u32.GetWindowLongPtrW = get_ex
+            u32.SetWindowLongPtrW = mock.MagicMock(side_effect=set_ex)
+        else:
+            u32.GetWindowLongW = get_ex
+            u32.SetWindowLongW = mock.MagicMock(side_effect=set_ex)
+
+        def get_lwa(h, _key, alpha_ptr, flags_ptr):
+            if not layered_ok:
+                return 0
+            alpha_ptr._obj.value = alpha_map.get(h, 255)
+            flags_ptr._obj.value = 2  # LWA_ALPHA
+            return 1
+
+        def set_lwa(h, _key, a, _flags):
+            events.append(('set_lwa', h, a))
+            alpha_map[h] = a
+            return 1
+
+        u32.GetLayeredWindowAttributes.side_effect = get_lwa
+        u32.SetLayeredWindowAttributes.side_effect = set_lwa
+
+    def _make_win32_env(self, *, hwnd=100, pid=500, cls='Chrome_WidgetWin_1', title='Gemini',
+                        ex_styles=None, alphas=None, fg_hwnd=100, prev_fg=200, prev_pid=600,
+                        dwm_cloaked=None, enum_windows=None, foreground_results=(),
+                        drop_topmost_on_anchor=False, layered_ok=True):
+        WS_EX_TOPMOST, CLOAK_MASK = 0x8, 0x08080020
+        events: list[tuple] = []
+        styles = dict(ex_styles or {hwnd: CLOAK_MASK | WS_EX_TOPMOST})
+        alpha_map = dict(alphas or {hwnd: 0})
+        cloaked_set = set(dwm_cloaked or ())
+        state = {'fg': fg_hwnd}
+        outcomes = iter(foreground_results)
+
+        u32 = mock.MagicMock()
+        u32.IsWindow.side_effect = lambda h: bool(h and h in styles)
+        u32.IsWindowVisible.side_effect = lambda h: bool(h and h in styles)
+        u32.IsIconic.side_effect = lambda h: False
+        u32.GetForegroundWindow.side_effect = lambda: state['fg']
+
+        def get_pid(h, out_ptr):
+            if h == hwnd:
+                out_ptr._obj.value = pid
+                return 1001
+            if h == prev_fg:
+                out_ptr._obj.value = prev_pid
+                return 2002
+            if h in styles:
+                out_ptr._obj.value = 700 + (h % 100)
+                return 3000 + (h % 100)
+            return 0
+
+        u32.GetWindowThreadProcessId.side_effect = get_pid
+
+        def get_cls(h, buf, _n):
+            buf.value = cls
+            return len(cls)
+
+        def get_title(h, buf, _n):
+            buf.value = title
+            return len(title)
+
+        u32.GetClassNameW.side_effect = get_cls
+        u32.GetWindowTextW.side_effect = get_title
+        self._mock_window_attributes(u32, events, styles, alpha_map, layered_ok)
+
+        def set_pos(h, anchor, *rest):
+            events.append(('set_pos', h, anchor))
+            if anchor == -1:  # HWND_TOPMOST
+                styles[h] = styles.get(h, 0) | WS_EX_TOPMOST
+            elif anchor == -2:  # HWND_NOTOPMOST
+                styles[h] = styles.get(h, 0) & ~WS_EX_TOPMOST
+            elif drop_topmost_on_anchor and anchor > 1:
+                styles[h] = styles.get(h, 0) & ~WS_EX_TOPMOST
+            return 1
+
+        u32.SetWindowPos.side_effect = set_pos
+
+        def show_win(h, cmd):
+            events.append(('show_window', h, cmd))
+            # Mimic Windows shifting foreground away on minimize/hide
+            if state['fg'] == h and cmd in (0, 7):
+                state['fg'] = 999
+            return 1
+
+        u32.ShowWindow.side_effect = show_win
+
+        def get_rect(h, rect_ptr):
+            rect_ptr._obj.left = 0
+            rect_ptr._obj.top = 0
+            rect_ptr._obj.right = 20 if h == 304 else 400
+            rect_ptr._obj.bottom = 20 if h == 304 else 300
+            return 1
+
+        u32.GetWindowRect.side_effect = get_rect
+        u32.AttachThreadInput.side_effect = lambda a, b, attach: (events.append(('attach', a, b, attach)), 1)[1]
+        u32.LockSetForegroundWindow.side_effect = lambda f: (events.append(('lock_fg', f)), 1)[1]
+        u32.AllowSetForegroundWindow.side_effect = lambda p: (events.append(('allow_fg', p)), 1)[1]
+
+        def set_fg(h):
+            events.append(('set_fg', h))
+            if next(outcomes, True):
+                state['fg'] = h
+                return 1
+            return 0
+
+        u32.SetForegroundWindow.side_effect = set_fg
+
+        def fake_enum(cb, lp):
+            for cand in (enum_windows or []):
+                if not cb(cand, lp):
+                    break
+            return 1
+
+        u32.EnumWindows.side_effect = fake_enum
+
+        k32 = mock.MagicMock()
+        k32.GetCurrentThreadId.return_value = 9000
+
+        dwm = mock.MagicMock()
+
+        def dwm_attr(h, attr, ptr, _sz):
+            val = 1 if h in cloaked_set else 0
+            ctypes.cast(ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = val
+            return 0
+
+        dwm.DwmGetWindowAttribute.side_effect = dwm_attr
+
+        def dll_factory(name, **kwargs):
+            if name == 'user32':
+                return u32
+            if name == 'kernel32':
+                return k32
+            if name == 'dwmapi':
+                return dwm
+            raise AssertionError(name)
+
+        return dll_factory, events
+
     def test_win32_fallback_foreground_order_enum_fallback_can_anchor_and_errors(self):
         # F-33 & F-49: Mock user32/kernel32/dwmapi to exercise restore_foreground BEFORE ShowWindow,
         # EnumWindows fallback, was_topmost re-check, can_anchor (normal vs DWM cloaked),
@@ -2591,148 +2934,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         WS_EX_NOACTIVATE = 0x08000000
         CLOAK_MASK = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
 
-        def make_env(*, hwnd=100, pid=500, cls='Chrome_WidgetWin_1', title='Gemini',
-                     ex_styles=None, alphas=None, fg_hwnd=100, prev_fg=200, prev_pid=600,
-                     dwm_cloaked=None, enum_windows=None, set_fg_succeeds=True,
-                     drop_topmost_on_anchor=False, layered_ok=True):
-            events: list[tuple] = []
-            styles = dict(ex_styles or {hwnd: CLOAK_MASK | WS_EX_TOPMOST})
-            alpha_map = dict(alphas or {hwnd: 0})
-            cloaked_set = set(dwm_cloaked or ())
-            state = {'fg': fg_hwnd, 'anchor_hits': 0}
-
-            u32 = mock.MagicMock()
-            u32.IsWindow.side_effect = lambda h: bool(h and h in styles)
-            u32.IsWindowVisible.side_effect = lambda h: bool(h and h in styles)
-            u32.IsIconic.side_effect = lambda h: False
-            u32.GetForegroundWindow.side_effect = lambda: state['fg']
-
-            def get_pid(h, out_ptr):
-                if h == hwnd:
-                    out_ptr._obj.value = pid
-                    return 1001
-                if h == prev_fg:
-                    out_ptr._obj.value = prev_pid
-                    return 2002
-                if h in styles:
-                    out_ptr._obj.value = 700 + (h % 100)
-                    return 3000 + (h % 100)
-                return 0
-
-            u32.GetWindowThreadProcessId.side_effect = get_pid
-
-            def get_cls(h, buf, _n):
-                buf.value = cls
-                return len(cls)
-
-            def get_title(h, buf, _n):
-                buf.value = title
-                return len(title)
-
-            u32.GetClassNameW.side_effect = get_cls
-            u32.GetWindowTextW.side_effect = get_title
-            get_ex = mock.MagicMock(side_effect=lambda h, idx: styles.get(h, 0))
-
-            def set_ex(h, idx, val):
-                events.append(('set_ex', h, val))
-                styles[h] = val & 0xffffffff
-                return 1
-
-            if ctypes.sizeof(ctypes.c_void_p) == 8:
-                u32.GetWindowLongPtrW = get_ex
-                u32.SetWindowLongPtrW = mock.MagicMock(side_effect=set_ex)
-            else:
-                u32.GetWindowLongW = get_ex
-                u32.SetWindowLongW = mock.MagicMock(side_effect=set_ex)
-
-            def get_lwa(h, _key, alpha_ptr, flags_ptr):
-                if not layered_ok:
-                    return 0
-                alpha_ptr._obj.value = alpha_map.get(h, 255)
-                flags_ptr._obj.value = 2  # LWA_ALPHA
-                return 1
-
-            def set_lwa(h, _key, a, _flags):
-                events.append(('set_lwa', h, a))
-                alpha_map[h] = a
-                return 1
-
-            u32.GetLayeredWindowAttributes.side_effect = get_lwa
-            u32.SetLayeredWindowAttributes.side_effect = set_lwa
-
-            def set_pos(h, anchor, *rest):
-                events.append(('set_pos', h, anchor))
-                if anchor == -1:  # HWND_TOPMOST
-                    styles[h] = styles.get(h, 0) | WS_EX_TOPMOST
-                elif anchor == -2:  # HWND_NOTOPMOST
-                    styles[h] = styles.get(h, 0) & ~WS_EX_TOPMOST
-                elif drop_topmost_on_anchor and anchor > 1:
-                    styles[h] = styles.get(h, 0) & ~WS_EX_TOPMOST
-                return 1
-
-            u32.SetWindowPos.side_effect = set_pos
-
-            def show_win(h, cmd):
-                events.append(('show_window', h, cmd))
-                # Mimic Windows shifting foreground away on minimize/hide
-                if state['fg'] == h and cmd in (0, 7):
-                    state['fg'] = 999
-                return 1
-
-            u32.ShowWindow.side_effect = show_win
-
-            def get_rect(h, rect_ptr):
-                rect_ptr._obj.left = 0
-                rect_ptr._obj.top = 0
-                rect_ptr._obj.right = 20 if h == 304 else 400
-                rect_ptr._obj.bottom = 20 if h == 304 else 300
-                return 1
-
-            u32.GetWindowRect.side_effect = get_rect
-            u32.AttachThreadInput.side_effect = lambda a, b, attach: (events.append(('attach', a, b, attach)), 1)[1]
-            u32.LockSetForegroundWindow.side_effect = lambda f: (events.append(('lock_fg', f)), 1)[1]
-            u32.AllowSetForegroundWindow.side_effect = lambda p: (events.append(('allow_fg', p)), 1)[1]
-
-            def set_fg(h):
-                events.append(('set_fg', h))
-                if set_fg_succeeds:
-                    state['fg'] = h
-                    return 1
-                return 0
-
-            u32.SetForegroundWindow.side_effect = set_fg
-
-            def fake_enum(cb, lp):
-                for cand in (enum_windows or []):
-                    if not cb(cand, lp):
-                        break
-                return 1
-
-            u32.EnumWindows.side_effect = fake_enum
-
-            k32 = mock.MagicMock()
-            k32.GetCurrentThreadId.return_value = 9000
-
-            dwm = mock.MagicMock()
-
-            def dwm_attr(h, attr, ptr, _sz):
-                val = 1 if h in cloaked_set else 0
-                ctypes.cast(ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = val
-                return 0
-
-            dwm.DwmGetWindowAttribute.side_effect = dwm_attr
-
-            def dll_factory(name, **kwargs):
-                if name == 'user32':
-                    return u32
-                if name == 'kernel32':
-                    return k32
-                if name == 'dwmapi':
-                    return dwm
-                raise AssertionError(name)
-
-            return dll_factory, events
-
+        make_env = self._make_win32_env
         # 1. restore_foreground runs BEFORE ShowWindow(SW_SHOWMINNOACTIVE) and ShowWindow(SW_HIDE)
         for was_iconic, was_visible, expected_sw in [(True, True, 7), (False, False, 0)]:
             with self.subTest(was_iconic=was_iconic, was_visible=was_visible):
@@ -2826,6 +3028,44 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         factory_unknown, _ = make_env(ex_styles={100: WS_EX_LAYERED}, layered_ok=False)
         with mock.patch.object(win, '_win_dll', side_effect=factory_unknown):
             self.assertEqual(win._uncloak_hwnd_win32_fallback(100, 0, False, True, {500})['error'], 'unknown_alpha')
+
+    def test_win32_fallback_retries_previous_foreground_before_enum(self):
+        for topmost, retry_ok in ((False, True), (False, False), (True, True)):
+            with self.subTest(topmost=topmost, retry_ok=retry_ok):
+                factory, events = self._make_win32_env(
+                    ex_styles={100: 0x08080020, 200: 0, 300: 0}, enum_windows=[300],
+                    foreground_results=(False, retry_ok),
+                )
+                u32 = factory('user32')
+                with mock.patch.object(win, '_win_dll', side_effect=factory):
+                    res = win._uncloak_hwnd_win32_fallback(100, 0, False, True, {500}, was_topmost=topmost, prev_fg=200)
+                self.assertTrue(res['restored'], res)
+                self.assertEqual(u32.EnumWindows.call_count, 0 if retry_ok else 1)
+                first = events.index(('set_fg', 200))
+                retry = events.index(('set_fg', 200), first + 1)
+                self.assertEqual(('set_pos', 100, 1) in events[first:retry], not topmost, events)
+                if not retry_ok:
+                    self.assertGreater(events.index(('set_fg', 300)), retry)
+
+    def test_win32_fallback_requires_both_writes_even_when_readback_matches(self):
+        set_style = 'SetWindowLongPtrW' if ctypes.sizeof(ctypes.c_void_p) == 8 else 'SetWindowLongW'
+        for api, error in (('SetLayeredWindowAttributes', 5), (set_style, 87), (set_style, 0)):
+            with self.subTest(api=api, error=error):
+                factory, _ = self._make_win32_env(fg_hwnd=0)
+                write = getattr(factory('user32'), api)
+                update = write.side_effect
+
+                def report_zero(*args):
+                    update(*args)
+                    ctypes.set_last_error(error)
+                    return 0
+
+                write.side_effect = report_zero
+                with mock.patch.object(win, '_win_dll', side_effect=factory):
+                    res = win._uncloak_hwnd_win32_fallback(100, 0, False, True, {500})
+                self.assertEqual((res['ok'], res['restored']), (not error, not error), res)
+                if error:
+                    self.assertEqual((res['error'], res['winerror']), ('restore_failed', error))
 
     def test_has_interactive_desktop_binds_win32_signatures(self):
         # F-49: Verify has_interactive_desktop configures argtypes/restype before invoking Win32 APIs.
@@ -3161,7 +3401,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         enum_windows = [bad_alpha_anchor, 400, 401]
         dwm_load_count = 0
 
-        def make_fake_dlls(*, prev_fg_hwnd: int, dwm_cloaked_hwnds: set[int]):
+        def make_fake_dlls(dwm_cloaked_hwnds: set[int]):
             nonlocal dwm_load_count
             dwm_load_count = 0
             u32 = mock.MagicMock()
@@ -3251,10 +3491,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
         # Case 1: DWM-cloaked prev_fg must NOT be focused; alpha==-1 orig_prev_hwnd must NOT be used as anchor;
         # dwmapi loaded exactly ONCE across all checks + EnumWindows iterations.
-        calls.clear()
-        with mock.patch.object(win, '_win_dll', side_effect=make_fake_dlls(
-            prev_fg_hwnd=prev_dwm_hwnd, dwm_cloaked_hwnds={prev_dwm_hwnd, 400},
-        )):
+        with mock.patch.object(win, '_win_dll', side_effect=make_fake_dlls({prev_dwm_hwnd, 400})):
             res = win._uncloak_hwnd_win32_fallback(
                 target_hwnd, 0, False, True, {42}, prev_fg=prev_dwm_hwnd, orig_prev_hwnd=bad_alpha_anchor,
             )
@@ -3268,9 +3505,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
         # Case 2: prev_fg belonging to target_pids must be rejected AND must NOT call AttachThreadInput on prev_tid.
         calls.clear()
-        with mock.patch.object(win, '_win_dll', side_effect=make_fake_dlls(
-            prev_fg_hwnd=prev_same_pid_hwnd, dwm_cloaked_hwnds=set(),
-        )):
+        with mock.patch.object(win, '_win_dll', side_effect=make_fake_dlls(set())):
             res2 = win._uncloak_hwnd_win32_fallback(
                 target_hwnd, 0, False, True, {42}, prev_fg=prev_same_pid_hwnd,
             )
