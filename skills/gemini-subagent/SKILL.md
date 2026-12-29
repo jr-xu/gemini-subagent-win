@@ -86,8 +86,10 @@ reply fallback if Gemini replies only in chat).
    - **Approval**: `needs_approval` is terminal for `dock wait`. A single-task
      or `--any` wait exits immediately with `ok: false`. Ask the user to open
      `conversation_url` and click `允许`. Never bypass approval. Gemini resumes
-     the same task. Reconcile `result.md` with
-     `gemini_task_status(task_id, include_reply=false)` or a new `dock wait`.
+     the same task; wait for `result.md` to appear, then call
+     `gemini_task_status(task_id, include_reply=false)` to reconcile (`dock wait`
+     on a `needs_approval` task only harvests an already-written `result.md` and
+     otherwise exits immediately with `ok: false`).
 5. **Parallel dispatch, prompting & isolation**:
    - **Never fan out on an unmounted folder**: Check `mounted_folders` via
      `gemini_dock_info` first. If `<cwd>` is missing, send **one** task first
@@ -152,11 +154,12 @@ Call `gemini_dock_info` on the first call in a session or after any error:
   WebView DOM. Ask the user to dismiss it before retrying.
 - If `<cwd>` is missing from `mounted_folders`, submit just one task first.
 - On `needs_approval: true`, pause submissions. The `needs_approval` status
-  is terminal for that task. A single-task `dock wait` exits immediately
-  with `ok: false`. Ask the user to open
-  `conversation_url` and click `允许` (never bypass). The same task resumes.
-  Re-check with `gemini_task_status(task_id, include_reply=false)` or start
-  a new `dock wait` to reconcile `result.md`.
+  is terminal for `dock wait` (a single-task or `--any` wait exits immediately
+  with `ok: false`). Ask the user to open `conversation_url` and click `允许`
+  (never bypass). The same task resumes; wait for `result.md` to appear, then
+  call `gemini_task_status(task_id, include_reply=false)` to reconcile (`dock
+  wait` on a `needs_approval` task only harvests an already-written `result.md`
+  and exits immediately with `ok: false` while Gemini is still generating).
 
 ## Step 2: Invoke MCP Tools & Zero-Token Wait
 
@@ -207,7 +210,7 @@ Call `gemini_dock_info` on the first call in a session or after any error:
 | Status / `error_code` | Action |
 |---|---|
 | `needs_login` | Ask the user to sign in. |
-| `needs_approval` | Terminal for `dock wait`. Single-task or `--any` waits exit immediately with `ok: false`. Ask the user to open `conversation_url` and click `允许` (never bypass). The same task resumes. Reconcile `result.md` via `gemini_task_status(task_id, include_reply=false)` or a new `dock wait`. |
+| `needs_approval` | Terminal for `dock wait`. Single-task or `--any` waits exit immediately with `ok: false`. Ask the user to open `conversation_url` and click `允许` (never bypass). The same task resumes; wait for `result.md` to appear and call `gemini_task_status(task_id, include_reply=false)` to reconcile (`dock wait` on a `needs_approval` task only harvests an already-written `result.md` and otherwise exits immediately with `ok: false`). |
 | `window_blocked_by_approval` / `user_draft_present` | Ask user to resolve the pending approval at `blocked_url` or clear/send their unsent composer draft; never overwrite drafts. |
 | `dock_busy` | Foreground or target conversation is busy; stop dispatching remaining batch tracks and wait until idle. |
 | `startup_timeout` | Check `gemini_dock_info` (`iconic`, `has_input`, `url`, `controls_summary`): ask user to restore a minimized/suspended window or switch back to `/app`. |

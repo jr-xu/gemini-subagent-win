@@ -2779,6 +2779,108 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual((res_q['status'], res_q['error_code']), ('cancelled', 'cancelled'))
         self.assertFalse(self.driver.calls)
 
+    def test_f17_pre_submit_base_exception_marks_interrupted_stop_confirmed(self):
+        first = self.svc.run_task('seed session', cwd=str(self.proj), new_chat=True)
+        self.assertTrue(first['ok'], first)
+        self.driver.stop_conv_calls.clear()
+
+        for label, invoke in (
+            ('new_chat', lambda on_created: self.svc.run_task('pre-submit', cwd=str(self.proj), new_chat=True, on_task_created=on_created)),
+            ('followup', lambda on_created: self.svc.followup(first['session_id'], 'pre-submit followup', on_task_created=on_created)),
+        ):
+            with self.subTest(case=label):
+                created: list[str] = []
+                with (
+                    mock.patch.object(self.driver, 'ensure_running', side_effect=KeyboardInterrupt),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    invoke(created.append)
+                tid, = created
+                row = self.db.get_dock_task(tid)
+                self.assertEqual((row['status'], row['error_code']), ('interrupted', 'interrupted_stopped'))
+                self.assertTrue(row['finished_at'])
+                status = self.svc.get_task_status(tid)
+                self.assertTrue(status['stop_confirmed'])
+                cancel = self.svc.cancel_task(tid)
+                self.assertEqual((cancel['ok'], cancel['cancelled'], cancel['stop_confirmed'], cancel['status']),
+                                 (True, False, True, 'interrupted'))
+                self.assertFalse(self.svc._find_busy_session_task(row['session_id']))
+        self.assertEqual(self.driver.stop_conv_calls, [])
+
+    def test_f18_finish_task_reconciles_reaped_result_file_only(self):
+        # 1. Validated result.md survives a concurrent stale_lease_expired reap right before commit.
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('VALIDATED_AFTER_REAP', encoding='utf-8')
+        other_db = self.enterContext(db_mod.BusDB(self.db.path))
+        orig_commit = self.svc._commit_reply
+        reaped = [False]
+
+        def reap_before_commit(task_id, **kwargs):
+            if not reaped[0] and not kwargs.get('reconcile'):
+                reaped[0] = True
+                other_db.update_dock_task(task_id, heartbeat_at='2000-01-01T00:00:00+00:00')
+                other_db.reap_stale_dock_tasks()
+                self.assertEqual(other_db.get_dock_task(task_id)['error_code'], 'stale_lease_expired')
+            return orig_commit(task_id, **kwargs)
+
+        with mock.patch.object(self.svc, '_commit_reply', side_effect=reap_before_commit):
+            res = self.svc.run_task('reaped race', cwd=str(self.proj), new_chat=True)
+        self.assertTrue(reaped[0])
+        self.assertTrue(res['ok'], res)
+        self.assertEqual((res['status'], res['reply_source'], res['reply_text'], res['turns']),
+                         ('completed', 'result_file', 'VALIDATED_AFTER_REAP', 1))
+        self.assertEqual(self.db.get_dock_task(res['task_id'])['status'], 'completed')
+
+        # 2. owner_exited reaped row also reconciles for result_file, while UIA and confirmed stops never overwrite.
+        for label, status_in, code_in, fin_in, source, expected_status, expected_turns in (
+            ('owner_exited_file', 'interrupted', 'owner_exited', cfg_mod.utc_now(), 'result_file', 'completed', 1),
+            ('stale_uia', 'interrupted', 'stale_lease_expired', cfg_mod.utc_now(), 'uia', 'interrupted', 0),
+            ('interrupted_stopped_file', 'interrupted', 'interrupted_stopped', cfg_mod.utc_now(), 'result_file', 'interrupted', 0),
+            ('confirmed_cancelled_file', 'cancelled', 'cancelled', cfg_mod.utc_now(), 'result_file', 'cancelled', 0),
+        ):
+            with self.subTest(case=label):
+                sid = f'sess_f18_{label}'
+                tid = f'task_f18_{label}'
+                sess = self.db.create_dock_session(dict(session_id=sid, cwd=str(self.proj), conversation_id=tid))
+                self.db.create_dock_task(dict(
+                    task_id=tid, session_id=sid, status=status_in, error_code=code_in, finished_at=fin_in,
+                ))
+                out = self.svc._finish_task(
+                    task_id=tid, session=dict(sess), status='completed', reply_text='RECONCILED_OK',
+                    reply_source=source, increment_turn=True, cwd=self.proj,
+                )
+                self.assertEqual(out['status'], expected_status)
+                self.assertEqual(self.db.get_dock_session(sid)['turns'], expected_turns)
+
+    def test_f24_flag_missing_uia_result_delegates_reparse_check(self):
+        # 1. Non-surrogate reparse point (e.g., CompactOS/WOF) must not be rejected before _read_result_file_checked.
+        path = self.proj / 'wof_result.md'
+        path.write_text('VALID_WOF_REPLY', encoding='utf-8')
+        real_stat = path.lstat()
+        wof_stat = mock.Mock(
+            st_mode=real_stat.st_mode,
+            st_size=real_stat.st_size,
+            st_mtime_ns=real_stat.st_mtime_ns,
+            st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            st_reparse_tag=0x80000017,
+        )
+        out = dict(status='completed', reply_source='uia', cwd=str(self.proj), result_path=str(path))
+        with (
+            mock.patch.object(Path, 'lstat', return_value=wof_stat),
+            mock.patch.object(dock_mod, '_read_result_file_checked', return_value=('VALID_WOF_REPLY', '', '', True)) as read_fn,
+        ):
+            dock_mod._flag_missing_uia_result(out)
+        read_fn.assert_called_once_with(path, root_dir=self.proj)
+        self.assertNotIn('result_file_missing', out)
+
+        # 2. Real name-surrogate reparse point (directory junction) is still flagged missing.
+        target = self.tmp / 'f24_junc_target'
+        target.mkdir()
+        junc = self.proj / 'junc_result.md'
+        self._mk_junction(junc, target)
+        out_junc = dict(status='completed', reply_source='uia', cwd=str(self.proj), result_path=str(junc))
+        dock_mod._flag_missing_uia_result(out_junc)
+        self.assertTrue(out_junc.get('result_file_missing'))
+
 
 if __name__ == '__main__':
     unittest.main()

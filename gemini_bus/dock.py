@@ -532,9 +532,8 @@ def _flag_missing_uia_result(out: dict) -> None:
         path = Path(out['result_path'])
         root = Path(out['cwd']) if out.get('cwd') else None
         with suppress(OSError, ValueError):
-            if not getattr(path.lstat(), 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                if _read_result_file_checked(path, root_dir=root)[0]:
-                    return
+            if _read_result_file_checked(path, root_dir=root)[0]:
+                return
     out['result_file_missing'] = True
 
 
@@ -2233,6 +2232,24 @@ class GeminiDockService:
             return {**committed, **fields}
         return self.db.get_dock_task(task_id) or committed
 
+    def _commit_completed_reply(
+        self, task_id: str, *, reply_text: str, reply_source: str, summary: str, finished_at: str, model: str,
+    ) -> tuple[bool, int | None]:
+        saved, new_turns = self._commit_reply(
+            task_id, reply_text=reply_text, reply_source=reply_source, summary=summary,
+            finished_at=finished_at, model=model,
+        )
+        if not saved and reply_source == 'result_file':
+            existing = self.db.get_dock_task(task_id)
+            if existing and (existing['status'], existing.get('error_code')) in (
+                ('interrupted', 'owner_exited'), ('interrupted', 'stale_lease_expired'),
+            ):
+                return self._commit_reply(
+                    task_id, reply_text=reply_text, reply_source=reply_source, summary=summary,
+                    finished_at=finished_at, model=model, reconcile=True,
+                )
+        return saved, new_turns
+
     def _finish_task(
         self,
         *,
@@ -2275,7 +2292,7 @@ class GeminiDockService:
                 error_code = 'interrupted_stopped'
             summary = _summarize_reply(reply_text) if reply_text else error_message
             if status == 'completed' and increment_turn:
-                saved, new_turns = self._commit_reply(
+                saved, new_turns = self._commit_completed_reply(
                     task_id, reply_text=reply_text, reply_source=reply_source, summary=summary,
                     finished_at=db_finished_at, model=eff_model,
                 )
@@ -2484,7 +2501,7 @@ class _DockTask:
                         self.entry.get('submitted')
                         or (self.submit_invoked and self.entry.get('conversation_id'))
                     )
-                stopped = False
+                stopped = not should_stop
                 if should_stop:
                     with suppress(BaseException):
                         stopped = svc._stop_once(self.entry)
