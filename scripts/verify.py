@@ -30,6 +30,11 @@ CS_FILES = (
     REPO_ROOT / 'gemini_bus' / 'dock_uia_win32.cs',
 )
 _WINDLL_RE = re.compile(r'\bctypes\.windll\b')
+_LOCAL_USER_PATH_RE = re.compile(
+    r'(?i)(?:[A-Z]:[/\\]+Users[/\\]+|(?<![A-Za-z0-9_])/(?:Users|home)/)'
+    r'(?![<{$%])(?!(?:user|username|your[-_]?user|example|alice|bob)[/\\])'
+    r'[A-Za-z0-9._-]+[/\\]'
+)
 
 
 def _iter_hygiene_files() -> list[Path]:
@@ -39,7 +44,7 @@ def _iter_hygiene_files() -> list[Path]:
             entry.name in LF_NAMES or entry.suffix.lower() in LF_SUFFIXES or entry.suffix.lower() == '.cmd'
         ):
             files.append(entry)
-    for subdir in ('gemini_bus', 'tests', 'scripts', 'doc', '.github'):
+    for subdir in ('gemini_bus', 'tests', 'scripts', 'doc', 'skills', '.github'):
         base = REPO_ROOT / subdir
         if not base.is_dir():
             continue
@@ -109,7 +114,11 @@ def step_hygiene() -> list[str]:
             if b'\r' in raw:
                 errors.append(f'{rel}: must use LF line endings (found CR/CRLF)')
 
-        if path.suffix.lower() == '.py' and path.relative_to(REPO_ROOT).parts[0] in ('gemini_bus', 'tests', 'scripts'):
+        rel_parts = path.relative_to(REPO_ROOT).parts
+        if (rel_parts[0] in ('gemini_bus', 'scripts') or path.suffix.lower() == '.cmd') and _LOCAL_USER_PATH_RE.search(text):
+            errors.append(f'{rel}: forbidden local user path literal')
+
+        if path.suffix.lower() == '.py' and rel_parts[0] in ('gemini_bus', 'tests', 'scripts'):
             if path.relative_to(REPO_ROOT).parts[0] == 'gemini_bus' and _WINDLL_RE.search(text):
                 errors.append(f'{rel}: forbidden ctypes.windll reference')
             try:

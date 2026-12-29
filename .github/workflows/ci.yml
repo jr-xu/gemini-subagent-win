@@ -56,19 +56,42 @@ jobs:
         run: python -B -X utf8 -m pip install git+https://github.com/jr-xu/maxwell@b7260bedd015afcf1489df1289a68542cd33966f
       - name: Run maxwell strict gate
         run: maxwell check --strict
-      - name: Reject new or increased baseline exemptions
-        if: github.event_name == 'pull_request'
+      - name: Reject new baseline exemptions or loosened thresholds
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
-          git fetch --no-tags --depth=1 origin "refs/heads/$env:GITHUB_BASE_REF"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:EVENT_NAME -eq 'pull_request') {
+            git fetch --no-tags --depth=1 origin "refs/heads/$env:BASE_REF"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $baseRev = 'FETCH_HEAD'
+          } else {
+            git fetch --no-tags --depth=1 origin "$env:PUSH_BEFORE"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $baseRev = $env:PUSH_BEFORE
+          }
+          $env:BASE_REV = $baseRev
           @'
-          import json, subprocess
+          import json, os, subprocess, tomllib
           from pathlib import Path
 
-          path = '.maxwell_baseline.json'
-          base = json.loads(subprocess.check_output(['git', 'show', 'FETCH_HEAD:' + path]))['counts']
-          current = json.loads(Path(path).read_bytes())['counts']
-          added = [key for key, count in current.items() if key not in base or count > base[key]]
+          base_rev = os.environ['BASE_REV']
+          base_json = json.loads(subprocess.check_output(['git', 'show', f'{base_rev}:.maxwell_baseline.json']))['counts']
+          cur_json = json.loads(Path('.maxwell_baseline.json').read_bytes())['counts']
+          added = [key for key, count in cur_json.items() if key not in base_json or count > base_json[key]]
           if added:
               raise SystemExit('New or increased baseline exemptions: ' + ', '.join(sorted(added)))
+
+          base_cfg = tomllib.loads(subprocess.check_output(['git', 'show', f'{base_rev}:maxwell.toml']).decode('utf-8'))
+          cur_cfg = tomllib.loads(Path('maxwell.toml').read_text(encoding='utf-8'))
+          for section in ('docs', 'code', 'disk'):
+              if base_cfg.get(section, {}).get('mode') == 'strict' and cur_cfg.get(section, {}).get('mode') != 'strict':
+                  raise SystemExit(f'maxwell.toml weakened [{section}].mode from strict')
+          for field in ('max_cc', 'max_func_lines'):
+              bval = int(base_cfg.get('code', {}).get(field, 0))
+              cval = int(cur_cfg.get('code', {}).get(field, 0))
+              if bval > 0 and (cval <= 0 or cval > bval):
+                  raise SystemExit(f'maxwell.toml loosened [code].{field}: {bval} -> {cval}')
           '@ | python -B -X utf8 -
