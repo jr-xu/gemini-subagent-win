@@ -270,25 +270,33 @@ class TestMCPServer(MCPCase):
                     send(item)
                 return [receive() for item in messages if isinstance(item, str) or 'id' in item]
 
-        # 1. Core JSON-RPC + tools/list + dock_info + run_task (JSONL)
-        resps = run_rpc_session([
-            {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}},
-            {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
-            {'jsonrpc': '2.0', 'id': 2, 'method': 'ping'},
-            {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'},
-            {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call', 'params': {'name': 'gemini_dock_info', 'arguments': {}}},
-            {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'Hello MCP', 'new_chat': True}}},
-            # Error cases
-            {'jsonrpc': '2.0', 'id': 8, 'method': 'tools/call', 'params': {'name': 'nonexistent_tool', 'arguments': {}}},
-            {'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'hi', 'bogus_arg': 1}}},
-            {'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'hi', 'timeout': -5}}},
-            {'jsonrpc': '2.0', 'id': 11, 'method': 'unknown/method'},
-            '{not valid json',
-        ], framing='jsonl')
+        # 1. Core JSON-RPC + tools/list + dock_info + run_task + task_status (JSONL)
+        with self._mcp_pipe(self.svc, framing='jsonl') as (_, send, receive, _, _):
+            inputs = [
+                {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}},
+                {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                {'jsonrpc': '2.0', 'id': 2, 'method': 'ping'},
+                {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'},
+                {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call', 'params': {'name': 'gemini_dock_info', 'arguments': {}}},
+                {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'Hello MCP', 'new_chat': True}}},
+                # Error cases
+                {'jsonrpc': '2.0', 'id': 8, 'method': 'tools/call', 'params': {'name': 'nonexistent_tool', 'arguments': {}}},
+                {'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'hi', 'bogus_arg': 1}}},
+                {'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'hi', 'timeout': -5}}},
+                {'jsonrpc': '2.0', 'id': 11, 'method': 'unknown/method'},
+                '{not valid json',
+            ]
+            for item in inputs:
+                send(item)
+            resps = [receive() for item in inputs if isinstance(item, str) or 'id' in item]
+            by_id = {r.get('id'): r for r in resps if 'id' in r and r['id'] is not None}
+            run_payload = json.loads(by_id[5]['result']['content'][0]['text'])
+            send({'jsonrpc': '2.0', 'id': 12, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': run_payload['task_id'], 'wait_seconds': 5}}})
+            done_first = json.loads(receive()['result']['content'][0]['text'])
+            self.assertEqual((done_first['status'], done_first['turns']), ('completed', 1))
 
         # notifications/initialized produces NO response -> 10 responses for 11 inputs
         self.assertEqual(len(resps), 10)
-        by_id = {r.get('id'): r for r in resps if 'id' in r and r['id'] is not None}
         self.assertEqual(by_id[1]['result']['protocolVersion'], '2025-03-26')
         self.assertEqual(by_id[1]['result']['serverInfo']['version'], gemini_bus.__version__)
         self.assertEqual(by_id[2]['result'], {})
@@ -304,8 +312,8 @@ class TestMCPServer(MCPCase):
         dock_info_payload = json.loads(by_id[4]['result']['content'][0]['text'])
         self.assertTrue(dock_info_payload['ok'])
 
-        run_payload = json.loads(by_id[5]['result']['content'][0]['text'])
         self.assertTrue(run_payload['ok'])
+        self.assertEqual(run_payload['status'], 'running')
         self.assertFalse(by_id[5]['result']['isError'])
         sess_id = run_payload['session_id']
         task_id = run_payload['task_id']
@@ -330,30 +338,35 @@ class TestMCPServer(MCPCase):
         self.assertEqual(len(parse_errs), 1)
 
         # 2. Follow-up + task status over Content-Length framing (match responses by JSON-RPC id)
-        lsp_resps = run_rpc_session([
-            {'jsonrpc': '2.0', 'id': 20, 'method': 'tools/call', 'params': {'name': 'gemini_followup', 'arguments': {'session_id': sess_id, 'prompt': 'Follow-up via LSP'}}},
-            {'jsonrpc': '2.0', 'id': 21, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': task_id}}},
-        ], framing='lsp')
-        self.assertEqual(len(lsp_resps), 2)
-        lsp_by_id = {r['id']: r for r in lsp_resps}
-        fol_payload = json.loads(lsp_by_id[20]['result']['content'][0]['text'])
-        self.assertTrue(fol_payload['ok'])
-        self.assertEqual(fol_payload['session_id'], sess_id)
-        self.assertEqual(fol_payload['turns'], 2)
-        st_payload = json.loads(lsp_by_id[21]['result']['content'][0]['text'])
-        self.assertTrue(st_payload['found'])
-        self.assertEqual(st_payload['task_id'], task_id)
+        with self._mcp_pipe(self.svc, framing='lsp') as (_, send, receive, _, _):
+            send({'jsonrpc': '2.0', 'id': 20, 'method': 'tools/call', 'params': {'name': 'gemini_followup', 'arguments': {'session_id': sess_id, 'prompt': 'Follow-up via LSP'}}})
+            fol_resp = receive()
+            self.assertEqual(fol_resp['id'], 20)
+            fol_payload = json.loads(fol_resp['result']['content'][0]['text'])
+            self.assertTrue(fol_payload['ok'])
+            self.assertEqual(fol_payload['session_id'], sess_id)
+            self.assertEqual(fol_payload['status'], 'running')
+            send({'jsonrpc': '2.0', 'id': 21, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': fol_payload['task_id'], 'wait_seconds': 5}}})
+            st_resp = receive()
+            self.assertEqual(st_resp['id'], 21)
+            st_payload = json.loads(st_resp['result']['content'][0]['text'])
+            self.assertTrue(st_payload['found'])
+            self.assertEqual((st_payload['status'], st_payload['turns']), ('completed', 2))
 
-        # Exercise both long-running methods with the opposite framing too.
+        # Exercise both write methods with the opposite framing too.
         for framing, name, args in (
             ('lsp', 'gemini_run_task', {'cwd': str(self.proj), 'prompt': 'Run over LSP'}),
             ('jsonl', 'gemini_followup', {'session_id': sess_id, 'prompt': 'Follow up over JSONL'}),
         ):
-            response, = run_rpc_session([{
-                'jsonrpc': '2.0', 'id': 22, 'method': 'tools/call', 'params': {'name': name, 'arguments': args},
-            }], framing=framing)
-            self.assertFalse(response['result']['isError'])
-            self.assertEqual(json.loads(response['result']['content'][0]['text'])['status'], 'completed')
+            with self._mcp_pipe(self.svc, framing=framing) as (_, send, receive, _, _):
+                send({'jsonrpc': '2.0', 'id': 22, 'method': 'tools/call', 'params': {'name': name, 'arguments': args}})
+                response = receive()
+                self.assertFalse(response['result']['isError'])
+                dispatched = json.loads(response['result']['content'][0]['text'])
+                self.assertEqual(dispatched['status'], 'running')
+                send({'jsonrpc': '2.0', 'id': 23, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': dispatched['task_id'], 'wait_seconds': 5}}})
+                done = json.loads(receive()['result']['content'][0]['text'])
+                self.assertEqual(done['status'], 'completed')
 
     def test_real_gemini_bus_mcp_cmd_subprocess_zero_stray_stdout(self):
         cmd_file = REPO_ROOT / 'gemini-subagent-mcp.cmd'
@@ -420,26 +433,46 @@ class TestMCPServer(MCPCase):
         service = mock.Mock(spec=dock_mod.GeminiDockService)
         server = mcp_mod.MCPServer(service=service)
         definitions = {t['name']: t for t in mcp_mod.TOOL_DEFINITIONS}
+        # Write tools are strictly fast-return async (no 'wait' parameter).
         for name, fn, args in (
             ('gemini_run_task', service.run_task, dict(cwd=str(self.proj), prompt='task')),
             ('gemini_followup', service.followup, dict(session_id='one', prompt='followup')),
         ):
             schema = definitions[name]['inputSchema']
-            self.assertNotIn('wait', schema['required'])
-            prop = schema['properties']['wait']
-            self.assertEqual(prop['type'], 'boolean')
-            self.assertIs(prop['default'], True)
-            fn.return_value = dict(ok=True)
-            msg = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name=name, arguments=args))
-            for invalid in (None, 0, 1, 'false', [], {}):
-                args['wait'] = invalid
-                self.assertEqual(server.handle_request(msg)['error']['code'], -32602)
+            self.assertNotIn('wait', schema['properties'])
+            fn.return_value = dict(ok=True, status='running')
+            bad_msg = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name=name, arguments={**args, 'wait': True}))
+            self.assertEqual(server.handle_request(bad_msg)['error']['code'], -32602)
             fn.assert_not_called()
-            del args['wait']
-            for options in ({}, {'wait': False}, {'wait': True}):
-                args.update(options)
-                self.assertFalse(server.handle_request(msg)['result']['isError'])
-                self.assertIs(fn.call_args.kwargs['wait'], options.get('wait', True))
+            ok_msg = dict(jsonrpc='2.0', id=2, method='tools/call', params=dict(name=name, arguments=args))
+            self.assertFalse(server.handle_request(ok_msg)['result']['isError'])
+            self.assertIs(fn.call_args.kwargs['wait'], False)
+
+        # Read tool gemini_task_status owns bounded wait_seconds (0..165, default 0).
+        st_schema = definitions['gemini_task_status']['inputSchema']
+        self.assertNotIn('wait_seconds', st_schema['required'])
+        wprop = st_schema['properties']['wait_seconds']
+        self.assertEqual(wprop['type'], 'number')
+        self.assertEqual(wprop['default'], 0)
+        for invalid in (None, True, False, -1, -0.1, float('inf'), float('nan'), '10', [], {}):
+            res = server.handle_request(dict(
+                jsonrpc='2.0', id=3, method='tools/call',
+                params=dict(name='gemini_task_status', arguments=dict(task_id='t1', wait_seconds=invalid)),
+            ))
+            self.assertEqual(res['error']['code'], -32602)
+        service.get_task_status.return_value = dict(found=True, status='running', ok=True)
+        service.wait_task_status.return_value = dict(found=True, status='completed', ok=True)
+        self.assertFalse(server.handle_request(dict(
+            jsonrpc='2.0', id=4, method='tools/call',
+            params=dict(name='gemini_task_status', arguments=dict(task_id='t1', wait_seconds=0)),
+        ))['result']['isError'])
+        service.get_task_status.assert_called_once_with('t1')
+        service.wait_task_status.assert_not_called()
+        self.assertFalse(server.handle_request(dict(
+            jsonrpc='2.0', id=5, method='tools/call',
+            params=dict(name='gemini_task_status', arguments=dict(task_id='t1', wait_seconds=999)),
+        ))['result']['isError'])
+        self.assertEqual(service.wait_task_status.call_args.kwargs['wait_seconds'], mcp_mod.MCP_MAX_WAIT_SECONDS)
         for term in ('stop_confirmed', 'result.md', 'queued', 'running', 'needs_approval', 'unconfirmed cancelled'):
             self.assertIn(term, definitions['gemini_task_status']['description'])
 
@@ -453,7 +486,7 @@ class TestMCPServer(MCPCase):
                 self.assertFalse(response['result']['isError'], response)
                 return json.loads(response['result']['content'][0]['text'])
 
-            first = call(1, 'gemini_run_task', prompt='first', cwd=str(self.proj), wait=False)
+            first = call(1, 'gemini_run_task', prompt='first', cwd=str(self.proj))
             self.assertEqual(first['status'], 'running')
             self._wait_until(lambda: not server._inflight, 'submit RPC did not finish')
             send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=1)))
@@ -462,10 +495,10 @@ class TestMCPServer(MCPCase):
             done = call(3, 'gemini_task_status', task_id=first['task_id'], include_reply=True)
             self.assertEqual((done['reply_text'], done['turns'], done['stop_confirmed']), ('complete', 1, True))
             self.assertFalse(self.driver.stop_conv_calls)
-            follow = call(4, 'gemini_followup', prompt='next', session_id=first['session_id'], wait=False)
+            follow = call(4, 'gemini_followup', prompt='next', session_id=first['session_id'])
             self.assertEqual((follow['status'], follow['turns']), ('running', 1))
             self.assertTrue(call(5, 'gemini_cancel_task', task_id=follow['task_id'])['stop_confirmed'])
-            last = call(6, 'gemini_run_task', prompt='last', cwd=str(self.proj), wait=False)
+            last = call(6, 'gemini_run_task', prompt='last', cwd=str(self.proj))
             self._wait_until(lambda: not server._inflight, 'last RPC did not finish')
             watcher = self.svc._watchers[last['task_id']]
         self.assertFalse(watcher.is_alive())
@@ -484,7 +517,7 @@ class TestMCPServer(MCPCase):
         self.driver.on_fast_submit = submit
         with self._mcp_pipe(self.svc, release) as (server, send, receive, _, _):
             send(dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(
-                name='gemini_run_task', arguments=dict(prompt='slow submit', cwd=str(self.proj), wait=False),
+                name='gemini_run_task', arguments=dict(prompt='slow submit', cwd=str(self.proj)),
             )))
             self.assertTrue(entered.wait(3))
             entry = server._inflight[mcp_mod._req_key(1)]
@@ -508,9 +541,11 @@ class TestMCPServer(MCPCase):
             self.assertIs(schemas[name]['additionalProperties'], False)
             self.assertNotIn('mode', schemas[name]['properties'])
             self.assertNotIn('use_bus', schemas[name]['properties'])
+            self.assertNotIn('wait', schemas[name]['properties'])
             required = {'cwd': str(self.proj)} if name == 'gemini_run_task' else {'session_id': 'sid'}
             for extra in ({}, {**required, 'mode': 'chat'}, {**required, 'mode': 'task'},
-                          {**required, 'use_bus': True}, {**required, 'use_bus': False}):
+                          {**required, 'use_bus': True}, {**required, 'use_bus': False},
+                          {**required, 'wait': True}, {**required, 'wait': False}):
                 with self.subTest(name=name, extra=extra):
                     response = server.handle_request({
                         'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
@@ -605,7 +640,11 @@ class TestMCPServer(MCPCase):
                 self.assertNotIn('finalized_task_ids', result)
 
     def test_mcp_nonblocking_cancel_and_protocol_hardening(self):
-        # 1. Real pipe-backed concurrent MCP test: ping & notifications/cancelled work while gemini_run_task is in flight!
+        # 1. Real pipe-backed concurrent MCP test:
+        #    (a) gemini_run_task returns task_id immediately;
+        #    (b) while gemini_task_status(wait_seconds=30) is long-polling, ping responds immediately;
+        #    (c) notifications/cancelled on gemini_task_status stops ONLY waiting without killing the task;
+        #    (d) explicit gemini_cancel_task cancels the running task.
         self.driver.on_fast_submit = None
 
         with self._mcp_pipe(self.svc) as (srv, send_line, recv_line, _, _):
@@ -613,24 +652,33 @@ class TestMCPServer(MCPCase):
             init_resp = recv_line()
             self.assertEqual(init_resp['id'], 1)
 
-            # Start slow task (id=2)
             send_line({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'Long MCP task', 'new_chat': True}}})
+            run_resp = recv_line()
+            self.assertEqual(run_resp['id'], 2)
+            task_id = json.loads(run_resp['result']['content'][0]['text'])['task_id']
             self.assertTrue(self.driver.wait_started.wait(timeout=3.0))
 
-            # While id=2 is blocked, ping (id=3) MUST respond immediately!
+            # Long-poll status (id=30); while blocked, ping (id=3) MUST respond immediately!
+            send_line({'jsonrpc': '2.0', 'id': 30, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': task_id, 'wait_seconds': 30}}})
+            self._wait_until(lambda: mcp_mod._req_key(30) in srv._inflight, 'status long-poll not registered')
             send_line({'jsonrpc': '2.0', 'id': 3, 'method': 'ping'})
             ping_resp = recv_line()
             self.assertEqual(ping_resp['id'], 3)
             self.assertEqual(ping_resp['result'], {})
 
-            task_id = self.svc.db.list_dock_tasks(status='running')[0]['task_id']
-            # Cancel id=2 via standard MCP notifications/cancelled
-            send_line({'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 2}})
-            self.assertTrue(self.driver.stop_called.wait(timeout=3.0))
-            self._wait_until(lambda: self.db.get_dock_task(task_id)['status'] == 'cancelled', 'Task still running')
-            self._wait_until(lambda: not srv._inflight, 'Cancelled request did not drain')
-            send_line({'jsonrpc': '2.0', 'id': 4, 'method': 'ping'})
-            self.assertEqual(recv_line(), {'jsonrpc': '2.0', 'id': 4, 'result': {}})
+            # Cancel the status wait via notifications/cancelled -> stops waiting ONLY; task stays running!
+            send_line({'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 30}})
+            self._wait_until(lambda: mcp_mod._req_key(30) not in srv._inflight, 'status wait did not drain')
+            self.assertFalse(self.driver.stop_called.is_set())
+            self.assertEqual(self.db.get_dock_task(task_id)['status'], 'running')
+
+            # Explicit gemini_cancel_task cancels the running task cleanly.
+            send_line({'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call', 'params': {'name': 'gemini_cancel_task', 'arguments': {'task_id': task_id}}})
+            cancel_resp = recv_line()
+            self.assertEqual(cancel_resp['id'], 4)
+            self.assertTrue(json.loads(cancel_resp['result']['content'][0]['text'])['stop_confirmed'])
+            self.assertTrue(self.driver.stop_called.is_set())
+            self.assertEqual(self.db.get_dock_task(task_id)['status'], 'cancelled')
 
         # 2. Content-Type-first LSP framing + NaN/invalid-id/limit<=0 validation
         body = json.dumps({'jsonrpc': '2.0', 'id': 50, 'method': 'ping'}).encode('utf-8')
@@ -722,14 +770,17 @@ class TestMCPServer(MCPCase):
             send_line({'jsonrpc': '2.0', 'id': 91, 'method': 'ping'})
             self.assertEqual(recv_line(), {'jsonrpc': '2.0', 'id': 91, 'result': {}})
 
-            # 5. Release Request A and verify it completes cleanly!
+            # 5. Release Request A and verify it submits cleanly and completes via watcher!
             gate_a.set()
             resp_a = recv_line()
             self.assertEqual(resp_a['id'], 1)
             self.assertFalse(resp_a['result']['isError'])
             payload_a = json.loads(resp_a['result']['content'][0]['text'])
             self.assertTrue(payload_a['ok'])
-            self.assertEqual(payload_a['status'], 'completed')
+            self.assertEqual(payload_a['status'], 'running')
+            send_line({'jsonrpc': '2.0', 'id': 92, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': payload_a['task_id'], 'wait_seconds': 5}}})
+            done_a = json.loads(recv_line()['result']['content'][0]['text'])
+            self.assertEqual(done_a['status'], 'completed')
 
         self.assertEqual(len(self.driver.fast_submits), 1)
         self.assertIn('Active Task A', self.driver.fast_submits[0]['text'])
@@ -814,6 +865,7 @@ class TestMCPServer(MCPCase):
         run_ov_data = json.loads(run_ov['result']['content'][0]['text'])
         self.assertTrue(run_ov_data['ok'])
         self.assertEqual(run_ov_data['model'], 'carbon')
+        self.svc.join_watchers(timeout=5)
 
         # The desktop picker may have changed since this session's last turn.
         self.driver.current_model = 'neon'
@@ -828,11 +880,13 @@ class TestMCPServer(MCPCase):
         self.assertEqual(saved['conversation_id'], run_ov_data['conversation_id'])
         self.assertEqual(saved['model'], 'carbon')
         self.assertEqual(self.driver.current_model, 'carbon')
+        self.svc.join_watchers(timeout=5)
 
         fol_ov = srv.handle_request({'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call', 'params': {'name': 'gemini_followup', 'arguments': {'session_id': run_ov_data['session_id'], 'prompt': 'MCP followup helium', 'model': 'helium'}}})
         fol_ov_data = json.loads(fol_ov['result']['content'][0]['text'])
         self.assertTrue(fol_ov_data['ok'])
         self.assertEqual(fol_ov_data['model'], 'helium')
+        self.svc.join_watchers(timeout=5)
 
         bad_mod = srv.handle_request({'jsonrpc': '2.0', 'id': 6, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'Bad', 'model': 'bogus'}}})
         self.assertTrue(bad_mod['result']['isError'])
@@ -883,12 +937,21 @@ class TestMCPServer(MCPCase):
                 both_submitted.set()
 
         drv.on_fast_submit = on_sub
-        with self._mcp_pipe(svc) as (_, send_rpc, recv_rpc, _, _):
-            send_rpc({'jsonrpc': '2.0', 'id': 101, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'RPC A', 'cwd': str(self.proj), 'new_chat': True}}})
-            send_rpc({'jsonrpc': '2.0', 'id': 102, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'RPC B', 'cwd': str(self.proj), 'new_chat': True}}})
+        with self._mcp_pipe(svc) as (srv, send_rpc, recv_rpc, _, _):
+            send_rpc({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'RPC A', 'cwd': str(self.proj), 'new_chat': True}}})
+            send_rpc({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'RPC B', 'cwd': str(self.proj), 'new_chat': True}}})
+            r1, r2 = recv_rpc(), recv_rpc()
+            by_id = {r1['id']: json.loads(r1['result']['content'][0]['text']), r2['id']: json.loads(r2['result']['content'][0]['text'])}
             self.assertTrue(both_submitted.wait(timeout=3.0))
+            tid_a, tid_b = by_id[1]['task_id'], by_id[2]['task_id']
 
-            # Finish second submitted request FIRST to prove truly concurrent out-of-order RPC completion!
+            # Long-poll both tasks concurrently and finish B FIRST to prove out-of-order read-wait completion!
+            send_rpc({'jsonrpc': '2.0', 'id': 101, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': tid_a, 'wait_seconds': 10, 'include_reply': True}}})
+            send_rpc({'jsonrpc': '2.0', 'id': 102, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': tid_b, 'wait_seconds': 10, 'include_reply': True}}})
+            self._wait_until(
+                lambda: mcp_mod._req_key(101) in srv._inflight and mcp_mod._req_key(102) in srv._inflight,
+                'Expected both status long-polls in flight',
+            )
             rec_a = next(r for r in submits_seen if 'RPC A' in r['text'])
             rec_b = next(r for r in submits_seen if 'RPC B' in r['text'])
             rec_b['result_path'].write_text('MCP_CONC_B', encoding='utf-8')
@@ -917,7 +980,6 @@ class TestMCPServer(MCPCase):
         svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
 
         submits: list[dict] = []
-        submitted_ev = threading.Event()
         entered = threading.Event()
         release = threading.Event()
 
@@ -927,31 +989,28 @@ class TestMCPServer(MCPCase):
                 entered.set()
                 if release.wait(8):
                     rec['result_path'].write_text('done', encoding='utf-8')
-            else:
-                submitted_ev.set()
 
         drv.on_fast_submit = on_submit
         with self._mcp_pipe(svc, release) as (srv, send_rpc, recv_rpc_timeout, _, _):
-            # 1. Start two concurrent fast-submit tasks (id=10, id=11) waiting on disk
-            send_rpc({'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'Fast A', 'cwd': str(self.proj), 'new_chat': True}}})
-            self.assertTrue(submitted_ev.wait(timeout=3.0))
-            submitted_ev.clear()
-            send_rpc({'jsonrpc': '2.0', 'id': 11, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'Fast B', 'cwd': str(self.proj), 'new_chat': True}}})
-            self.assertTrue(submitted_ev.wait(timeout=3.0))
+            # 1. Start two concurrent fast-submit tasks (returns task_ids immediately while watchers run).
+            send_rpc({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'Fast A', 'cwd': str(self.proj), 'new_chat': True}}})
+            tid_a = json.loads(recv_rpc_timeout(3.0)['result']['content'][0]['text'])['task_id']
+            send_rpc({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'prompt': 'Fast B', 'cwd': str(self.proj), 'new_chat': True}}})
+            tid_b = json.loads(recv_rpc_timeout(3.0)['result']['content'][0]['text'])['task_id']
 
-            def _two_active():
-                with svc._state_lock:
-                    return list(svc._active_tasks.keys()) if len(svc._active_tasks) >= 2 else None
-
-            fast_tids = self._wait_until(_two_active, 'Expected 2 active tasks', timeout=3.0)
-            self.assertEqual(len(fast_tids), 2)
-
-            # Hold the dispatch lock inside a third submission while cancelling both disk waiters.
+            # Long-poll both tasks while a third submission holds the dispatch lock.
+            send_rpc({'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': tid_a, 'wait_seconds': 15}}})
+            send_rpc({'jsonrpc': '2.0', 'id': 11, 'method': 'tools/call', 'params': {'name': 'gemini_task_status', 'arguments': {'task_id': tid_b, 'wait_seconds': 15}}})
+            self._wait_until(
+                lambda: mcp_mod._req_key(10) in srv._inflight and mcp_mod._req_key(11) in srv._inflight,
+                'Expected both status long-polls active',
+            )
             send_rpc({'jsonrpc': '2.0', 'id': 20, 'method': 'tools/call', 'params': {
                 'name': 'gemini_run_task', 'arguments': {'prompt': 'Blocking submit', 'cwd': str(self.proj)},
             }})
             self.assertTrue(entered.wait(3))
-            send_rpc({'jsonrpc': '2.0', 'id': 30, 'method': 'tools/call', 'params': {'name': 'gemini_cancel_task', 'arguments': {'task_id': fast_tids[0]}}})
+            # Explicit cancel of task A + notification cancel of status wait id=11 (must NOT kill task B) + ping!
+            send_rpc({'jsonrpc': '2.0', 'id': 30, 'method': 'tools/call', 'params': {'name': 'gemini_cancel_task', 'arguments': {'task_id': tid_a}}})
             send_rpc({'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 11}})
             send_rpc({'jsonrpc': '2.0', 'id': 99, 'method': 'ping'})
 
@@ -969,10 +1028,10 @@ class TestMCPServer(MCPCase):
                 self.assertNotIn(resp['id'], seen_ids)
                 seen_ids[resp['id']] = resp
             self.assertEqual(json.loads(seen_ids[10]['result']['content'][0]['text'])['status'], 'cancelled')
-            self.assertEqual(json.loads(seen_ids[20]['result']['content'][0]['text'])['status'], 'completed')
+            self.assertEqual(json.loads(seen_ids[20]['result']['content'][0]['text'])['status'], 'running')
             self.assertTrue(json.loads(seen_ids[30]['result']['content'][0]['text'])['ok'])
-            self._wait_until(lambda: self.db.get_dock_task(fast_tids[1])['status'] == 'cancelled',
-                             'Fast B did not reach cancelled')
+            # Cancelling status long-poll id=11 must leave task B running untouched!
+            self.assertEqual(self.db.get_dock_task(tid_b)['status'], 'running')
             self._wait_until(lambda: not srv._inflight, 'MCP requests did not drain')
             send_rpc({'jsonrpc': '2.0', 'id': 100, 'method': 'ping'})
             sentinel = recv_rpc_timeout()
@@ -1032,21 +1091,16 @@ class TestMCPServer(MCPCase):
                 ))
                 self.assertEqual(res['error']['code'], -32602)
             fn.assert_not_called()
-            # Sync wait passes 165s hard cap; async wait passes None.
-            res_sync = server.handle_request(dict(
+            # Write tools always pass wait=False (fast-return) with host_commands & request_id.
+            res_fast = server.handle_request(dict(
                 jsonrpc='2.0', id=3, method='tools/call',
                 params=dict(name=name, arguments={**base_args, 'host_commands': False, 'request_id': 'req-1'}),
             ))
-            self.assertFalse(res_sync['result']['isError'])
+            self.assertFalse(res_fast['result']['isError'])
             self.assertIs(fn.call_args.kwargs['host_commands'], False)
             self.assertEqual(fn.call_args.kwargs['request_id'], 'req-1')
-            self.assertEqual(fn.call_args.kwargs['sync_wait_cap'], mcp_mod.MCP_SYNC_WAIT_CAP_SECONDS)
-            res_async = server.handle_request(dict(
-                jsonrpc='2.0', id=4, method='tools/call',
-                params=dict(name=name, arguments={**base_args, 'wait': False}),
-            ))
-            self.assertFalse(res_async['result']['isError'])
-            self.assertIsNone(fn.call_args.kwargs['sync_wait_cap'])
+            self.assertIs(fn.call_args.kwargs['wait'], False)
+            self.assertNotIn('sync_wait_cap', fn.call_args.kwargs)
 
 
 if __name__ == '__main__':

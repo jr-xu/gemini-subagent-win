@@ -2942,39 +2942,44 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(self.svc.run_task('x', cwd=str(self.proj), request_id='   ')['error_code'], 'invalid_request_id')
         self.assertEqual(self.svc.run_task('x', cwd=str(self.proj), request_id='a' * 129)['error_code'], 'invalid_request_id')
 
-    def test_sync_wait_cap_detaches_to_background_and_preserves_cancel_and_short_timeout(self):
+    def test_wait_task_status_long_poll_wakes_on_completion_and_cancel_preserves_task(self):
         self.driver.on_fast_submit = None
         self.addCleanup(self.svc.cancel_task)
-        # 1. timeout > sync_wait_cap and still running at cap -> detaches cleanly without stopping watcher.
-        capped = self.svc.run_task('long sync', cwd=str(self.proj), wait=True, timeout=30.0, sync_wait_cap=0.15)
-        self.assertTrue(capped['ok'], capped)
-        self.assertEqual(capped['status'], 'running')
-        self.assertIs(capped['wait'], False)
-        self.assertIs(capped['sync_wait_capped'], True)
-        self.assertEqual(capped['sync_wait_seconds'], 0.15)
-        self.assertIn(capped['task_id'], self.svc._watchers)
-        self.assertFalse(self.driver.stop_conv_calls)
-        Path(capped['result_path']).write_bytes(b'LATE_RESULT_OK')
-        self.svc.join_watchers(timeout=3)
-        final = self.svc.get_task_status(capped['task_id'])
-        self.assertEqual((final['status'], final['reply_text']), ('completed', 'LATE_RESULT_OK'))
+        running = self.svc.run_task('long poll task', cwd=str(self.proj), wait=False, timeout=30.0)
+        tid = running['task_id']
+        self.assertTrue(running['ok'])
+        self.assertEqual(running['status'], 'running')
 
-        # 2. Caller cancel during capped sync wait cancels cleanly with stop_confirmed=True.
-        cancel_ev = threading.Event()
-        timer = threading.Timer(0.1, cancel_ev.set)
+        # 1. Expiring wait_seconds returns live running status without cancelling the task.
+        mid = self.svc.wait_task_status(tid, wait_seconds=0.05)
+        self.assertTrue(mid['found'] and mid['ok'])
+        self.assertEqual(mid['status'], 'running')
+        self.assertFalse(self.driver.stop_conv_calls)
+
+        # 2. Cancelling wait_task_status via cancel_event stops ONLY waiting; task stays running.
+        read_cancel = threading.Event()
+        timer = threading.Timer(0.05, read_cancel.set)
         timer.start()
         try:
-            cancelled = self.svc.run_task(
-                'cancel sync', cwd=str(self.proj), wait=True, timeout=30.0, sync_wait_cap=5.0, cancel_event=cancel_ev,
-            )
+            unblocked = self.svc.wait_task_status(tid, wait_seconds=5.0, cancel_event=read_cancel)
         finally:
             timer.cancel()
-        self.assertEqual(cancelled['status'], 'cancelled')
-        self.assertTrue(cancelled['stop_confirmed'])
+        self.assertEqual(unblocked['status'], 'running')
+        self.assertFalse(self.driver.stop_conv_calls)
 
-        # 3. timeout <= sync_wait_cap keeps normal timed_out semantics.
-        short_to = self.svc.run_task('short timeout', cwd=str(self.proj), wait=True, timeout=0.15, sync_wait_cap=5.0)
-        self.assertEqual(short_to['status'], 'timed_out')
+        # 3. Writing result.md wakes wait_task_status immediately with completed status.
+        def write_late():
+            time.sleep(0.08)
+            Path(running['result_path']).write_bytes(b'LATE_RESULT_OK')
+
+        writer = threading.Thread(target=write_late, daemon=True)
+        writer.start()
+        try:
+            done = self.svc.wait_task_status(tid, wait_seconds=5.0)
+        finally:
+            writer.join(2.0)
+        self.assertEqual((done['status'], done['reply_text']), ('completed', 'LATE_RESULT_OK'))
+        self.assertFalse(self.driver.stop_conv_calls)
 
     def test_incremental_draft_does_not_complete_early_and_surfaces_on_timeout(self):
         self.driver.on_fast_submit = None

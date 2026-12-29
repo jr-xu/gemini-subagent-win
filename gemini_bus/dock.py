@@ -54,7 +54,7 @@ MAX_RESULT_BYTES = 2 * 1024 * 1024
 _MAX_DOCK_EVENT_LOG_BYTES = 1024 * 1024
 _INLINE_PROMPT_MAX_CHARS = 6000
 _MAX_REQUEST_ID_LEN = 128
-DEFAULT_SYNC_WAIT_CAP = 165.0
+DEFAULT_STATUS_WAIT_CAP = 165.0
 DEFAULT_DOCK_MODEL = 'neon'
 SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
 
@@ -552,6 +552,13 @@ def _dock_stop_confirmed(row: dict) -> bool:
     return _dock_task_finalized(row) and (
         row['status'] != 'interrupted' or row.get('error_code') == 'interrupted_stopped'
     )
+
+
+def _is_task_wait_terminal(res: dict) -> bool:
+    status = str(res.get('status') or '')
+    if status not in DOCK_TERMINAL_STATUSES:
+        return False
+    return status != 'cancelled' or bool(res.get('stop_confirmed'))
 
 
 def _can_reconcile_result_row(row: dict) -> bool:
@@ -1457,9 +1464,12 @@ class GeminiDockService:
         if _dock_task_finalized(row):
             with self._state_lock:
                 entry = self._active_tasks.pop(row['task_id'], None)
-                if entry and row['status'] == 'completed':
-                    # Only wake completed tasks. A reaped task may still be generating a result.
-                    entry['cancel_event'].set()
+                if entry:
+                    if isinstance(entry.get('done_event'), threading.Event):
+                        entry['done_event'].set()
+                    if row['status'] == 'completed':
+                        # Only wake completed tasks. A reaped task may still be generating a result.
+                        entry['cancel_event'].set()
         out = dict(row)
         out.pop('request_sha', None)
         if not out.get('request_id'):
@@ -1490,6 +1500,43 @@ class GeminiDockService:
         if row['status'] == 'needs_approval':
             out['needs_approval'] = True
         return out
+
+    def wait_task_status(
+        self,
+        task_id: str,
+        *,
+        wait_seconds: float = 0.0,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        """Bounded long-poll status query; cancelling only ends waiting without stopping the task."""
+        wait = max(0.0, float(wait_seconds or 0.0))
+        res = self.get_task_status(task_id)
+        if wait <= 0.0 or not res.get('found') or _is_task_wait_terminal(res):
+            return res
+        deadline = time.monotonic() + wait
+        interval = 0.25
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return res
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return res
+            with self._state_lock:
+                entry = self._active_tasks.get(res['task_id'])
+                done_event = entry.get('done_event') if entry else None
+            step = min(interval, remaining)
+            if isinstance(done_event, threading.Event) and cancel_event is not None:
+                _CombinedCancelEvent(done_event, cancel_event).wait(step)
+            elif isinstance(done_event, threading.Event):
+                done_event.wait(step)
+            elif cancel_event is not None:
+                cancel_event.wait(step)
+            else:
+                time.sleep(step)
+            interval = min(1.0, interval * 2.0)
+            res = self.get_task_status(task_id)
+            if not res.get('found') or _is_task_wait_terminal(res):
+                return res
 
     def _find_local_session_task(
         self, session_id: str, conversation_id: str, *, exclude_task_id: str, include_queued: bool,
@@ -1852,7 +1899,6 @@ class GeminiDockService:
         wait: bool = True,
         host_commands: bool = True,
         request_id: str = '',
-        sync_wait_cap: float | None = None,
         cancel_event: threading.Event | None = None,
         on_task_created: Callable[[str], None] | None = None,
     ) -> dict:
@@ -1872,7 +1918,6 @@ class GeminiDockService:
             wait=wait,
             host_commands=host_commands,
             request_id=request_id,
-            sync_wait_cap=sync_wait_cap,
             cancel_event=cancel_event,
             on_task_created=on_task_created,
         )
@@ -1974,7 +2019,6 @@ class GeminiDockService:
         wait: bool = True,
         host_commands: bool = True,
         request_id: str = '',
-        sync_wait_cap: float | None = None,
         cancel_event: threading.Event | None = None,
         on_task_created: Callable[[str], None] | None = None,
     ) -> dict:
@@ -2043,7 +2087,6 @@ class GeminiDockService:
             self, task_id, resolved_cwd, session_id=cur_session_id, existing_session=existing_session,
             model=eff_model, explicit_model=explicit_model, timeout=eff_timeout, cancel_event=cancel_event,
             host_commands=host_commands, request_id=clean_req_id, request_sha=request_sha,
-            sync_wait_cap=sync_wait_cap,
         )
         outbound_text, pointer_text, prep_err = self._prepare_task_outbound(task, prompt, eff_timeout)
         if prep_err is not None:
@@ -2558,7 +2601,9 @@ class GeminiDockService:
                     error_message=error_message, finished_at=db_finished_at,
                     send_invoked_at=send_invoked_at, ambiguous=int(eff_ambiguous),
                 )
-            self._active_tasks.pop(task_id, None)
+            popped = self._active_tasks.pop(task_id, None)
+            if popped and isinstance(popped.get('done_event'), threading.Event):
+                popped['done_event'].set()
         if saved:
             finished_at = db_finished_at
             if increment_turn and new_turns is not None:
@@ -2647,7 +2692,6 @@ class _DockTask:
         self, service: GeminiDockService, task_id: str, cwd: Path, *, session_id: str, existing_session: dict | None,
         model: str, explicit_model: str, timeout: float, cancel_event: threading.Event | None,
         host_commands: bool = True, request_id: str = '', request_sha: str = '',
-        sync_wait_cap: float | None = None,
     ):
         self.service = service
         self.task_id = task_id
@@ -2662,8 +2706,6 @@ class _DockTask:
         self.timeout = timeout
         now_mono = time.monotonic()
         self.deadline = now_mono + timeout
-        self.sync_wait_cap = float(sync_wait_cap) if sync_wait_cap is not None and sync_wait_cap > 0 else None
-        self.sync_deadline = (now_mono + self.sync_wait_cap) if self.sync_wait_cap is not None else None
         self.caller_cancel = cancel_event
         self.task_cancel = threading.Event()
         self.combined_cancel = _CombinedCancelEvent(self.task_cancel, cancel_event) if cancel_event is not None else self.task_cancel
@@ -2687,6 +2729,7 @@ class _DockTask:
             'submitting': False,
             'submitted': False,
             'cancel_event': self.task_cancel,
+            'done_event': threading.Event(),
             'stop_dispatched': False,
             'stop_in_progress': False,
         }
@@ -2835,8 +2878,10 @@ class _DockTask:
                 if watcher is None or watcher is threading.current_thread():
                     svc._watchers.pop(self.task_id, None)
                     svc._active_tasks.pop(self.task_id, None)
+                    if isinstance(self.entry.get('done_event'), threading.Event):
+                        self.entry['done_event'].set()
 
-    def _spawn_watcher(self, watch: Callable[[], dict]) -> tuple[dict, threading.Thread | None]:
+    def _start_watcher(self, watch: Callable[[], dict]) -> dict:
         svc = self.service
         with svc._state_lock:
             if not self.cancelled():
@@ -2848,41 +2893,8 @@ class _DockTask:
                 )
                 thread.start()
                 svc._watchers[self.task_id] = thread
-                return running, thread
-        return svc._end_wait(self.entry, self.finish), None
-
-    def _start_watcher(self, watch: Callable[[], dict]) -> dict:
-        return self._spawn_watcher(watch)[0]
-
-    def _wait_capped(self, watch: Callable[[], dict]) -> dict:
-        done = threading.Event()
-        holder: list[dict] = []
-
-        def tracked_watch() -> dict:
-            try:
-                res = watch()
-                holder.append(res)
-                return res
-            finally:
-                done.set()
-
-        running, thread = self._spawn_watcher(tracked_watch)
-        if thread is None:
-            return running
-        remaining = max(0.0, (self.sync_deadline or time.monotonic()) - time.monotonic())
-        _CombinedCancelEvent(done, self.caller_cancel).wait(remaining)
-        if done.is_set():
-            thread.join(1.0)
-            return holder[0] if holder else self.service.get_task_status(self.task_id)
-        if self.caller_cancel is not None and self.caller_cancel.is_set():
-            self.task_cancel.set()
-            thread.join(5.0)
-            return holder[0] if holder else self.service.get_task_status(self.task_id)
-        return {
-            **running,
-            'sync_wait_capped': True,
-            'sync_wait_seconds': round(float(self.sync_wait_cap or 0.0), 2),
-        }
+                return running
+        return svc._end_wait(self.entry, self.finish)
 
     def _dispatch(self, outbound_text: str, pointer_text: str, *, wait: bool) -> dict:
         svc = self.service
@@ -2941,8 +2953,6 @@ class _DockTask:
 
         if not wait:
             return self._start_watcher(watch)
-        if self.sync_wait_cap is not None and self.timeout > self.sync_wait_cap:
-            return self._wait_capped(watch)
         return watch()
 
     def _begin_dispatch(self) -> dict | None:

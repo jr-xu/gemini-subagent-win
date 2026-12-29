@@ -17,20 +17,15 @@ from typing import BinaryIO
 
 from . import __version__
 from . import config as _config_mod
-from .dock import DEFAULT_SYNC_WAIT_CAP, GeminiDockService, _redact_dock_url
+from .dock import DEFAULT_STATUS_WAIT_CAP, GeminiDockService, _redact_dock_url
 
 DEFAULT_PROTOCOL_VERSION = '2025-06-18'
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({'2024-11-05', '2025-03-26', '2025-06-18'})
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_HEADER_LINE_BYTES = 8 * 1024
 MAX_HEADERS = 32
-MCP_SYNC_WAIT_CAP_SECONDS = DEFAULT_SYNC_WAIT_CAP
+MCP_MAX_WAIT_SECONDS = DEFAULT_STATUS_WAIT_CAP
 
-_WAIT_PROPERTY = {
-    'type': 'boolean',
-    'default': True,
-    'description': 'Wait up to 165s sync (detaches if longer); false returns immediately.',
-}
 _TIMEOUT_PROPERTY = {
     'type': 'number',
     'description': 'Task timeout in seconds (default 300).',
@@ -53,7 +48,7 @@ _REQUEST_ID_PROPERTY = {
 TOOL_DEFINITIONS: list[dict] = [
     {
         'name': 'gemini_run_task',
-        'description': 'Run a Task Mode job in primary Gemini Desktop (default model "neon"). Supports concurrent file handoffs.',
+        'description': 'Submit a Task Mode job in primary Gemini Desktop (default model "neon") and return task_id immediately.',
         'inputSchema': {
             'type': 'object',
             'properties': {
@@ -61,7 +56,6 @@ TOOL_DEFINITIONS: list[dict] = [
                 'cwd': {'type': 'string', 'description': 'Absolute local project directory path.'},
                 'session_id': {'type': 'string', 'description': 'Optional existing session_id to continue.'},
                 'new_chat': {'type': 'boolean', 'description': 'Start a new independent conversation.'},
-                'wait': _WAIT_PROPERTY,
                 'timeout': _TIMEOUT_PROPERTY,
                 'model': _MODEL_PROPERTY,
                 'host_commands': _HOST_COMMANDS_PROPERTY,
@@ -73,13 +67,12 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         'name': 'gemini_followup',
-        'description': 'Continue an existing Task Mode session, inheriting cwd and saved model unless overridden.',
+        'description': 'Submit a follow-up in an existing Task Mode session (inherits cwd and model) and return task_id immediately.',
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'session_id': {'type': 'string', 'description': 'Existing dock session_id.'},
                 'prompt': {'type': 'string', 'description': 'Follow-up instructions.'},
-                'wait': _WAIT_PROPERTY,
                 'timeout': _TIMEOUT_PROPERTY,
                 'model': _MODEL_PROPERTY,
                 'host_commands': _HOST_COMMANDS_PROPERTY,
@@ -92,13 +85,19 @@ TOOL_DEFINITIONS: list[dict] = [
     {
         'name': 'gemini_task_status',
         'description': (
-            'Get task status, stop_confirmed, summary and metadata. Auto-reconciles result.md for queued, '
-            'running, needs_approval, timed_out, unconfirmed cancelled, and reaped interrupted tasks.'
+            'Get or long-poll (wait_seconds up to 165s) task status, stop_confirmed, summary and metadata. '
+            'Auto-reconciles result.md for queued, running, needs_approval, timed_out, unconfirmed cancelled, '
+            'ambiguous failed, and reaped interrupted tasks.'
         ),
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'task_id': {'type': 'string', 'description': 'Dock task_id.'},
+                'wait_seconds': {
+                    'type': 'number',
+                    'default': 0,
+                    'description': 'Bounded long-poll wait in seconds (0..165, default 0). Cancelling only stops waiting.',
+                },
                 'include_reply': {
                     'type': 'boolean',
                     'default': False,
@@ -438,9 +437,6 @@ class MCPServer:
             raise _RPCError(-32602, f'Invalid params for {name}: unexpected arguments {sorted(unknown_keys)}')
 
         if name in _LONG_RUNNING_TOOLS:
-            wait = arguments.get('wait', True)
-            if not isinstance(wait, bool):
-                raise _RPCError(-32602, 'Invalid params: "wait" must be a boolean.')
             host_commands = arguments.get('host_commands', True)
             if not isinstance(host_commands, bool):
                 raise _RPCError(-32602, 'Invalid params: "host_commands" must be a boolean.')
@@ -453,7 +449,6 @@ class MCPServer:
             extra_kw: dict = {
                 'host_commands': host_commands,
                 'request_id': request_id.strip(),
-                'sync_wait_cap': MCP_SYNC_WAIT_CAP_SECONDS if wait else None,
             }
             if cancel_event is not None:
                 extra_kw['cancel_event'] = cancel_event
@@ -463,12 +458,12 @@ class MCPServer:
                 result = self.service.run_task(
                     prompt, cwd=_require_str(arguments, 'cwd'), session_id=_optional_str(arguments, 'session_id'),
                     new_chat=bool(_optional_bool(arguments, 'new_chat')),
-                    timeout=timeout, model=model, wait=wait, **extra_kw,
+                    timeout=timeout, model=model, wait=False, **extra_kw,
                 )
             else:
                 result = self.service.followup(
                     _require_str(arguments, 'session_id'), prompt,
-                    timeout=timeout, model=model, wait=wait, **extra_kw,
+                    timeout=timeout, model=model, wait=False, **extra_kw,
                 )
             is_error = not bool(result.get('ok'))
         elif name == 'gemini_task_status':
@@ -476,7 +471,20 @@ class MCPServer:
             include_reply = arguments.get('include_reply', False)
             if not isinstance(include_reply, bool):
                 raise _RPCError(-32602, 'Invalid params: "include_reply" must be a boolean.')
-            result = self.service.get_task_status(task_id)
+            wait_seconds = 0.0
+            if 'wait_seconds' in arguments:
+                raw_wait = arguments['wait_seconds']
+                if isinstance(raw_wait, bool) or not isinstance(raw_wait, (int, float)):
+                    raise _RPCError(-32602, 'Invalid params: "wait_seconds" must be a non-negative number.')
+                val = float(raw_wait)
+                if not math.isfinite(val) or val < 0:
+                    raise _RPCError(-32602, 'Invalid params: "wait_seconds" must be >= 0.')
+                wait_seconds = min(val, MCP_MAX_WAIT_SECONDS)
+            wait_fn = getattr(self.service, 'wait_task_status', None)
+            if wait_seconds > 0 and callable(wait_fn):
+                result = wait_fn(task_id, wait_seconds=wait_seconds, cancel_event=cancel_event)
+            else:
+                result = self.service.get_task_status(task_id)
             if not include_reply and isinstance(result, dict) and 'reply_text' in result:
                 result = result.copy()
                 reply_text = str(result.pop('reply_text') or '')
@@ -937,6 +945,12 @@ class MCPServer:
             if isinstance(arguments, dict) and isinstance(arguments.get('task_id'), str):
                 cancel_task_id = arguments['task_id'].strip()
                 entry['cancel_task_id'] = cancel_task_id
+        elif tool_name == 'gemini_task_status':
+            arguments = msg['params'].get('arguments')
+            if isinstance(arguments, dict):
+                raw_w = arguments.get('wait_seconds')
+                if not isinstance(raw_w, bool) and isinstance(raw_w, (int, float)) and math.isfinite(raw_w) and raw_w > 0:
+                    entry['wait_polling'] = True
         t = threading.Thread(
             target=self._run_threaded_request,
             args=(msg, framing, req_key, entry),
@@ -997,10 +1011,13 @@ class MCPServer:
                     cancel = self._pipe_closed or not clean_eof
                 if not cancel:
                     cancelled_long = self._cancel_inflight(
-                        predicate=lambda entry: entry.get('tool_name') in _LONG_RUNNING_TOOLS,
+                        predicate=lambda entry: entry.get('tool_name') in _LONG_RUNNING_TOOLS or bool(entry.get('wait_polling')),
                     )
                     with self._state_lock:
-                        drain = any(e.get('tool_name') not in _LONG_RUNNING_TOOLS for e in self._inflight.values())
+                        drain = any(
+                            e.get('tool_name') not in _LONG_RUNNING_TOOLS and not e.get('wait_polling')
+                            for e in self._inflight.values()
+                        )
                         if not cancelled_long:
                             drain = drain or any(t.is_alive() for t in self._workers)
                     if drain:

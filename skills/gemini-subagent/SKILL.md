@@ -8,8 +8,9 @@ description: >-
   MCP server (`gemini_run_task`, `gemini_followup`, `gemini_list_sessions`,
   `gemini_task_status`, `gemini_dock_info`, `gemini_cancel_task`). Runs in
   Task Mode Fast-Submit Concurrent Mode (`cwd` required, default `model: "neon"`)
-  with structured `host_commands` control, `request_id` idempotency, 165s sync
-  wait cap, zero-token CLI `dock wait`, and automatic `result.md` reconciliation.
+  with structured `host_commands` control, `request_id` idempotency, fast-return
+  dispatch, bounded 165s `gemini_task_status` long-poll, zero-token CLI `dock wait`,
+  and automatic `result.md` reconciliation.
 ---
 
 # Gemini Subagent
@@ -36,12 +37,12 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
    - Instruct Gemini to write incremental notes/evidence on long tasks to sibling `draft.md` (surfaced as `draft_path` / `draft_bytes` on timeout) and write `result.md` **once when completely finished** (never write drafts to `result.md`). Require a top digest (< 8 KB) and a standalone trailing `DONE` line on long reports.
 
 4. **Dispatch, idempotency, zero-token wait & circuit-breaking**:
-   - **Default async path**: Prefer `"wait": false` with a unique `"request_id"` (1–128 chars) and realistic `"timeout"` (600–1500s). Keep the MCP server running while watchers are active. (`"wait": true` hard-caps sync waiting at **165s** and detaches longer tasks to background with `status: "running", sync_wait_capped: true`.)
-   - **Zero-token wait**: Run a background shell call (0 host tokens, omits `reply_text`, auto-reconciles `result.md`):
+   - **Fast-return dispatch**: `gemini_run_task` and `gemini_followup` always return immediately once submitted (~5s) with `task_id` (`status: "running"`). Pass a unique `"request_id"` (1–128 chars) and realistic `"timeout"` (600–1500s). Keep the MCP server running while watchers are active.
+   - **Zero-token wait (default with shell)**: Run a background shell call (0 host tokens, omits `reply_text`, auto-reconciles `result.md`):
      ```powershell
      <install-dir>\gemini-bus.cmd dock wait <task_id...> [--any] [--timeout 900] --json
      ```
-     Use `--any` for streaming handoff as each track finishes.
+     Use `--any` for streaming handoff as each track finishes. **Without shell access**, long-poll `gemini_task_status(task_id, wait_seconds=...)` (bounded up to **165s**, `include_reply: false` by default; cancelling a status call only stops waiting and never stops the running task).
    - **Idempotency & retries**: Reusing `request_id` with identical params replays the existing task (`idempotent_replay: true`); always use a **fresh `request_id`** when narrowing slices, raising timeout, or sending follow-ups. Never spin up LLM polling loops, duplicate `new_chat: true` retries on RPC timeouts, or parallel cancel storms (cancel once and wait for terminal status).
    - **Circuit-breaking**: Stop sibling dispatches on `dock_busy`. On task timeout/failure, check `draft_path` and retry narrowed/longer slices on `gemini.app` first. After **2 consecutive identical infra/UIA failures**, stop dispatching, run `gemini_dock_info` plus `<install-dir>\gemini-bus.cmd dock smoke --json` / `doctor --strict --json`, and report blockers without auto-falling back to heavy local analysis.
 
