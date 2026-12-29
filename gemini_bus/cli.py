@@ -1474,10 +1474,10 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
             if out_res.get('blocked_url'):
                 print(f"blocked_url={out_res['blocked_url']}")
             if out_res.get('result_bytes') is not None:
-                print(
-                    f"result_bytes={out_res['result_bytes']} "
-                    f"has_done={bool(out_res.get('result_has_done'))}"
-                )
+                line = f"result_bytes={out_res['result_bytes']}"
+                if 'result_has_done' in out_res:
+                    line += f" has_done={bool(out_res['result_has_done'])}"
+                print(line)
             if out_res.get('reply_text'):
                 print(out_res['reply_text'])
             elif action == 'task-status' and out_res.get('reply_omitted'):

@@ -1570,6 +1570,8 @@ class TestDockService(IsolatedBusTestCase):
         with mock.patch.object(dock_mod, '_read_result_file_checked', side_effect=confirm_during_read):
             cancelled = self.svc.get_task_status('confirmed')
         self.assertEqual((cancelled['status'], cancelled['stop_confirmed'], cancelled['turns']), ('cancelled', True, 7))
+        self.assertIs(cancelled.get('result_has_done'), True)
+        self.assertEqual(cancelled.get('result_bytes'), len(b'late result\nDONE\n'))
         self.assertEqual(self.svc.get_task_status('confirmed'), cancelled)
 
     def test_status_ignores_unusable_or_unsafe_result(self):
@@ -3002,7 +3004,8 @@ class TestDockService(IsolatedBusTestCase):
         self.assertFalse(dock_mod._has_done_marker('body\nNOT_DONE\n'))
         self.assertFalse(dock_mod._has_done_marker('body\nDONE.\n'))
 
-        # 2. Incremental writes to result.md without DONE stay running and surface result_bytes / result_has_done.
+        # 2. Incremental writes to result.md without DONE stay running and surface O(1) result_bytes only
+        #    (omitting result_has_done while active so callers never race the stability window).
         self.driver.on_fast_submit = None
         self.addCleanup(self.svc.cancel_task)
         running = self.svc.run_task('long review', cwd=str(self.proj), wait=False, timeout=30.0)
@@ -3012,7 +3015,7 @@ class TestDockService(IsolatedBusTestCase):
         st = self.svc.get_task_status(running['task_id'])
         self.assertEqual(st['status'], 'running')
         self.assertEqual(st['result_bytes'], result_path.stat().st_size)
-        self.assertIs(st['result_has_done'], False)
+        self.assertNotIn('result_has_done', st)
         self.assertNotIn('draft_path', st)
         # Appending standalone DONE completes cleanly.
         result_path.write_text('partial finding 1\nfinding 2\nDONE\n', encoding='utf-8')

@@ -708,8 +708,11 @@ def _read_result_file_checked(
     return raw.decode('utf-8-sig', errors='replace').replace('\r\n', '\n').replace('\r', '\n').strip(), '', '', True
 
 
-def _inspect_result_tail(path: Path, *, root_dir: Path | None = None) -> tuple[int, bool]:
-    """O(1) tail inspection of result.md returning (size_bytes, has_done_marker)."""
+def _inspect_result_tail(path: Path, *, root_dir: Path | None = None, check_done: bool = True) -> tuple[int, bool]:
+    """O(1) inspection of result.md returning (size_bytes, has_done_marker).
+
+    When check_done is False, performs a safe stat-only probe without reading file bytes.
+    """
     try:
         with ExitStack() as stack:
             _pin_handoff_path(root_dir, path, stack)
@@ -720,6 +723,8 @@ def _inspect_result_tail(path: Path, *, root_dir: Path | None = None) -> tuple[i
                 fs = os.fstat(f.fileno())
                 if not os.path.samestat(st, fs) or not 0 < fs.st_size <= MAX_RESULT_BYTES:
                     return 0, False
+                if not check_done:
+                    return int(fs.st_size), False
                 start = max(0, fs.st_size - _DONE_TAIL_BYTES)
                 f.seek(start)
                 tail = f.read(_DONE_TAIL_BYTES)
@@ -742,16 +747,19 @@ def _flag_missing_uia_result(out: dict) -> None:
 
 
 def _attach_result_progress(out: dict) -> None:
-    if out.get('status') == 'completed':
+    status = out.get('status')
+    if status == 'completed':
         return
     raw_result = str(out.get('result_path') or '').strip()
     if not raw_result:
         return
     root = Path(str(out['cwd']).strip()) if str(out.get('cwd') or '').strip() else None
-    size, has_done = _inspect_result_tail(Path(raw_result), root_dir=root)
+    active = status in ('queued', 'running')
+    size, has_done = _inspect_result_tail(Path(raw_result), root_dir=root, check_done=not active)
     if size > 0:
         out['result_bytes'] = size
-        out['result_has_done'] = has_done
+        if not active:
+            out['result_has_done'] = has_done
 
 
 def _redact_dock_url(raw_url: str) -> str:
