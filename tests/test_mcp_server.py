@@ -519,6 +519,36 @@ class TestMCPServer(MCPCase):
                     self.assertEqual(response['error']['code'], -32602)
         self.assertFalse(self.driver.calls)
 
+    def test_lightweight_status_reconciles_disk_and_keeps_full_reply_available(self):
+        server = mcp_mod.MCPServer(service=self.svc)
+        text = '第一行\nsecond line'
+        path = self.proj / 'result.md'
+        path.write_bytes(text.encode('utf-8'))
+        self.db.create_dock_session(dict(session_id='session', cwd=str(self.proj)))
+        self.db.create_dock_task(dict(task_id='pending', session_id='session', status='running',
+                                      cwd=str(self.proj), result_path=str(path)))
+
+        def status(**options):
+            response = server.handle_request(dict(
+                jsonrpc='2.0', id=1, method='tools/call',
+                params=dict(name='gemini_task_status', arguments=dict(task_id='pending', **options)),
+            ))
+            self.assertFalse(response['result']['isError'], response)
+            return json.loads(response['result']['content'][0]['text'])
+
+        light = status(include_reply=False)
+        self.assertNotIn('reply_text', light)
+        self.assertIs(light['reply_omitted'], True)
+        self.assertEqual(light['reply_chars'], len(text))
+        self.assertEqual((light['status'], light['ok'], light['turns']), ('completed', True, 1))
+        self.assertEqual((light['summary'], light['reply_source']), ('第一行 second line', 'result_file'))
+        self.assertFalse(self.svc._find_busy_session_task('session'))
+        path.unlink()
+        full = self.svc.get_task_status('pending')
+        self.assertEqual(full['reply_text'], text)
+        self.assertEqual(status(), full)
+        self.assertEqual(status(include_reply=True), full)
+
     def test_status_reconciliation_does_not_block_ping_or_cancel(self):
         path = self.proj / 'result.md'
         path.write_bytes(b'pending reply')

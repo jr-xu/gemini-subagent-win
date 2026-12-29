@@ -150,6 +150,31 @@ class TestMCP(MCPCase):
             response = server.handle_request(call(1, 'gemini_task_status', task_id='id'))
             self.assertIs(response['result']['isError'], status == 'missing')
 
+    def test_status_include_reply_schema_validation_and_copy(self):
+        server = mcp.MCPServer(service=self.service)
+        name = 'gemini_task_status'
+        schema = next(t['inputSchema'] for t in mcp.TOOL_DEFINITIONS if t['name'] == name)
+        self.assertNotIn('include_reply', schema['required'])
+        prop = schema['properties']['include_reply']
+        self.assertEqual(prop['type'], 'boolean')
+        self.assertIs(prop['default'], True)
+        for invalid in (0, 1, 'false', [], {}):
+            response = server.handle_request(call(1, name, task_id='id', include_reply=invalid))
+            self.assertEqual(response['error']['code'], -32602)
+        self.service.get_task_status.assert_not_called()
+        original = dict(found=True, status='running', query_error=True, reply_text='')
+        self.service.get_task_status.return_value = original.copy()
+        result = server.handle_request(call(1, name, task_id='id', include_reply=False))['result']
+        self.assertFalse(result['isError'])
+        self.assertEqual(json.loads(result['content'][0]['text']), dict(
+            found=True, status='running', query_error=True, reply_omitted=True, reply_chars=0,
+        ))
+        self.assertEqual(self.service.get_task_status.return_value, original)
+        self.service.get_task_status.return_value = dict(found=False, error_code='task_not_found')
+        missing = server.handle_request(call(2, name, task_id='absent', include_reply=False))['result']
+        self.assertTrue(missing['isError'])
+        self.assertEqual(json.loads(missing['content'][0]['text']), self.service.get_task_status.return_value)
+
     def test_lsp_missing_or_oversized_length_and_lf_separator(self):
         body = b'{"jsonrpc":"2.0","method":"ping","id":4}'
         # LF-only separator remains accepted on valid LSP frames.
@@ -407,6 +432,64 @@ class TestMCP(MCPCase):
                 self.assertEqual(self.service.cancel_task.call_args_list, [mock.call('retry')] * attempts)
                 self.assertIs(entry['cancel_dispatched'], not warn)
                 self.assertEqual('stop_lock_timeout' in log.getvalue(), warn)
+
+    def test_worker_limit_rejects_only_excess_requests_and_allows_cancellation(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def run(prompt, *, on_task_created, cancel_event, **kwargs):
+            on_task_created('active')
+            entered.set()
+            release.wait(5)
+            return dict(ok=not cancel_event.is_set())
+
+        self.service.run_task.side_effect = run
+        self.service.dock_info.return_value = dict(ok=True)
+        with self._mcp_pipe(self.service, release) as (server, send, receive, _, _):
+            server.MAX_CONCURRENT_WORKERS = 1
+            send(call(1, 'gemini_run_task', cwd=str(self.tmp), prompt='long'))
+            self.assertTrue(entered.wait(3))
+            send(call(2, 'gemini_dock_info'))
+            rejected = receive()
+            self.assertEqual((rejected['id'], rejected['error']['code']), (2, -32603))
+            self.service.dock_info.assert_not_called()
+            self.service.cancel_task.assert_not_called()
+            send(call(2, 'gemini_cancel_task', task_id='other'))
+            self.assertFalse(receive()['result']['isError'])
+            self.service.cancel_task.assert_called_once_with('other')
+            release.set()
+            done = receive()
+            self.assertEqual((done['id'], done['result']['isError']), (1, False))
+            self.assertFalse(server._join_workers(time.monotonic() + 3))
+            send(call(3, 'gemini_dock_info'))
+            self.assertFalse(receive()['result']['isError'])
+        self.assertFalse(server._inflight)
+
+    def test_worker_start_failure_keeps_active_request_and_notification_cancel_available(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def run(prompt, *, on_task_created, **kwargs):
+            on_task_created('active')
+            entered.set()
+            release.wait(5)
+            return dict(ok=False)
+
+        self.service.run_task.side_effect = run
+        with self._mcp_pipe(self.service, release, framing='lsp') as (server, send, receive, _, _):
+            send(call(1, 'gemini_run_task', cwd=str(self.tmp), prompt='long'))
+            self.assertTrue(entered.wait(3))
+            with mock.patch.object(server, '_start_worker', side_effect=RuntimeError('no threads')):
+                send(call(2, 'gemini_task_status', task_id='active'))
+                failed = receive()
+                self.assertEqual((failed['id'], failed['error']['code']), (2, -32603))
+            send(dict(jsonrpc='2.0', id=2, method='ping'))
+            self.assertEqual(receive()['result'], {})
+            self.service.cancel_task.assert_not_called()
+            self.assertFalse(server._inflight[mcp._req_key(1)]['cancel_event'].is_set())
+            server.MAX_CONCURRENT_WORKERS = 1
+            send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=1)))
+            self._wait_until(lambda: self.service.cancel_task.called, 'notification cancel was starved')
+            self.service.cancel_task.assert_called_once_with('active')
+        self.assertFalse(server._inflight)
 
     def test_invalid_blocking_requests_and_notifications_never_spawn_workers(self):
         invalid = []
@@ -1792,6 +1875,21 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertTrue(res_xproc['stop_confirmed'], res_xproc)
         self.assertEqual(self.driver.stop_conv_calls, ['conv_r302b'])
         self.assertTrue(self.db.get_dock_task('t_r302b')['finished_at'])
+
+    def test_local_reaped_task_does_not_supersede_stop_but_pending_cancel_does(self):
+        self.db.create_dock_session(dict(session_id='session', conversation_id='conv123'))
+        self.db.create_dock_task(dict(task_id='next', session_id='session', status='cancelled', finished_at=''))
+        self.service._active_tasks['next'] = dict(
+            session_id='session', conversation_id='conv123', status='running', cancel_event=threading.Event(),
+        )
+        target = dict(task_id='previous', session_id='', conversation_id='CONV123')
+        self.assertTrue(self.service._has_newer_active_task_for_conv(**target))
+        self.assertEqual(self.service._find_busy_session_task('session'), 'next')
+        self.assertIn('next', self.service._active_tasks)
+        self.db.update_dock_task('next', heartbeat_at='2000-01-01T00:00:00+00:00')
+        self.db.reap_stale_dock_tasks()
+        self.assertFalse(self.service._has_newer_active_task_for_conv(**target))
+        self.assertNotIn('next', self.service._active_tasks)
 
     def test_a3_03_cancel_interrupted_task_stops_unless_superseded_or_missing_conv(self):
         # 1. Cross-process cancel on interrupted task with known conv_id and no takeover stops Gemini.
