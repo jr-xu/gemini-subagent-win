@@ -318,16 +318,19 @@ class TestMCPServer(MCPCase):
         sess_id = run_payload['session_id']
         task_id = run_payload['task_id']
 
-        # After run_task completes, list_sessions & idle cancel_task return deterministic results
+        # After run_task completes, list_sessions & cancel_task (with explicit cancel_all=true) return deterministic results,
+        # while empty arguments {} are rejected (-32602) to prevent accidental batch cancellation.
         post_resps = run_rpc_session([
             {'jsonrpc': '2.0', 'id': 6, 'method': 'tools/call', 'params': {'name': 'gemini_list_sessions', 'arguments': {'limit': 5}}},
-            {'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': 'gemini_cancel_task', 'arguments': {}}},
+            {'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': 'gemini_cancel_task', 'arguments': {'cancel_all': True}}},
+            {'jsonrpc': '2.0', 'id': 71, 'method': 'tools/call', 'params': {'name': 'gemini_cancel_task', 'arguments': {}}},
         ], framing='jsonl')
         post_by_id = {r['id']: r for r in post_resps}
         list_payload = json.loads(post_by_id[6]['result']['content'][0]['text'])
         self.assertEqual(list_payload['count'], 1)
         cancel_payload = json.loads(post_by_id[7]['result']['content'][0]['text'])
         self.assertTrue(cancel_payload['ok'])
+        self.assertEqual(post_by_id[71]['error']['code'], -32602)
 
         # Error codes
         self.assertEqual(by_id[8]['error']['code'], -32602)

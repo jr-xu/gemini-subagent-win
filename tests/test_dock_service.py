@@ -3107,7 +3107,7 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(timed.get('result_has_done'), False)
         self.assertGreater(timed.get('result_bytes', 0), 0)
 
-        # 6. Byte growth between nudges resets no-progress budget up to _MAX_TOTAL_NUDGES (4).
+        # 6. Byte growth between nudges resets no-progress budget up to _MAX_TOTAL_NUDGES (8).
         driver4 = FakeFastSubmitDriver()
         driver4.mounted = True
         holder4: list[Path] = []
@@ -3129,8 +3129,103 @@ class TestDockService(IsolatedBusTestCase):
         svc4._MOUNTED_HEALTH_RECHECK_INTERVAL = 15.0
         capped = svc4.run_task('growing chapters', cwd=str(self.proj), wait=True, timeout=2000.0, cancel_event=threading.Event())
         self.assertEqual((capped['status'], capped['error_code']), ('failed', 'missing_done_marker'))
-        # 1 initial submit + 4 nudges (each followed by byte growth resetting no_progress) = 5 fast_submits total.
-        self.assertEqual(len(driver4.fast_submits), 5)
+        # 1 initial submit + 8 nudges (each followed by byte growth resetting no_progress) = 9 fast_submits total.
+        self.assertEqual(len(driver4.fast_submits), 9)
+
+    def test_active_progress_extends_deadline_up_to_max_timeout(self):
+        clock = PollClock(self)
+        cfg_cap = dict(self.cfg, max_timeout=150.0)
+
+        # 1. Active result.md byte growth near deadline extends deadline until DONE arrives (within max_timeout).
+        drv1 = FakeFastSubmitDriver()
+        drv1.mounted = True
+        path_holder: list[Path] = []
+        drv1.on_fast_submit = lambda rec: path_holder.append(rec['result_path'])
+        drv1.next_inspect_conv['*'] = {'ok': True, 'busy': True}
+        svc1 = dock_mod.GeminiDockService(db=self.db, driver=drv1, cfg=cfg_cap)
+        svc1._DISK_POLL_INTERVAL = 10.0
+        svc1._MOUNTED_HEALTH_CHECK_AFTER = 200.0
+        orig_wait = clock.wait
+
+        def write_progress(seconds):
+            ret = orig_wait(seconds)
+            elapsed = clock.now - 100.0
+            if path_holder:
+                if elapsed == 40.0:
+                    path_holder[0].write_text('chunk 1\n', encoding='utf-8')
+                elif elapsed == 80.0:
+                    path_holder[0].write_text('chunk 1\nchunk 2\n', encoding='utf-8')
+                elif elapsed == 100.0:
+                    path_holder[0].write_text('chunk 1\nchunk 2\nDONE\n', encoding='utf-8')
+            return ret
+
+        with mock.patch.object(dock_mod._CombinedCancelEvent, 'wait', side_effect=write_progress):
+            res1 = svc1.run_task('long active write', cwd=str(self.proj), wait=True, timeout=60.0, cancel_event=threading.Event())
+        self.assertTrue(res1['ok'], res1)
+        self.assertEqual(res1['reply_text'], 'chunk 1\nchunk 2\nDONE')
+        events = [json.loads(ln)['event'] for ln in Path(res1['event_log_path']).read_text(encoding='utf-8').splitlines()]
+        self.assertIn('deadline_extended', events)
+
+        # 2. Continuous growth still obeys max_timeout ceiling (never extends infinitely).
+        clock.now = 100.0
+        drv2 = FakeFastSubmitDriver()
+        drv2.mounted = True
+        holder2: list[Path] = []
+        drv2.on_fast_submit = lambda rec: holder2.append(rec['result_path'])
+        drv2.next_inspect_conv['*'] = {'ok': True, 'busy': True}
+        svc2 = dock_mod.GeminiDockService(db=self.db, driver=drv2, cfg=cfg_cap)
+        svc2._DISK_POLL_INTERVAL = 10.0
+        svc2._MOUNTED_HEALTH_CHECK_AFTER = 500.0
+        step_n = [0]
+
+        def endless_growth(seconds):
+            ret = orig_wait(seconds)
+            step_n[0] += 1
+            if holder2:
+                holder2[0].write_text('x' * (step_n[0] * 10) + '\n', encoding='utf-8')
+            return ret
+
+        with mock.patch.object(dock_mod._CombinedCancelEvent, 'wait', side_effect=endless_growth):
+            res2 = svc2.run_task('bounded cap', cwd=str(self.proj), wait=True, timeout=60.0, cancel_event=threading.Event())
+        self.assertEqual((res2['status'], res2['error_code']), ('timed_out', 'timed_out'))
+        self.assertAlmostEqual(clock.now - 100.0, 150.0, delta=15.0)
+        self.assertIn('150.0', res2['error_message'])
+
+        # 3. Partial result.md + fresh .gemini-bus/out/ receipt grants at most one receipt-only extension
+        # so a sibling task spamming receipts cannot extend a stalled task up to max_timeout.
+        clock.now = 100.0
+        drv3 = FakeFastSubmitDriver()
+        drv3.mounted = True
+        holder3: list[Path] = []
+        drv3.on_fast_submit = lambda rec: holder3.append(rec['result_path'])
+        drv3.next_inspect_conv['*'] = {'ok': True, 'busy': True}
+        svc3 = dock_mod.GeminiDockService(db=self.db, driver=drv3, cfg=cfg_cap)
+        svc3._DISK_POLL_INTERVAL = 10.0
+        svc3._MOUNTED_HEALTH_CHECK_AFTER = 500.0
+        wall = time.time_ns()
+        wrote_initial = [False]
+
+        def receipt_only_wait(seconds):
+            ret = orig_wait(seconds)
+            if holder3 and not wrote_initial[0]:
+                wrote_initial[0] = True
+                holder3[0].write_text('initial partial draft\n', encoding='utf-8')
+            return ret
+
+        def advancing_receipt(_channel):
+            return wall + int(clock.now - 100.0)
+
+        with (
+            mock.patch.object(dock_mod, '_latest_receipt_mtime', side_effect=advancing_receipt),
+            mock.patch.object(dock_mod._CombinedCancelEvent, 'wait', side_effect=receipt_only_wait),
+        ):
+            res3 = svc3.run_task('receipt bounded', cwd=str(self.proj), wait=True, timeout=60.0, cancel_event=threading.Event())
+        self.assertEqual((res3['status'], res3['error_code']), ('timed_out', 'timed_out'))
+        self.assertAlmostEqual(clock.now - 100.0, 120.0, delta=15.0)
+        events3 = [json.loads(line) for line in Path(res3['event_log_path']).read_text(encoding='utf-8').splitlines() if line.strip()]
+        ext_events = [e for e in events3 if e['event'] == 'deadline_extended']
+        self.assertEqual(len(ext_events), 1)
+        self.assertEqual(ext_events[0].get('reason'), 'host_receipt')
 
     def test_recursion_guard_blocks_run_task_and_followup(self):
         with mock.patch.dict(os.environ, {cfg_mod.ENV_IN_HOST_COMMAND: '1'}, clear=False):

@@ -11,7 +11,7 @@ description: >-
 
 # Gemini Subagent
 
-Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server (or CLI fallback when MCP is unavailable). Each task briefly borrows the window (~5s) to submit in Task Mode, restores the view, and detects completion strictly once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2 no-progress / 4 total when `result.md` is missing or lacks `DONE`).
+Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server (or CLI fallback when MCP is unavailable). Each task briefly borrows the window (~5s) to submit in Task Mode, restores the view, and detects completion strictly once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2 no-progress / 8 total when `result.md` is missing or lacks `DONE`).
 
 **Token-offloading first**: Keep the host an ultra-thin control plane and final gate. Move heavy reading, adversarial verification, and synthesis to `gemini.app`. Never pre-read large files, ingest bulky intermediate reports, or spawn host LLM agents for polling, slice verification, synthesis, or automatic local fallback. Skip delegation only for trivial 1-step lookups, exact tiny edits, or local-only tools/credentials/pushes.
 
@@ -54,7 +54,7 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
 
 7. **Follow up & cancel**:
    - **Follow up**: Call `gemini_followup` with the returned `session_id` (automatically inherits `cwd` and `model`), an English brief, and a fresh `request_id`.
-   - **Cancel**: Call `gemini_cancel_task(task_id=...)` once and wait for terminal status — never spam parallel cancels. Omitting `task_id` cancels **all** active tasks in the current MCP server, so only omit it when explicitly intended.
+   - **Cancel**: Call `gemini_cancel_task(task_id=...)` once and wait for terminal status — never spam parallel cancels. To cancel **all** active tasks in the current MCP server, explicitly pass `cancel_all: true` (omitting both fails safely).
 
 8. **Safety & primary protection**:
    - Never auto-approve `关联文件夹`, bypass `needs_login`, overwrite user drafts, drive Gemini Desktop UI or scrape `gemini.google.com` directly, kill Primary Gemini Desktop, edit `%APPDATA%\Gemini\settings.json`, or invoke `gemini-subagent` recursively.

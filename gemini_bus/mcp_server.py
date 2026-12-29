@@ -131,11 +131,16 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         'name': 'gemini_cancel_task',
-        'description': 'Cancel a queued or running task by task_id (omit to cancel all active tasks in this server).',
+        'description': 'Cancel a task by task_id, or pass cancel_all=true to cancel all active tasks in this server.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'task_id': {'type': 'string', 'description': 'Optional task ID.'},
+                'task_id': {'type': 'string', 'description': 'Dock task_id to cancel.'},
+                'cancel_all': {
+                    'type': 'boolean',
+                    'default': False,
+                    'description': 'Set true (without task_id) to cancel all active tasks in this server.',
+                },
             },
             'additionalProperties': False,
         },
@@ -500,12 +505,22 @@ class MCPServer:
             is_error = not bool(result.get('ok'))
         elif name == 'gemini_cancel_task':
             raw_task_id = arguments.get('task_id')
-            if raw_task_id is None:
-                result = self._cancel_server_tasks(cancel_event)
-            else:
+            cancel_all = arguments.get('cancel_all', False)
+            if not isinstance(cancel_all, bool):
+                raise _RPCError(-32602, 'Invalid params: "cancel_all" must be a boolean.')
+            if raw_task_id is not None:
+                if cancel_all:
+                    raise _RPCError(-32602, 'Invalid params: do not combine "task_id" with "cancel_all": true.')
                 if not isinstance(raw_task_id, str) or not raw_task_id.strip():
                     raise _RPCError(-32602, 'Invalid params: "task_id" must be a non-empty string when provided.')
                 result = self.service.cancel_task(raw_task_id.strip())
+            elif cancel_all:
+                result = self._cancel_server_tasks(cancel_event)
+            else:
+                raise _RPCError(
+                    -32602,
+                    'Invalid params: provide "task_id", or pass "cancel_all": true to cancel all active tasks.',
+                )
             is_error = not bool(result.get('ok'))
         else:
             raise _RPCError(-32602, f'Unknown tool: {name}')

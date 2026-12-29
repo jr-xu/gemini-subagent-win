@@ -57,7 +57,9 @@ _MAX_REQUEST_ID_LEN = 128
 _DONE_TRIM = '`*_ \t\r'
 _DONE_TAIL_BYTES = 4096
 _MAX_NO_PROGRESS_NUDGES = 2
-_MAX_TOTAL_NUDGES = 4
+_MAX_TOTAL_NUDGES = 8
+_PROGRESS_EXTEND_WINDOW = 60.0
+_PROGRESS_EXTEND_STEP = 180.0
 DEFAULT_STATUS_WAIT_CAP = 165.0
 DEFAULT_DOCK_MODEL = 'neon'
 SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
@@ -2127,6 +2129,7 @@ class GeminiDockService:
 
         return None, {
             'explicit_model': explicit_model, 'eff_model': eff_model, 'eff_timeout': eff_timeout,
+            'max_timeout': max_timeout,
             'clean_req_id': clean_req_id, 'request_sha': request_sha, 'resolved_cwd': resolved_cwd,
             'is_new_session': is_new_session, 'existing_session': existing_session,
         }
@@ -2185,7 +2188,8 @@ class GeminiDockService:
 
         task = _DockTask(
             self, task_id, resolved_cwd, session_id=cur_session_id, existing_session=existing_session,
-            model=eff_model, explicit_model=pre['explicit_model'], timeout=eff_timeout, cancel_event=cancel_event,
+            model=eff_model, explicit_model=pre['explicit_model'], timeout=eff_timeout,
+            max_timeout=pre['max_timeout'], cancel_event=cancel_event,
             host_commands=host_commands, request_id=pre['clean_req_id'], request_sha=pre['request_sha'],
         )
         outbound_text, pointer_text, prep_err = self._prepare_task_outbound(task, prompt, eff_timeout)
@@ -2284,42 +2288,98 @@ class GeminiDockService:
             return bool(getattr(self.driver, 'is_folder_mounted', lambda _: True)(resolved_cwd))
         return True
 
+    @staticmethod
+    def _poll_receipt_progress(
+        channel: Path, watch_state: dict, *, host_commands: bool, max_age_ns: int, now: float | None = None,
+    ) -> bool:
+        receipt = _latest_receipt_mtime(channel)
+        if receipt is None:
+            return False
+        previous = watch_state['last_receipt']
+        watch_state['last_receipt'] = receipt
+        fresh = previous is not None and receipt > previous and 0 <= time.time_ns() - receipt <= max_age_ns
+        if fresh and host_commands:
+            watch_state['last_receipt_activity'] = time.monotonic() if now is None else now
+        return fresh
+
+    def _try_extend_deadline(
+        self, *, active_entry: dict, mounted: bool, host_commands: bool, channel: Path, watch_state: dict,
+        now: float, start_mono: float, timeout: float, deadline: float, max_deadline: float, extended_count: int,
+    ) -> tuple[float, int, bool]:
+        if deadline >= max_deadline:
+            return deadline, extended_count, False
+        window = min(_PROGRESS_EXTEND_WINDOW, timeout * 0.5)
+        reason = ''
+        last_size_growth = float(watch_state.get('last_size_growth') or 0.0)
+        if last_size_growth > 0.0 and 0.0 <= now - last_size_growth <= window:
+            reason = 'result_growth'
+            watch_state['receipt_extensions'] = 0
+        elif (
+            mounted and host_commands
+            and int(watch_state.get('max_size') or 0) > 0
+            and int(watch_state.get('receipt_extensions') or 0) < 1
+        ):
+            self._poll_receipt_progress(
+                channel, watch_state, host_commands=True,
+                max_age_ns=int(_PROGRESS_EXTEND_WINDOW * 1_000_000_000), now=now,
+            )
+            last_rcpt = float(watch_state.get('last_receipt_activity') or 0.0)
+            if last_rcpt > 0.0 and 0.0 <= now - last_rcpt <= window:
+                reason = 'host_receipt'
+                watch_state['receipt_extensions'] = int(watch_state.get('receipt_extensions') or 0) + 1
+        if not reason:
+            return deadline, extended_count, False
+        new_deadline = min(max_deadline, deadline + min(_PROGRESS_EXTEND_STEP, timeout))
+        if new_deadline <= deadline:
+            return deadline, extended_count, False
+        extended_count += 1
+        self._log_event(
+            active_entry['task_id'], 'deadline_extended',
+            reason=reason, extended_count=extended_count,
+            new_timeout=round(new_deadline - start_mono, 1),
+            result_bytes=watch_state.get('size') or None,
+        )
+        return new_deadline, extended_count, True
+
     def _wait_for_result(
         self, *, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
         timeout: float, deadline: float, heartbeat: Callable[[], bool], is_followup: bool,
         combined_cancel: threading.Event | _CombinedCancelEvent, cancelled: Callable[[], bool],
-        finish: Callable[..., dict], folder_bound: bool | None = None,
+        finish: Callable[..., dict], folder_bound: bool | None = None, max_deadline: float | None = None,
+        host_commands: bool = True,
     ) -> dict:
         """Wait for a stable result.md ending with DONE without keeping the UI reserved."""
         mounted = self._resolve_wait_mounted(is_followup, folder_bound, resolved_cwd)
         channel = resolved_cwd / CHANNEL_SUBDIR
-        last_receipt = _latest_receipt_mtime(channel) if mounted else None
         deferred_checks = 0
-        watch_state = {'has_partial': False, 'last_growth': time.monotonic(), 'size': 0}
+        start_mono = deadline - timeout
+        eff_max_deadline = max(deadline, max_deadline) if max_deadline is not None else deadline
+        extended_count = 0
+        watch_state = {
+            'has_partial': False, 'last_growth': 0.0, 'last_size_growth': 0.0,
+            'last_receipt': _latest_receipt_mtime(channel) if mounted else None,
+            'last_receipt_activity': 0.0, 'size': 0, 'max_size': 0, 'receipt_extensions': 0,
+        }
         nudge_state = {'total': 0, 'no_progress': 0, 'last_size': 0}
 
         def defer_check() -> bool:
-            nonlocal last_receipt, deferred_checks
+            nonlocal deferred_checks
             if not mounted or deferred_checks >= 1:
                 return False
             if watch_state['has_partial'] and 0.0 <= time.monotonic() - watch_state['last_growth'] <= 30.0:
                 deferred_checks += 1
                 return True
-            receipt = _latest_receipt_mtime(channel)
-            if receipt is None:
-                return False
-            previous, last_receipt = last_receipt, receipt
-            if previous is not None and receipt > previous and 0 <= time.time_ns() - receipt <= 30_000_000_000:
+            if self._poll_receipt_progress(channel, watch_state, host_commands=host_commands, max_age_ns=30_000_000_000):
                 deferred_checks += 1
                 return True
             return False
 
         def run_inspection(visit_deadline: float | None) -> tuple[dict, dict | None, dict | None]:
-            nonlocal last_receipt, deferred_checks
+            nonlocal deferred_checks
             inspected = self._inspect_result(active_entry, combined_cancel, heartbeat, cancelled, visit_deadline)
             deferred_checks = 0
-            if mounted and visit_deadline is not None and (receipt := _latest_receipt_mtime(channel)) is not None:
-                last_receipt = receipt
+            if mounted and visit_deadline is not None:
+                self._poll_receipt_progress(channel, watch_state, host_commands=host_commands, max_age_ns=60_000_000_000)
             if inspected.get('cancelled') or inspected.get('error') == 'cancelled' or cancelled():
                 return {}, None, self._end_wait(active_entry, finish)
             if inspected.get('error') == 'window_blocked_by_approval':
@@ -2348,6 +2408,13 @@ class GeminiDockService:
             result, no_usable_file, _ = check_file(expired)
             if result:
                 return result
+            if expired:
+                deadline, extended_count, extended = self._try_extend_deadline(
+                    active_entry=active_entry, mounted=mounted, host_commands=host_commands, channel=channel,
+                    watch_state=watch_state, now=now, start_mono=start_mono,
+                    timeout=timeout, deadline=deadline, max_deadline=eff_max_deadline, extended_count=extended_count,
+                )
+                expired = not extended
             check_due = no_usable_file and now >= next_check
             if not expired and check_due and defer_check():
                 next_check = now + recheck
@@ -2372,7 +2439,7 @@ class GeminiDockService:
                         )
                     return finish(
                         'timed_out', error_code='timed_out', stop_confirmed=stopped,
-                        error_message=_format_timeout_message(timeout, session.get('conversation_url', '')),
+                        error_message=_format_timeout_message(deadline - start_mono, session.get('conversation_url', '')),
                     )
                 nudge_out = self._maybe_nudge_incomplete_result(
                     state=state, active_entry=active_entry, resolved_cwd=resolved_cwd, result_path=result_path,
@@ -2561,7 +2628,12 @@ class GeminiDockService:
             if error:
                 return error
             if signature is not None and signature != last_signature and watch_state is not None:
-                watch_state['last_growth'] = time.monotonic()
+                now_growth = time.monotonic()
+                watch_state['last_growth'] = now_growth
+                if signature[0] > int(watch_state.get('max_size') or 0):
+                    watch_state['max_size'] = signature[0]
+                    watch_state['last_size_growth'] = now_growth
+                    watch_state['receipt_extensions'] = 0
             unchanged = unchanged + 1 if signature is not None and signature == last_signature else 0
             last_signature = signature
             if signature is None or signature == incomplete_signature:
@@ -2837,7 +2909,7 @@ class _DockTask:
     def __init__(
         self, service: GeminiDockService, task_id: str, cwd: Path, *, session_id: str, existing_session: dict | None,
         model: str, explicit_model: str, timeout: float, cancel_event: threading.Event | None,
-        host_commands: bool = True, request_id: str = '', request_sha: str = '',
+        host_commands: bool = True, request_id: str = '', request_sha: str = '', max_timeout: float | None = None,
     ):
         self.service = service
         self.task_id = task_id
@@ -2852,6 +2924,8 @@ class _DockTask:
         self.timeout = timeout
         now_mono = time.monotonic()
         self.deadline = now_mono + timeout
+        eff_max = max(timeout, float(max_timeout)) if max_timeout is not None else timeout
+        self.max_deadline = now_mono + eff_max
         self.caller_cancel = cancel_event
         self.task_cancel = threading.Event()
         self.combined_cancel = _CombinedCancelEvent(self.task_cancel, cancel_event) if cancel_event is not None else self.task_cancel
@@ -3088,9 +3162,10 @@ class _DockTask:
         def watch() -> dict:
             return svc._wait_for_result(
                 active_entry=self.entry, resolved_cwd=self.cwd, result_path=self.result_path, session=self.session,
-                timeout=self.timeout, deadline=self.deadline, heartbeat=self.heartbeat, is_followup=not need_new_conv,
+                timeout=self.timeout, deadline=self.deadline, max_deadline=self.max_deadline,
+                heartbeat=self.heartbeat, is_followup=not need_new_conv,
                 combined_cancel=self.combined_cancel, cancelled=self.cancelled, finish=self.finish,
-                folder_bound=submit_res.get('folder_bound'),
+                folder_bound=submit_res.get('folder_bound'), host_commands=self.host_commands,
             )
 
         if not wait:

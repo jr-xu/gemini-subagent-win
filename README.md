@@ -26,7 +26,7 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 
 ## Task Mode 与会话
 
-提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。`result.md` 支持增量追加，严格仅在连续两次轮询内容稳定且末行为独立 `DONE` 时判定完成（无 UIA 聊天文本兜底）；若尚未创建 `result.md` 或已写入非空内容但尚未写 `DONE` 且界面空闲，程序会自动在同一会话中催促落盘/续写（连续无进展最多 2 次、有字节增长时累计最多 4 次，仍缺失则标记 `missing_done_marker` 并支持后续迟到 `DONE` 自动对账且标记 `reconciled: true`）。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执及 `result.md` 活跃增长做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。
+提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。`result.md` 支持增量追加，严格仅在连续两次轮询内容稳定且末行为独立 `DONE` 时判定完成（无 UIA 聊天文本兜底）；若尚未创建 `result.md` 或已写入非空内容但尚未写 `DONE` 且界面空闲，程序会自动在同一会话中催促落盘/续写（连续无进展最多 2 次、有字节增长时累计最多 8 次，且对持续产出 `result.md` 或 `.gemini-bus/out/` 回执的活跃任务在不超 `max_timeout` 前提下自动有界顺延；仍缺失则标记 `missing_done_marker` 并支持后续迟到 `DONE` 自动对账且标记 `reconciled: true`）。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执及 `result.md` 活跃增长做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。
 
 ```powershell
 .\gemini-bus.cmd dock run "检查构建失败的原因" --cwd "<project-dir>" --timeout 300 --json
@@ -83,7 +83,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、进度（活跃态 `result_bytes`，非成功终态 `result_bytes` + `result_has_done`）与会话信息，支持 `wait_seconds`（0–165 秒）单次有界长轮询，并自动对账 `queued`/`running`/`needs_approval`/`timed_out`、未确认 `cancelled`、疑似发送失败/`missing_done_marker` 及被回收的 `interrupted` 任务的 `result.md`。默认省略 `reply_text`（保留摘要和字符数 `reply_chars`），无 shell 需读短结果时可传 `include_reply: true` |
 | `gemini_list_sessions` | 列出会话、对话 ID 和 URL |
 | `gemini_dock_info` | 检查主实例、登录、目录授权、后台和活动任务 |
-| `gemini_cancel_task` | 按 `task_id` 取消任务。省略时会取消**当前 MCP 服务中的全部活动任务**。CLI 的 `dock cancel` 省略 ID 时只列出活动任务 |
+| `gemini_cancel_task` | 按 `task_id` 取消任务；省略 `task_id` 不会误杀，仅显式传 `cancel_all: true` 时取消**当前 MCP 服务中的全部活动任务**。CLI 的 `dock cancel` 省略 ID 时只列出活动任务 |
 
 ## 纯文件命令队列
 

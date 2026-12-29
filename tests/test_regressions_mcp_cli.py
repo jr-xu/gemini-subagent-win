@@ -56,7 +56,7 @@ class TestMCP(MCPCase):
             for i, prompt in enumerate(('queued', 'pre-submit')):
                 send(call(i, 'gemini_run_task', cwd=str(self.tmp), prompt=prompt))
             ready.wait(4)
-            send(call(2, 'gemini_cancel_task'))
+            send(call(2, 'gemini_cancel_task', cancel_all=True))
             replies = {reply['id']: reply for reply in (receive(), receive(), receive())}
             self.assertFalse(replies[2]['result']['isError'])
             self.assertCountEqual(seen, ['queued', 'pre-submit'])
@@ -389,13 +389,24 @@ class TestMCP(MCPCase):
 
     def test_cancel_task_distinguishes_omitted_none_from_empty_string(self):
         server = mcp.MCPServer(service=self.service)
-        for bad in ('', '   ', 123, False):
-            with self.subTest(task_id=bad):
-                resp = server.handle_request(call(1, 'gemini_cancel_task', task_id=bad))
+        for bad_args in (
+            {},
+            {'task_id': None},
+            {'cancel_all': False},
+            {'cancel_all': 'yes'},
+            {'task_id': ''},
+            {'task_id': '   '},
+            {'task_id': 123},
+            {'task_id': False},
+            {'task_id': 't1', 'cancel_all': True},
+        ):
+            with self.subTest(args=bad_args):
+                req = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name='gemini_cancel_task', arguments=bad_args))
+                resp = server.handle_request(req)
                 self.assertEqual(resp['error']['code'], -32602)
         self.service.cancel_task.assert_not_called()
 
-        for args in ({}, {'task_id': None}):
+        for args in ({'cancel_all': True}, {'task_id': None, 'cancel_all': True}):
             with self.subTest(args=args):
                 self.service.cancel_task.reset_mock()
                 req = dict(jsonrpc='2.0', id=2, method='tools/call', params=dict(name='gemini_cancel_task', arguments=args))

@@ -146,7 +146,7 @@ class TestRepoHygiene(IsolatedBusTestCase):
             'default_model', 'bus_worker_alive', 'mounted_folders', 'has_doc', 'has_input',
             'iconic', 'busy', 'active_task_ids',
             'dock wait', '--any', 'result_path', 'result.md', 'DONE', 'wait_seconds', '165s',
-            'host_commands', 'request_id', '--detach', '--omit-reply', '--prompt-file',
+            'host_commands', 'request_id', 'cancel_all', '--detach', '--omit-reply', '--prompt-file',
         ):
             self.assertIn(token, text, f'Missing contract token {token!r} in SKILL.md')
 
