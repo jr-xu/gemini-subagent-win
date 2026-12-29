@@ -57,6 +57,8 @@ _DOCK_TASK_COLS = frozenset({
     'request_id',
     'request_sha',
     'host_commands',
+    'send_invoked_at',
+    'ambiguous',
 })
 
 
@@ -211,7 +213,7 @@ class BusDB:
             {'use_bus', 'model', 'mode'} <= sessions
             and {
                 'model', 'mode', 'owner_pid', 'owner_token', 'heartbeat_at', 'reply_source',
-                'request_id', 'request_sha', 'host_commands',
+                'request_id', 'request_sha', 'host_commands', 'send_invoked_at', 'ambiguous',
             } <= tasks
         )
 
@@ -246,6 +248,10 @@ class BusDB:
             conn.execute("ALTER TABLE dock_tasks ADD COLUMN request_sha TEXT NOT NULL DEFAULT ''")
         if 'host_commands' not in cols:
             conn.execute('ALTER TABLE dock_tasks ADD COLUMN host_commands INTEGER NOT NULL DEFAULT 1')
+        if 'send_invoked_at' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN send_invoked_at TEXT NOT NULL DEFAULT ''")
+        if 'ambiguous' not in cols:
+            conn.execute('ALTER TABLE dock_tasks ADD COLUMN ambiguous INTEGER NOT NULL DEFAULT 0')
 
     @staticmethod
     def _create_dock_tables(conn: sqlite3.Connection) -> None:
@@ -291,7 +297,9 @@ class BusDB:
                 heartbeat_at TEXT NOT NULL DEFAULT '',
                 request_id TEXT NOT NULL DEFAULT '',
                 request_sha TEXT NOT NULL DEFAULT '',
-                host_commands INTEGER NOT NULL DEFAULT 1
+                host_commands INTEGER NOT NULL DEFAULT 1,
+                send_invoked_at TEXT NOT NULL DEFAULT '',
+                ambiguous INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -673,6 +681,8 @@ class BusDB:
             'request_id': str(row.get('request_id') or ''),
             'request_sha': str(row.get('request_sha') or ''),
             'host_commands': int(bool(row.get('host_commands', True))),
+            'send_invoked_at': str(row.get('send_invoked_at') or ''),
+            'ambiguous': int(bool(row.get('ambiguous', False))),
         }
         cols = list(clean.keys())
         marks = ','.join('?' for _ in cols)
@@ -867,10 +877,12 @@ class BusDB:
             with self._tx(conn):
                 task = conn.execute(
                     """UPDATE dock_tasks SET status='completed', reply_source=?, reply_text=?, summary=?,
-                              finished_at=?, error_code='', error_message='', mode='task', model=COALESCE(NULLIF(?, ''), model)
+                              finished_at=?, error_code='', error_message='', ambiguous=0, mode='task',
+                              model=COALESCE(NULLIF(?, ''), model)
                        WHERE task_id=? AND (status IN ('running', 'queued') OR (? AND (
                            status IN ('needs_approval', 'timed_out')
                            OR (status='cancelled' AND finished_at='')
+                           OR (status='failed' AND ambiguous=1)
                            OR (status='interrupted' AND error_code IN ('owner_exited', 'stale_lease_expired'))
                        )))
                        RETURNING session_id""",

@@ -1717,6 +1717,99 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertEqual([c.args[0] for c in run.call_args_list], ['new_chat', 'set_mode', 'set_model'])
         self.assertEqual([c.kwargs['timeout'] for c in run.call_args_list], [3.0, 4.0, 4.0])
 
+    def test_run_helper_marks_ambiguous_only_on_post_spawn_failures(self):
+        fake_exe = self.state / 'fake_helper.exe'
+        fake_exe.write_bytes(b'MZ')
+        with mock.patch.object(self.drv, '_helper', return_value=fake_exe):
+            with mock.patch.object(uia_mod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('h', 1.0)):
+                r_to = self.real_run_helper(self.drv, 'send', '-', timeout=1.0)
+            self.assertEqual(r_to['error'], 'uia_timeout')
+            self.assertIs(r_to.get('ambiguous'), True)
+
+            with mock.patch.object(
+                uia_mod.subprocess, 'run', return_value=subprocess.CompletedProcess(['h'], 1, stdout='', stderr='boom'),
+            ):
+                r_empty = self.real_run_helper(self.drv, 'send', '-', timeout=1.0)
+            self.assertEqual(r_empty['error'], 'uia_empty_output')
+            self.assertIs(r_empty.get('ambiguous'), True)
+
+            with mock.patch.object(
+                uia_mod.subprocess, 'run', return_value=subprocess.CompletedProcess(['h'], 0, stdout='{broken', stderr=''),
+            ):
+                r_json = self.real_run_helper(self.drv, 'send', '-', timeout=1.0)
+            self.assertEqual(r_json['error'], 'uia_invalid_json')
+            self.assertIs(r_json.get('ambiguous'), True)
+
+            with mock.patch.object(uia_mod.subprocess, 'run', side_effect=OSError('spawn failed')):
+                r_spawn = self.real_run_helper(self.drv, 'send', '-', timeout=1.0)
+            self.assertEqual(r_spawn['error'], 'uia_exec_failed')
+            self.assertNotIn('ambiguous', r_spawn)
+        # Pre-spawn compile-lock timeout is NOT ambiguous.
+        with mock.patch.object(self.drv, '_helper', side_effect=cfg_mod.BusBusy('locked')):
+            r_lock = self.real_run_helper(self.drv, 'send', '-', timeout=1.0)
+        self.assertEqual(r_lock['error'], 'uia_timeout')
+        self.assertIs(r_lock.get('clicked'), False)
+        self.assertNotIn('ambiguous', r_lock)
+
+    def test_fast_submit_distinguishes_presend_vs_postsend_ambiguity(self):
+        orig = self._doc('orig123')
+        target = self._doc('target123')
+        # 1. Pre-send failure (send_invoke_failed with invoked=False) is NOT ambiguous.
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, '_inspect_before_borrow', return_value=orig),
+            mock.patch.object(self.drv, '_open_conversation', return_value=target),
+            mock.patch.object(self.drv, '_poll_before_send', return_value=target),
+            mock.patch.object(
+                self.drv, '_run_helper', return_value={'ok': False, 'invoked': False, 'error': 'send_invoke_failed'},
+            ),
+            mock.patch.object(self.drv, '_restore_after_borrow'),
+        ):
+            r_pre = self.drv.fast_submit_task('hi', new_conversation=False, conversation_id='target123')
+        self.assertFalse(r_pre['ok'])
+        self.assertEqual(r_pre['error'], 'send_invoke_failed')
+        self.assertFalse(r_pre['submitted'])
+        self.assertFalse(r_pre['ambiguous'])
+        self.assertTrue(r_pre['send_invoked_at'])
+
+        # 2. Helper transport timeout during send marks both submitted=True and ambiguous=True.
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, '_inspect_before_borrow', return_value=orig),
+            mock.patch.object(self.drv, '_open_conversation', return_value=target),
+            mock.patch.object(self.drv, '_poll_before_send', return_value=target),
+            mock.patch.object(
+                self.drv, '_run_helper', return_value={'ok': False, 'error': 'uia_timeout', 'ambiguous': True},
+            ),
+            mock.patch.object(self.drv, '_restore_after_borrow'),
+        ):
+            r_amb = self.drv.fast_submit_task('hi', new_conversation=False, conversation_id='target123')
+        self.assertFalse(r_amb['ok'])
+        self.assertEqual(r_amb['error'], 'uia_timeout')
+        self.assertTrue(r_amb['submitted'])
+        self.assertTrue(r_amb['ambiguous'])
+        self.assertTrue(r_amb['send_invoked_at'])
+
+        # 3. conversation_switch_mismatch with invoked=True keeps submitted=False (safe stop) but marks ambiguous=True.
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, '_inspect_before_borrow', return_value=orig),
+            mock.patch.object(self.drv, '_open_conversation', return_value=target),
+            mock.patch.object(self.drv, '_poll_before_send', return_value=target),
+            mock.patch.object(
+                self.drv, '_run_helper',
+                return_value=self._doc('other999', ok=False, invoked=True, error='conversation_switch_mismatch'),
+            ),
+            mock.patch.object(self.drv, '_restore_after_borrow'),
+        ):
+            r_mis = self.drv.fast_submit_task('hi', new_conversation=False, conversation_id='target123')
+        self.assertEqual(r_mis['error'], 'conversation_switch_mismatch')
+        self.assertFalse(r_mis['submitted'])
+        self.assertTrue(r_mis['ambiguous'])
+
 
 class TestDockUiaDriverCompiled(CompiledHelperCase):
     def setUp(self):

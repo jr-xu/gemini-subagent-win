@@ -67,7 +67,9 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
 | `window_blocked_by_approval` / `user_draft_present` | Ask user to resolve pending approval at `blocked_url` or clear/send their unsent composer draft. |
 | `dock_busy` | Foreground or target chat is busy; stop sibling dispatches and wait until idle. |
 | `startup_timeout` | Check `gemini_dock_info` (`iconic`, `has_input`, `url`, `controls_summary`): ask user to restore minimized window, dismiss modal, or switch to `/app`. |
-| `timed_out` / `interrupted` (`owner_exited`, `stale_lease_expired`) | Call `gemini_task_status(task_id)` to reconcile late `result.md` and check `draft_path`; else inspect `conversation_url` or retry narrowed/longer slice with a fresh `request_id`. |
+| `timed_out` / `interrupted` (`owner_exited`, `stale_lease_expired`) | Call `gemini_task_status(task_id)` to reconcile late `result.md` and check `draft_path` / `event_log_path`; else inspect `conversation_url` or retry narrowed/longer slice with a fresh `request_id`. |
+| `ambiguous: true` (`send_not_confirmed`, `uia_timeout`, `response_start_timeout`) | Prompt may already have been sent (`send_invoked_at` set). **Do not blindly resend**: inspect `conversation_url` / `event_log_path` and reconcile via `gemini_task_status(task_id)` first (ambiguous failures also auto-reconcile late `result.md`). |
+| `recursion_blocked` | Disallowed recursive call (inside host command, `.gemini-bus/`, or `Gemini.exe` child). Stop delegating and report directly. |
 | `cancel_unconfirmed` (`stop_confirmed: false`, `stop_unconfirmed`, `stop_lock_timeout`) | If `finished_at: ""`, Gemini may still be finishing — wait and re-check via `gemini_task_status(task_id)` or retry `gemini_cancel_task` serially once. |
 | `session_busy` | Active/unconfirmed-cancelled task on `session_id`; reconcile via `gemini_task_status(task_id)`, wait, cancel serially, or start `new_chat: true`. |
 | `request_id_conflict` | `request_id` was already used with different params (`existing_task_id`); inspect that task or use a fresh `request_id`. |

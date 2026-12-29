@@ -1,7 +1,7 @@
 """Configuration, atomic IO, zero-dependency Windows toolchain discovery, ACL check, and guardrails."""
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
 from ctypes import wintypes
@@ -296,6 +296,10 @@ WORKER_LOG = STATE_DIR / 'worker.log'
 
 TASK_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 CHANNEL_SUBDIR = '.gemini-bus'
+DOCK_LOGS_SUBDIR = 'dock_logs'
+ENV_IN_HOST_COMMAND = 'GEMINI_BUS_IN_HOST_COMMAND'
+ENV_HOST_TASK_ID = 'GEMINI_BUS_HOST_TASK_ID'
+ENV_ALLOW_NESTED = 'GEMINI_SUBAGENT_ALLOW_NESTED'
 
 DEFAULT_CONFIG: dict = {
     'enabled': True,
@@ -988,7 +992,7 @@ def safe_remove_real_dir(target_dir: Path) -> bool:
     return True
 
 
-def cleanup_pruned_files(pruned: dict) -> int:
+def cleanup_pruned_files(pruned: dict, *, state_dir: Path | None = None) -> int:
     """Remove only the channel files and handoff directories belonging to pruned rows."""
     for row in pruned['tasks']:
         ch = Path(row['channel_dir'])
@@ -1010,6 +1014,12 @@ def cleanup_pruned_files(pruned: dict) -> int:
             with suppress(OSError, ValueError):
                 if safe_remove_real_dir(directory):
                     removed += 1
+    dock_logs_dir = (STATE_DIR if state_dir is None else Path(state_dir)) / DOCK_LOGS_SUBDIR
+    if _is_real_dir(dock_logs_dir):
+        for row in pruned['dock_tasks']:
+            tid = row.get('task_id')
+            if is_valid_task_id(tid):
+                safe_unlink_real_file(dock_logs_dir / f'{tid}.log', expected_dir=dock_logs_dir)
     return removed
 
 
@@ -1493,6 +1503,8 @@ def build_host_env(
             for ek in [ek for ek in env if ek.casefold() == k.casefold()]:
                 env.pop(ek)
             env[k] = v
+    for ek in [ek for ek in env if ek.casefold() == ENV_ALLOW_NESTED.casefold()]:
+        env.pop(ek)
     return env
 
 
@@ -2320,3 +2332,113 @@ def workspaces_conflict(key_a: str, key_b: str) -> bool:
         return True
     pa, pb = Path(key_a), Path(key_b)
     return pa.is_relative_to(pb) or pb.is_relative_to(pa)
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ('dwSize', wintypes.DWORD),
+        ('cntUsage', wintypes.DWORD),
+        ('th32ProcessID', wintypes.DWORD),
+        ('th32DefaultHeapID', ctypes.c_size_t),
+        ('th32ModuleID', wintypes.DWORD),
+        ('cntThreads', wintypes.DWORD),
+        ('th32ParentProcessID', wintypes.DWORD),
+        ('pcPriClassBase', wintypes.LONG),
+        ('dwFlags', wintypes.DWORD),
+        ('szExeFile', wintypes.WCHAR * 260),
+    ]
+
+
+def _ancestor_process_names_win32(pid: int | None = None) -> list[str]:
+    """Walk parent process executable basenames via Toolhelp32 snapshot (excluding self)."""
+    if os.name != 'nt':
+        return []
+    target_pid = os.getpid() if pid is None else int(pid)
+    if target_pid <= 0:
+        return []
+    with suppress(Exception):
+        k32 = _win_dll('kernel32')
+        k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
+        k32.Process32NextW.restype = wintypes.BOOL
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return []
+        try:
+            proc_map: dict[int, tuple[int, str]] = {}
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                proc_map[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+        ancestors: list[str] = []
+        seen = {target_pid}
+        cur = proc_map.get(target_pid, (0, ''))[0]
+        while cur > 0 and cur not in seen and len(ancestors) < 32:
+            seen.add(cur)
+            info = proc_map.get(cur)
+            if info is None:
+                break
+            ppid, exe_name = info
+            if exe_name:
+                ancestors.append(Path(exe_name).name)
+            cur = ppid
+        return ancestors
+    return []
+
+
+def _env_lookup_ci(env_map: Mapping[str, str], name: str) -> str:
+    folded = name.casefold()
+    for k, v in env_map.items():
+        if isinstance(k, str) and k.casefold() == folded:
+            return str(v or '').strip()
+    return ''
+
+
+def _path_has_component(raw_path: str | Path | None, target: str) -> bool:
+    if not raw_path:
+        return False
+    folded = target.casefold()
+    try:
+        path = Path(_strip_extended_prefix(raw_path))
+    except (OSError, TypeError, ValueError):
+        return False
+    if any(part.casefold() == folded for part in path.parts):
+        return True
+    with suppress(OSError, RuntimeError, ValueError):
+        resolved = Path(_strip_extended_prefix(path.resolve(strict=False)))
+        if any(part.casefold() == folded for part in resolved.parts):
+            return True
+    return False
+
+
+def check_recursion_guard(
+    cwd: str | Path | None = None,
+    *,
+    env_map: Mapping[str, str] | None = None,
+    process_cwd: str | Path | None = None,
+    ancestor_names: Iterable[str] | None = None,
+) -> tuple[bool, str]:
+    """Block recursive gemini-subagent dispatch from host commands, .gemini-bus dirs, or Gemini.exe."""
+    env = os.environ if env_map is None else env_map
+    if _env_lookup_ci(env, ENV_ALLOW_NESTED) == '1':
+        return False, ''
+    in_host = _env_lookup_ci(env, ENV_IN_HOST_COMMAND).lower()
+    if in_host and in_host not in ('0', 'false', 'no', 'off'):
+        return True, f'拒绝在宿主命令子进程内递归调用 gemini-subagent ({ENV_IN_HOST_COMMAND})。'
+    if process_cwd is None:
+        with suppress(OSError):
+            process_cwd = Path.cwd()
+    if _path_has_component(process_cwd, CHANNEL_SUBDIR) or _path_has_component(cwd, CHANNEL_SUBDIR):
+        return True, f'拒绝在 {CHANNEL_SUBDIR} 通道目录内递归调用 gemini-subagent。'
+    names = _ancestor_process_names_win32() if ancestor_names is None else ancestor_names
+    for name in names:
+        if isinstance(name, str) and Path(name).name.casefold() == 'gemini.exe':
+            return True, '拒绝从 Gemini.exe 子进程内递归调用 gemini-subagent。'
+    return False, ''

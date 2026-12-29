@@ -16,6 +16,9 @@ import time
 
 from . import config as _config_mod
 from .config import (
+    ENV_ALLOW_NESTED,
+    ENV_HOST_TASK_ID,
+    ENV_IN_HOST_COMMAND,
     _FILE_ATTRIBUTE_TAG_INFO,
     _check_reparse_targets_safe,
     _is_local_drive_path,
@@ -561,6 +564,12 @@ def build_argv(
         raise ValueError(f'无法安全解析工作目录: {cwd}')
     extra_env = json.loads(row.get('env_json') or '{}')
     env = build_host_env(cwd, extra_env, registry_path=registry_path)
+    reserved_env = {ENV_IN_HOST_COMMAND.casefold(), ENV_HOST_TASK_ID.casefold(), ENV_ALLOW_NESTED.casefold()}
+    for key in [k for k in env if k.casefold() in reserved_env]:
+        del env[key]
+    env[ENV_IN_HOST_COMMAND] = '1'
+    if row.get('id'):
+        env[ENV_HOST_TASK_ID] = str(row['id'])
     if row['kind'] == 'cmd' and row.get('shell') == 'cmd':
         validate_cmd_line(row['cmd'])
         comspec = str(_config_mod._windows_dir() / 'System32' / 'cmd.exe')

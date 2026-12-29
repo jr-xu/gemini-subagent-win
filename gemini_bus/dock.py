@@ -20,15 +20,18 @@ from . import config as _config_mod
 from .config import (
     CHANNEL_SUBDIR,
     DB_FILE,
+    DOCK_LOGS_SUBDIR,
     BusBusy,
     _extract_conversation_id,
     _same_conv_id,
     all_channels,
     atomic_write,
+    check_recursion_guard,
     config_lock,
     discover_pythonw,
     ensure_real_dir,
     is_name_surrogate_reparse,
+    is_valid_task_id,
     load_config,
     normalize_config,
     pin_dir_handles,
@@ -47,6 +50,7 @@ from .shims import add_git_exclude, quarantine_preexisting_requests, sync_channe
 _LOGIN_HINT = '请在 Gemini Desktop 主实例中登录 Google 账号。'
 _CANCEL_NO_ID = '已按请求取消任务，但提交后未获取到对话 ID，无法向 Gemini 发送停止指令。'
 MAX_RESULT_BYTES = 2 * 1024 * 1024
+_MAX_DOCK_EVENT_LOG_BYTES = 1024 * 1024
 _INLINE_PROMPT_MAX_CHARS = 6000
 _MAX_REQUEST_ID_LEN = 128
 DEFAULT_SYNC_WAIT_CAP = 165.0
@@ -516,8 +520,56 @@ def _can_reconcile_result_row(row: dict) -> bool:
     return bool(row.get('result_path')) and (
         row['status'] in ('queued', 'running', 'needs_approval', 'timed_out')
         or (row['status'] == 'cancelled' and not row.get('finished_at'))
+        or (row['status'] == 'failed' and bool(row.get('ambiguous')))
         or (row['status'] == 'interrupted' and row.get('error_code') in ('owner_exited', 'stale_lease_expired'))
     )
+
+
+def _dock_event_log_path(db_dir: Path, task_id: str) -> Path | None:
+    if not is_valid_task_id(task_id):
+        return None
+    return db_dir / DOCK_LOGS_SUBDIR / f'{task_id}.log'
+
+
+def _append_dock_event(db_dir: Path, task_id: str, event: str, **fields) -> None:
+    log_path = _dock_event_log_path(db_dir, task_id)
+    if log_path is None:
+        return
+    with suppress(OSError, ValueError, TypeError):
+        ensure_real_dir(log_path.parent)
+        try:
+            st = log_path.lstat()
+            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_size >= _MAX_DOCK_EVENT_LOG_BYTES:
+                return
+        except FileNotFoundError:
+            pass
+        payload = {'ts': utc_now(), 'task_id': task_id, 'event': event}
+        for k, v in fields.items():
+            if v is not None and v != '':
+                payload[k] = v
+        line = (json.dumps(payload, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(log_path, flags, 0o600)
+        try:
+            fs = os.fstat(fd)
+            if not stat.S_ISREG(fs.st_mode) or fs.st_size + len(line) > _MAX_DOCK_EVENT_LOG_BYTES:
+                return
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+
+
+def _attach_event_log_path(out: dict, db_dir: Path) -> None:
+    log_path = _dock_event_log_path(db_dir, str(out.get('task_id') or ''))
+    if log_path is None:
+        return
+    with suppress(OSError, ValueError):
+        parent_st = log_path.parent.lstat()
+        if is_name_surrogate_reparse(parent_st) or not stat.S_ISDIR(parent_st.st_mode):
+            return
+        st = log_path.lstat()
+        if not is_name_surrogate_reparse(st) and stat.S_ISREG(st.st_mode):
+            out['event_log_path'] = str(log_path)
 
 
 def _read_result_file_checked(
@@ -689,6 +741,10 @@ class GeminiDockService:
         if callable(fn):
             with suppress(Exception):
                 fn()
+
+    def _log_event(self, task_id: str, event: str, **fields) -> None:
+        if not self.db.read_only:
+            _append_dock_event(self.db.path.parent, task_id, event, **fields)
 
     def _touch_task_heartbeat(self, task_id: str) -> bool:
         fn = getattr(self.db, 'touch_dock_task_heartbeat', None)
@@ -1325,10 +1381,12 @@ class GeminiDockService:
         if error or not read or not reply:
             return
         with self._state_lock:
-            self._commit_reply(
+            saved, _ = self._commit_reply(
                 row['task_id'], reply_text=reply, reply_source='result_file', summary=_summarize_reply(reply),
                 finished_at=utc_now(), reconcile=True,
             )
+        if saved:
+            self._log_event(row['task_id'], 'reconciled', previous_status=row.get('status', ''), reply_chars=len(reply))
 
     def get_task_status(self, task_id: str) -> dict:
         if not isinstance(task_id, str) or not task_id.strip():
@@ -1368,11 +1426,18 @@ class GeminiDockService:
         out.pop('request_sha', None)
         if not out.get('request_id'):
             out.pop('request_id', None)
+        if not out.get('send_invoked_at'):
+            out.pop('send_invoked_at', None)
+        if out.get('ambiguous'):
+            out['ambiguous'] = True
+        else:
+            out.pop('ambiguous', None)
         out['host_commands'] = bool(out.get('host_commands', 1))
         out['found'] = True
         out['stop_confirmed'] = _dock_stop_confirmed(row)
         _flag_missing_uia_result(out)
         _attach_draft_info(out)
+        _attach_event_log_path(out, self.db.path.parent)
         out['ok'] = row['status'] not in ('failed', 'timed_out', 'needs_login', 'needs_approval', 'cancelled', 'interrupted')
         sess = self.db.get_dock_session(row['session_id']) if row['session_id'] else None
         if sess:
@@ -1668,6 +1733,11 @@ class GeminiDockService:
         target_id = (task_id or '').strip()
         local = self._cancel_active_tasks(target_id)
         if local is not None:
+            if target_id:
+                self._log_event(
+                    target_id, 'cancel_requested', status=local.get('status', ''),
+                    stop_confirmed=local.get('stop_confirmed'), error_code=local.get('error_code', ''),
+                )
             return local
         if target_id:
             for _ in range(4):
@@ -1703,6 +1773,7 @@ class GeminiDockService:
                     if stop_res.get('status') in DOCK_STOP_STATUSES:
                         out['status'] = stop_res['status']
                     out['driver'] = stop_res
+                self._log_event(target_id, 'cancel_requested', status=out.get('status', ''), stop_confirmed=True)
                 return {**out, 'stop_confirmed': True}
             return {
                 'ok': False, 'cancelled': False, 'task_id': target_id,
@@ -1872,6 +1943,9 @@ class GeminiDockService:
         )
         if isinstance(inputs, dict):
             return inputs
+        blocked, block_reason = check_recursion_guard(cwd)
+        if blocked:
+            return {'ok': False, 'status': 'failed', 'error_code': 'recursion_blocked', 'error_message': block_reason}
         explicit_model, eff_timeout, clean_req_id = inputs
         cfg = self._refresh_cfg()
         if cfg_err := _config_error_message(cfg):
@@ -1897,6 +1971,9 @@ class GeminiDockService:
         resolved_cwd, err = self._resolve_task_cwd(cwd, existing_session, cfg)
         if resolved_cwd is None:
             return {'ok': False, 'status': 'failed', 'cwd': cwd, 'error_code': 'invalid_cwd', 'error_message': err}
+        blocked, block_reason = check_recursion_guard(resolved_cwd)
+        if blocked:
+            return {'ok': False, 'status': 'failed', 'error_code': 'recursion_blocked', 'error_message': block_reason}
 
         request_sha = _compute_request_sha(
             is_followup=not is_new_session, session_id=raw_session_id, new_chat=bool(new_chat),
@@ -2405,9 +2482,12 @@ class GeminiDockService:
         stop_confirmed: bool = False,
         host_commands: bool = True,
         request_id: str = '',
+        send_invoked_at: str = '',
+        ambiguous: bool = False,
     ) -> dict:
         finished_at = utc_now()
         eff_model = model or str(session.get('model') or DEFAULT_DOCK_MODEL)
+        eff_ambiguous = bool(ambiguous) and status != 'completed'
         with self._state_lock:
             if status not in ('completed', 'cancelled', 'interrupted') and task_cancel is not None and task_cancel.is_set():
                 status = error_code = 'cancelled'
@@ -2436,6 +2516,7 @@ class GeminiDockService:
                     expected_statuses=('queued', 'running'), status=status, model=eff_model, mode='task',
                     summary=summary, reply_text=reply_text, reply_source=reply_source, error_code=error_code,
                     error_message=error_message, finished_at=db_finished_at,
+                    send_invoked_at=send_invoked_at, ambiguous=int(eff_ambiguous),
                 )
             self._active_tasks.pop(task_id, None)
         if saved:
@@ -2452,6 +2533,8 @@ class GeminiDockService:
                 reply_text = committed['reply_text']
                 finished_at = committed['finished_at']
                 reply_source = committed.get('reply_source', '')
+                send_invoked_at = str(committed.get('send_invoked_at') or send_invoked_at)
+                eff_ambiguous = bool(committed.get('ambiguous')) and status != 'completed'
                 latest = self.db.get_dock_session(session['session_id'])
                 if latest is not None:
                     session['turns'] = latest['turns']
@@ -2460,6 +2543,22 @@ class GeminiDockService:
                 summary = error_message = '已按请求取消任务。'
                 reply_text = reply_source = ''
 
+        return self._build_finish_output(
+            task_id=task_id, session=session, eff_model=eff_model, cwd=cwd, prompt_path=prompt_path,
+            result_path=result_path, host_commands=host_commands, request_id=request_id, status=status,
+            reply_source=reply_source, summary=summary, reply_text=reply_text, finished_at=finished_at,
+            send_invoked_at=send_invoked_at, ambiguous=eff_ambiguous, response_truncated=response_truncated,
+            borrow_seconds=borrow_seconds, blocked_url=blocked_url, approval_buttons=approval_buttons,
+            error_code=error_code, error_message=error_message,
+        )
+
+    def _build_finish_output(
+        self, *, task_id: str, session: dict, eff_model: str, cwd: Path | str | None, prompt_path: Path | None,
+        result_path: Path | None, host_commands: bool, request_id: str, status: str, reply_source: str,
+        summary: str, reply_text: str, finished_at: str, send_invoked_at: str, ambiguous: bool,
+        response_truncated: bool, borrow_seconds: float | None, blocked_url: str, approval_buttons: list | None,
+        error_code: str, error_message: str,
+    ) -> dict:
         ok = status == 'completed'
         out = {
             'ok': ok,
@@ -2467,12 +2566,13 @@ class GeminiDockService:
                 task_id, session, eff_model, cwd, prompt_path, result_path,
                 host_commands=host_commands, request_id=request_id,
             ),
-            'status': status,
-            'reply_source': reply_source,
-            'summary': summary,
-            'reply_text': reply_text,
-            'finished_at': finished_at,
+            'status': status, 'reply_source': reply_source, 'summary': summary,
+            'reply_text': reply_text, 'finished_at': finished_at,
         }
+        if send_invoked_at:
+            out['send_invoked_at'] = send_invoked_at
+        if ambiguous and not ok:
+            out['ambiguous'] = True
         if response_truncated and ok:
             out['response_truncated'] = True
         if borrow_seconds is not None:
@@ -2491,6 +2591,12 @@ class GeminiDockService:
             out['stop_confirmed'] = _dock_stop_confirmed(out)
         _flag_missing_uia_result(out)
         _attach_draft_info(out)
+        self._log_event(
+            task_id, 'task_finished', status=status, error_code=error_code, reply_source=reply_source,
+            reply_chars=len(reply_text) if reply_text else None, ambiguous=ambiguous or None,
+            stop_confirmed=out.get('stop_confirmed'),
+        )
+        _attach_event_log_path(out, self.db.path.parent)
         return out
 
 
@@ -2527,6 +2633,8 @@ class _DockTask:
         self.finalized = False
         self.created = False
         self.submit_invoked = False
+        self.send_invoked_at = ''
+        self.ambiguous = False
         self.next_heartbeat = now_mono + 15.0
         known_conv_id = self.session.get('conversation_id') or _extract_conversation_id(
             str(self.session.get('conversation_url') or '')
@@ -2573,7 +2681,8 @@ class _DockTask:
             task_id=self.task_id, session=self.session, status=status, model=self.model,
             prompt_path=self.prompt_path, result_path=self.result_path, borrow_seconds=self.borrow_seconds,
             task_cancel=self.combined_cancel, cwd=self.cwd,
-            host_commands=self.host_commands, request_id=self.request_id, **kwargs,
+            host_commands=self.host_commands, request_id=self.request_id,
+            send_invoked_at=self.send_invoked_at, ambiguous=self.ambiguous, **kwargs,
         )
         self.finalized = True
         return result
@@ -2613,6 +2722,10 @@ class _DockTask:
                 raise
             self.created = True
             svc._active_tasks[self.task_id] = self.entry
+        svc._log_event(
+            self.task_id, 'task_created', session_id=self.session['session_id'], model=self.model,
+            host_commands=self.host_commands, request_id=self.request_id, timeout=self.timeout,
+        )
         if on_task_created is not None:
             with suppress(Exception):
                 on_task_created(self.task_id)
@@ -2646,6 +2759,9 @@ class _DockTask:
                 should_stop = not self.finalized and bool(
                     self.entry.get('submitted') or (self.submit_invoked and self.entry.get('conversation_id'))
                 )
+            if self.submit_invoked:
+                self.ambiguous = True
+                self.send_invoked_at = self.send_invoked_at or utc_now()
             stopped = False
             if should_stop:
                 with suppress(Exception):
@@ -2821,6 +2937,8 @@ class _DockTask:
             ):
                 return self.finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
             self.entry.update(status='running', conversation_id=cur_conv_id)
+        svc._log_event(self.task_id, 'dispatch_started', session_id=cur_session_id, model=self.model,
+                       conversation_id=cur_conv_id)
 
         if self.cancelled():
             return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
@@ -2934,6 +3052,19 @@ class _DockTask:
             interrupted = res.get('cancelled') or res.get('error') in ('cancelled', 'timed_out')
             was_submitted = res.get('submitted') is True or (
                 valid_id and (res.get('ok') or (interrupted and res.get('submitted', True)))
+            )
+            self.send_invoked_at = str(res.get('send_invoked_at') or self.send_invoked_at)
+            self.ambiguous = bool(res.get('ambiguous')) or self.ambiguous
+            if self.send_invoked_at:
+                with suppress(Exception):
+                    svc.db.update_dock_task(
+                        self.task_id, send_invoked_at=self.send_invoked_at, ambiguous=int(self.ambiguous),
+                    )
+            svc._log_event(
+                self.task_id, 'submit_finished', ok=bool(res.get('ok')), submitted=was_submitted,
+                ambiguous=self.ambiguous or None, error=res.get('error', ''),
+                borrow_seconds=res.get('borrow_seconds'), conversation_id=conv_id,
+                send_invoked_at=self.send_invoked_at,
             )
             self.submit_invoked = False
             return res

@@ -2232,6 +2232,80 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertEqual(ext, self.tmp / 'ext_dir')
         self.assertTrue(ext.is_dir())
 
+    def test_recursion_guard_env_injection_and_dock_log_cleanup(self):
+        # 1. check_recursion_guard blocks host command env, .gemini-bus path, and Gemini.exe ancestor.
+        self.assertEqual(
+            cfg_mod.check_recursion_guard(
+                self.tmp, env_map={}, process_cwd=self.tmp, ancestor_names=['Antigravity.exe', 'explorer.exe'],
+            ),
+            (False, ''),
+        )
+        blocked, msg = cfg_mod.check_recursion_guard(
+            self.tmp, env_map={'gemini_bus_in_host_command': '1'}, process_cwd=self.tmp, ancestor_names=[],
+        )
+        self.assertTrue(blocked)
+        self.assertIn(cfg_mod.ENV_IN_HOST_COMMAND, msg)
+        self.assertEqual(
+            cfg_mod.check_recursion_guard(
+                self.tmp, env_map={cfg_mod.ENV_IN_HOST_COMMAND: '0'}, process_cwd=self.tmp, ancestor_names=[],
+            ),
+            (False, ''),
+        )
+        blocked_cwd, _ = cfg_mod.check_recursion_guard(
+            self.tmp / '.gemini-bus' / 'dock' / 't1', env_map={}, process_cwd=self.tmp, ancestor_names=[],
+        )
+        self.assertTrue(blocked_cwd)
+        blocked_pcwd, _ = cfg_mod.check_recursion_guard(
+            self.tmp, env_map={}, process_cwd=self.tmp / '.GEMINI-BUS', ancestor_names=[],
+        )
+        self.assertTrue(blocked_pcwd)
+        blocked_proc, proc_msg = cfg_mod.check_recursion_guard(
+            self.tmp, env_map={}, process_cwd=self.tmp, ancestor_names=['cmd.exe', 'Gemini.exe'],
+        )
+        self.assertTrue(blocked_proc)
+        self.assertIn('Gemini.exe', proc_msg)
+        # Test-only bypass disables all recursion checks.
+        self.assertEqual(
+            cfg_mod.check_recursion_guard(
+                self.tmp / '.gemini-bus',
+                env_map={cfg_mod.ENV_IN_HOST_COMMAND: '1', cfg_mod.ENV_ALLOW_NESTED: '1'},
+                process_cwd=self.tmp / '.gemini-bus',
+                ancestor_names=['Gemini.exe'],
+            ),
+            (False, ''),
+        )
+        # Live Win32 ancestor walk works and never false-positives on normal test runner.
+        ancestors = cfg_mod._ancestor_process_names_win32()
+        self.assertTrue(ancestors)
+        self.assertNotIn('gemini.exe', [a.casefold() for a in ancestors])
+
+        # 2. build_host_env strips GEMINI_SUBAGENT_ALLOW_NESTED and build_argv injects host command markers.
+        env = cfg_mod.build_host_env(self.tmp, extra={cfg_mod.ENV_ALLOW_NESTED: '1', 'FOO': 'bar'}, registry_path=[])
+        self.assertNotIn(cfg_mod.ENV_ALLOW_NESTED, env)
+        self.assertEqual(env['FOO'], 'bar')
+        row = {
+            'id': 'host_cmd_42', 'kind': 'cmd', 'shell': 'cmd', 'cmd': 'echo hi', 'cwd': str(self.tmp),
+            'env_json': json.dumps({cfg_mod.ENV_IN_HOST_COMMAND: '0', cfg_mod.ENV_ALLOW_NESTED: '1'}),
+        }
+        _, child_env = exec_mod.build_argv(row, None, registry_path=[])
+        self.assertEqual(child_env[cfg_mod.ENV_IN_HOST_COMMAND], '1')
+        self.assertEqual(child_env[cfg_mod.ENV_HOST_TASK_ID], 'host_cmd_42')
+        self.assertNotIn(cfg_mod.ENV_ALLOW_NESTED, child_env)
+
+        # 3. cleanup_pruned_files removes pruned dock event logs cleanly.
+        dock_logs = self.tmp / 'state_clean' / cfg_mod.DOCK_LOGS_SUBDIR
+        dock_logs.mkdir(parents=True)
+        pruned_log = dock_logs / 'dock_123_abcd.log'
+        kept_log = dock_logs / 'dock_999_keep.log'
+        pruned_log.write_text('{"event":"task_created"}\n', encoding='utf-8')
+        kept_log.write_text('{"event":"task_created"}\n', encoding='utf-8')
+        cfg_mod.cleanup_pruned_files(
+            {'tasks': [], 'dock_tasks': [{'task_id': 'dock_123_abcd'}], 'dock_handoff_dirs': []},
+            state_dir=self.tmp / 'state_clean',
+        )
+        self.assertFalse(pruned_log.exists())
+        self.assertTrue(kept_log.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1519,7 +1519,7 @@ def _dock_snapshot_final(res: dict) -> bool:
     if not _is_dock_task_terminal(res):
         return False
     status = res.get('status')
-    if status in ('needs_approval', 'timed_out'):
+    if status in ('needs_approval', 'timed_out') or (status == 'failed' and res.get('ambiguous')):
         return False
     if status == 'interrupted':
         return bool(res.get('stop_confirmed')) and res.get('error_code') not in ('owner_exited', 'stale_lease_expired')

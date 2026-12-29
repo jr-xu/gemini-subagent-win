@@ -3001,6 +3001,74 @@ class TestDockService(IsolatedBusTestCase):
         st_junc = self.svc.get_task_status(running['task_id'])
         self.assertNotIn('draft_path', st_junc)
 
+    def test_recursion_guard_blocks_run_task_and_followup(self):
+        with mock.patch.dict(os.environ, {cfg_mod.ENV_IN_HOST_COMMAND: '1'}, clear=False):
+            res = self.svc.run_task('nested', cwd=str(self.proj))
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['error_code'], 'recursion_blocked')
+
+        bus_dir = self.proj / cfg_mod.CHANNEL_SUBDIR
+        bus_dir.mkdir(exist_ok=True)
+        res_dir = self.svc.run_task('in bus dir', cwd=str(bus_dir))
+        self.assertFalse(res_dir['ok'])
+        self.assertEqual(res_dir['error_code'], 'recursion_blocked')
+
+    def test_ambiguous_send_failure_persists_event_log_and_reconciles_late_result(self):
+        from gemini_bus import cli as cli_mod
+
+        # 1. Ambiguous post-send failure persists ambiguous=1 + send_invoked_at and reconciles late result.md.
+        def ambiguous_submit(*args, **kwargs):
+            return {
+                'ok': False, 'error': 'send_not_confirmed', 'message': '无法确认消息是否已发送。',
+                'submitted': False, 'ambiguous': True, 'send_invoked_at': cfg_mod.utc_now(),
+                'conversation_id': '', 'url': '', 'borrow_seconds': 0.2,
+            }
+
+        with mock.patch.object(self.driver, 'fast_submit_task', side_effect=ambiguous_submit):
+            failed = self.svc.run_task('ambiguous prompt SECRET_TOKEN', cwd=str(self.proj), wait=True, timeout=5.0)
+        self.assertFalse(failed['ok'])
+        self.assertEqual((failed['status'], failed['error_code']), ('failed', 'send_not_confirmed'))
+        self.assertIs(failed.get('ambiguous'), True)
+        self.assertTrue(failed.get('send_invoked_at'))
+        self.assertTrue(failed.get('event_log_path'))
+        self.assertFalse(cli_mod._dock_snapshot_final(failed))
+
+        st = self.svc.get_task_status(failed['task_id'])
+        self.assertEqual(st['status'], 'failed')
+        self.assertIs(st.get('ambiguous'), True)
+        self.assertEqual(st.get('send_invoked_at'), failed['send_invoked_at'])
+        self.assertEqual(st.get('event_log_path'), failed['event_log_path'])
+
+        # Late result.md reconciles ambiguous failure to completed and clears ambiguous.
+        Path(failed['result_path']).write_bytes(b'LATE_AMBIGUOUS_SUCCESS\nDONE\n')
+        recovered = self.svc.get_task_status(failed['task_id'])
+        self.assertTrue(recovered['ok'])
+        self.assertEqual((recovered['status'], recovered['reply_source']), ('completed', 'result_file'))
+        self.assertNotIn('ambiguous', recovered)
+        self.assertEqual(recovered['reply_text'], 'LATE_AMBIGUOUS_SUCCESS\nDONE')
+
+        # Event log contains structured lifecycle events without prompt/reply text leakage.
+        log_text = Path(failed['event_log_path']).read_text(encoding='utf-8')
+        self.assertNotIn('SECRET_TOKEN', log_text)
+        self.assertNotIn('LATE_AMBIGUOUS_SUCCESS', log_text)
+        events = [json.loads(line)['event'] for line in log_text.splitlines() if line.strip()]
+        self.assertEqual(events, ['task_created', 'dispatch_started', 'submit_finished', 'task_finished', 'reconciled'])
+
+        # 2. Definite pre-send failure (ambiguous=False) does NOT reconcile late result.md.
+        def presend_fail(*args, **kwargs):
+            return {
+                'ok': False, 'error': 'send_invoke_failed', 'message': '无法点击发送按钮。',
+                'submitted': False, 'ambiguous': False, 'send_invoked_at': cfg_mod.utc_now(),
+                'conversation_id': '', 'url': '', 'borrow_seconds': 0.1,
+            }
+
+        with mock.patch.object(self.driver, 'fast_submit_task', side_effect=presend_fail):
+            pre_fail = self.svc.run_task('presend fail', cwd=str(self.proj), wait=True, timeout=5.0)
+        self.assertNotIn('ambiguous', pre_fail)
+        self.assertTrue(cli_mod._dock_snapshot_final(pre_fail))
+        Path(pre_fail['result_path']).write_bytes(b'SHOULD_NOT_RECONCILE\n')
+        self.assertEqual(self.svc.get_task_status(pre_fail['task_id'])['status'], 'failed')
+
 
 if __name__ == '__main__':
     unittest.main()

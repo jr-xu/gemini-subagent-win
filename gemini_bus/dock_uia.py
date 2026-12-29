@@ -621,7 +621,8 @@ class GeminiDockDriver:
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
         except subprocess.TimeoutExpired:
-            return {'ok': False, 'error': 'uia_timeout', 'message': f'等待界面自动化助手响应已超过 {timeout:.1f} 秒。'}
+            return {'ok': False, 'error': 'uia_timeout', 'ambiguous': True,
+                    'message': f'等待界面自动化助手响应已超过 {timeout:.1f} 秒。'}
         except OSError as exc:
             if (isinstance(exc, (FileNotFoundError, PermissionError))
                     or getattr(exc, 'winerror', None) in (2, 5, 225, 1260) or not exe.is_file()):
@@ -634,14 +635,17 @@ class GeminiDockDriver:
         raw = (res.stdout or '').strip()
         if not raw:
             err = (res.stderr or '').strip()
-            return {'ok': False, 'error': 'uia_empty_output', 'message': err or f'界面自动化助手未返回结果，退出码为 {res.returncode}。'}
+            return {'ok': False, 'error': 'uia_empty_output', 'ambiguous': True,
+                    'message': err or f'界面自动化助手未返回结果，退出码为 {res.returncode}。'}
         try:
             data = json.loads(raw)
             if isinstance(data, dict) and data.get('uia_error'):
                 return {**data, **_inspect_error(data)}
-            return data if isinstance(data, dict) else {'ok': False, 'error': 'uia_invalid_json', 'message': raw[:200]}
+            return data if isinstance(data, dict) else {
+                'ok': False, 'error': 'uia_invalid_json', 'ambiguous': True, 'message': raw[:200],
+            }
         except json.JSONDecodeError as exc:
-            return {'ok': False, 'error': 'uia_invalid_json', 'message': f'{exc}: {raw[:200]}'}
+            return {'ok': False, 'error': 'uia_invalid_json', 'ambiguous': True, 'message': f'{exc}: {raw[:200]}'}
 
     # Concurrent cancellation and reply polling must not clear another thread's lookup error.
     @property
@@ -1943,6 +1947,7 @@ class GeminiDockDriver:
             'baseline_reply': '', 'baseline_resp_count': 0, 'baseline_response_action_count': 0,
             'orig_conversation_id': '', 'borrow_seconds': 0.0, 'needs_login': False, 'needs_approval': False,
             'approval_buttons': [], 'error': '', 'message': '', 'submitted': False, 'folder_bound': False,
+            'send_invoked_at': '', 'ambiguous': False,
         }
 
         def fail(code: str, state: dict | None = None) -> dict:
@@ -2230,26 +2235,34 @@ class GeminiDockDriver:
         self, pid_args: list[str], target_conv_id: str, send_text: str, send_timeout: float,
         pre: dict, result: dict, fail: Callable, cancel_event: threading.Event | None, deadline: float | None,
     ) -> dict:
+        result['send_invoked_at'] = utc_now()
         sent = self._run_helper('send', '-', f'--conversation={target_conv_id}', *pid_args,
                                 timeout=send_timeout, stdin_text=send_text)
         if sent.get('error') == 'conversation_switch_mismatch':
             result['url'] = _redact_diagnostic_url(str(sent.get('url') or ''))
             result['conversation_id'] = _state_conversation_id(sent)
+            if sent.get('invoked'):
+                result['ambiguous'] = True
             return fail('conversation_switch_mismatch', sent)
         sent_ok = sent.get('ok') and not sent.get('uia_error')
-        if sent_ok or sent.get('invoked'):
+        helper_ambiguous = bool(sent.get('ambiguous'))
+        if sent_ok or sent.get('invoked') or helper_ambiguous:
             result['submitted'] = True
             result['url'] = _redact_diagnostic_url(str(sent.get('url') or pre.get('url') or ''))
             result['conversation_id'] = _state_conversation_id(sent) or _state_conversation_id(pre) or target_conv_id
         if not sent_ok:
             if sent.get('concurrent_user_input'):
                 return fail('user_draft_present', sent)
+            if sent.get('invoked') or helper_ambiguous:
+                result['ambiguous'] = True
             if deadline is not None and time.monotonic() >= deadline:
                 return fail('timed_out')
             return fail('send_failed', sent)
         if target_conv_id or not result['conversation_id']:
             error = self._confirm_submission(pid_args, target_conv_id, result, fail, cancel_event, deadline)
             if error:
+                if not error.get('cancelled') and not error.get('needs_login') and not error.get('needs_approval'):
+                    result['ambiguous'] = True
                 return error
         if _is_cancelled(cancel_event):
             return fail('cancelled')
