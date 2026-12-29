@@ -110,6 +110,14 @@ TOOL_DEFINITIONS: list[dict] = [
             'type': 'object',
             'properties': {
                 'task_id': {'type': 'string', 'description': 'Dock task_id returned by gemini_run_task or gemini_followup.'},
+                'include_reply': {
+                    'type': 'boolean',
+                    'default': True,
+                    'description': (
+                        'Include full reply_text in the response (default true). Set false for lightweight status '
+                        'checks or batch result.md reconciliation while keeping metadata, summary, and reply_chars.'
+                    ),
+                },
             },
             'required': ['task_id'],
             'additionalProperties': False,
@@ -260,6 +268,7 @@ class MCPServer:
     MAX_MESSAGE_BYTES = MAX_MESSAGE_BYTES
     MAX_HEADER_LINE_BYTES = MAX_HEADER_LINE_BYTES
     MAX_HEADERS = MAX_HEADERS
+    MAX_CONCURRENT_WORKERS = 32
     _EOF_DRAIN_TIMEOUT = 2.0
     _SHUTDOWN_CANCEL_TIMEOUT = 15.0
     _CLOAK_UNWIND_TIMEOUT = 5.0
@@ -281,7 +290,7 @@ class MCPServer:
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._inflight: dict = {}
-        self._workers: list[threading.Thread] = []
+        self._workers: dict[threading.Thread, str] = {}
         self._pipe_closed = False
         self._cleanup_started = False
         self._shutting_down = threading.Event()
@@ -474,8 +483,13 @@ class MCPServer:
             is_error = not bool(result.get('ok'))
         elif name == 'gemini_task_status':
             task_id = _require_str(arguments, 'task_id')
+            include_reply = _optional_bool(arguments, 'include_reply')
             result = self.service.get_task_status(task_id)
-            is_error = not bool(result.get('found')) or bool(result.get('query_error'))
+            if include_reply is False and isinstance(result, dict) and 'reply_text' in result:
+                result = result.copy()
+                reply_text = str(result.pop('reply_text') or '')
+                result.update(reply_omitted=True, reply_chars=len(reply_text))
+            is_error = not bool(result.get('found'))
         elif name == 'gemini_list_sessions':
             limit = _optional_int(arguments, 'limit', 20)
             cwd = _optional_str(arguments, 'cwd')
@@ -569,11 +583,15 @@ class MCPServer:
                           cancelled_inflight_requests=pre_task_inflight)
         return result
 
-    def _start_worker(self, t: threading.Thread) -> None:
+    def _start_worker(self, t: threading.Thread, *, tool_name: str) -> None:
         with self._state_lock:
+            self._workers = {worker: name for worker, name in self._workers.items() if worker.is_alive()}
+            if tool_name != 'gemini_cancel_task':
+                active = sum(name != 'gemini_cancel_task' for name in self._workers.values())
+                if active >= self.MAX_CONCURRENT_WORKERS:
+                    raise RuntimeError('Concurrent request limit reached.')
             t.start()
-            self._workers = [worker for worker in self._workers if worker.is_alive()]
-            self._workers.append(t)
+            self._workers[t] = tool_name
 
     def _spawn_cancel_worker(self, task_id: str, *, req_id=None) -> None:
         def reset_dispatched() -> None:
@@ -612,7 +630,10 @@ class MCPServer:
                 )
 
         try:
-            self._start_worker(threading.Thread(target=cancel, name='gemini-subagent-cancel', daemon=True))
+            self._start_worker(
+                threading.Thread(target=cancel, name='gemini-subagent-cancel', daemon=True),
+                tool_name='gemini_cancel_task',
+            )
         except RuntimeError as exc:
             reset_dispatched()
             self._log(f'Could not start cancellation for task_id={task_id}: {exc}')
@@ -859,6 +880,44 @@ class MCPServer:
                     if self._inflight.get(req_key) is entry:
                         self._inflight.pop(req_key, None)
 
+    def _dispatch_message(self, msg, framing: str) -> None:
+        raw_tool_name = (
+            msg['params'].get('name')
+            if isinstance(msg, dict) and msg.get('method') == 'tools/call' and isinstance(msg.get('params'), dict)
+            else None
+        )
+        tool_name = raw_tool_name.strip() if isinstance(raw_tool_name, str) else ''
+        valid_id = isinstance(msg, dict) and 'id' in msg and _is_valid_req_id(msg.get('id'))
+        is_blocking_tool = tool_name in _LONG_RUNNING_TOOLS or tool_name in _CONTROL_TOOLS
+        should_thread = valid_id and is_blocking_tool and msg.get('jsonrpc') == '2.0'
+        entry = None
+        if valid_id:
+            entry = self._register_request(msg['id'], tool_name, framing, threaded=should_thread)
+            if entry is None:
+                return
+        if not should_thread:
+            resp = self.handle_request(msg)
+            if resp is not None:
+                self._write_message(resp, framing)
+            return
+
+        req_key = _req_key(msg['id'])
+        t = threading.Thread(
+            target=self._run_threaded_request,
+            args=(msg, framing, req_key, entry),
+            name='gemini-subagent-rpc',
+            daemon=True,
+        )
+        try:
+            self._start_worker(t, tool_name=tool_name)
+        except Exception as exc:
+            with self._state_lock:
+                if self._inflight.get(req_key) is entry:
+                    self._inflight.pop(req_key)
+            if not isinstance(exc, RuntimeError):
+                raise
+            self._write_message(self._make_error(msg['id'], -32603, f'Could not start request: {exc}'), framing)
+
     def serve_forever(self) -> int:
         clean_eof = False
         try:
@@ -895,41 +954,7 @@ class MCPServer:
                     self._write_message(self._make_error(None, -32700, f'Parse error: {exc}'), framing)
                     continue
 
-                raw_tool_name = (
-                    msg['params'].get('name')
-                    if isinstance(msg, dict) and msg.get('method') == 'tools/call' and isinstance(msg.get('params'), dict)
-                    else None
-                )
-                tool_name = raw_tool_name.strip() if isinstance(raw_tool_name, str) else ''
-                is_blocking_tool = tool_name in _LONG_RUNNING_TOOLS or tool_name in _CONTROL_TOOLS
-                valid_id = isinstance(msg, dict) and 'id' in msg and _is_valid_req_id(msg.get('id'))
-                should_thread = is_blocking_tool and valid_id and msg.get('jsonrpc') == '2.0'
-                req_key = entry = None
-                if valid_id:
-                    req_key = _req_key(msg['id'])
-                    entry = self._register_request(msg['id'], tool_name, framing, threaded=should_thread)
-                    if entry is None:
-                        continue
-                if not should_thread:
-                    resp = self.handle_request(msg)
-                    if resp is not None:
-                        self._write_message(resp, framing)
-                    continue
-
-                t = threading.Thread(
-                    target=self._run_threaded_request,
-                    args=(msg, framing, req_key, entry),
-                    name='gemini-subagent-rpc',
-                    daemon=True,
-                )
-                try:
-                    self._start_worker(t)
-                except Exception:
-                    if req_key is not None:
-                        with self._state_lock:
-                            if self._inflight.get(req_key) is entry:
-                                self._inflight.pop(req_key, None)
-                    raise
+                self._dispatch_message(msg, framing)
         finally:
             self._shutting_down.set()
             try:

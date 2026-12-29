@@ -114,6 +114,80 @@ class TestDockService(IsolatedBusTestCase):
         quarantine_call.assert_not_called()
         self.assertTrue(late.is_file())
 
+    def test_attach_waits_for_worker_publication_outside_config_lock(self):
+        svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver)
+        central = self.bus / 'state.json'
+        for source in ('central', 'channel'):
+            project = self.tmp / source
+            init_git_dir(project)
+            channel = project / cfg_mod.CHANNEL_SUBDIR / 'state.json'
+            channel.parent.mkdir()
+            cfg_mod.atomic_write(channel, {'worker_alive': True})
+            os.utime(channel, (1, 1))
+            central.write_bytes(b'{')
+
+            def publish(delay):
+                self.assertFalse(cfg_mod.worker_is_alive(cfg_mod.CONFIG_LOCK_FILE)[0])
+                self.assertIn(str(project), cfg_mod.load_config()['attached_projects'])
+                if source == 'central':
+                    cfg_mod.atomic_write(central, {'attached_projects': [str(project).upper()]})
+                else:
+                    cfg_mod.atomic_write(channel, {'worker_alive': True})
+                    os.utime(channel, (time.time() + 1, time.time() + 1))
+
+            with (
+                self.subTest(source=source),
+                mock.patch.object(dock_mod, 'worker_is_alive', return_value=(True, {})),
+                mock.patch.object(dock_mod, 'time', wraps=time) as clock,
+            ):
+                clock.sleep.side_effect = publish
+                svc._ensure_project_watched(project)
+                clock.sleep.assert_called_once_with(0.05)
+
+    def test_attach_wait_is_bounded_and_skipped_without_worker(self):
+        svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver)
+        for alive, budget, expected in ((False, None, 0), (True, None, 2.5), (True, 0.12, 0.12)):
+            project = self.tmp / f'attach-{alive}-{budget}'
+            init_git_dir(project)
+            with (
+                self.subTest(alive=alive, budget=budget),
+                mock.patch.object(dock_mod, 'worker_is_alive', return_value=(alive, {})),
+                mock.patch.object(dock_mod, 'time', wraps=time) as clock,
+            ):
+                elapsed = 0.0
+
+                def advance(delay):
+                    nonlocal elapsed
+                    elapsed += delay
+                    self.assertLessEqual(elapsed, 2.5)
+
+                clock.monotonic.side_effect = lambda: elapsed
+                clock.sleep.side_effect = advance
+                svc._ensure_project_watched(project, deadline=budget)
+                self.assertAlmostEqual(elapsed, expected)
+                if not alive:
+                    clock.sleep.assert_not_called()
+        cancel = threading.Event()
+        with (
+            mock.patch.object(dock_mod, 'worker_is_alive', return_value=(True, {})),
+            mock.patch.object(cancel, 'wait', return_value=True) as wait,
+        ):
+            svc._ensure_project_watched(self.proj, cancel_event=cancel)
+            wait.assert_called_once_with(0.05)
+
+    def test_commit_reply_delegates_the_whole_transaction_to_db(self):
+        fields = dict(reply_text='answer', reply_source='result_file', summary='summary',
+                      finished_at=cfg_mod.utc_now(), model='carbon', reconcile=True)
+        with (
+            mock.patch.object(self.db, 'commit_dock_reply', return_value=(True, 3)) as commit,
+            mock.patch.object(self.db, '_ensure_conn') as connect,
+            mock.patch.object(self.db, '_tx') as transaction,
+        ):
+            self.assertEqual(self.svc._commit_reply('task', **fields), (True, 3))
+            commit.assert_called_once_with('task', **fields)
+            connect.assert_not_called()
+            transaction.assert_not_called()
+
     def test_f15_reap_dead_and_stale_owners_but_keep_refreshed_task(self):
         old = '2000-01-01T00:00:00+00:00'
         now = cfg_mod.utc_now()
@@ -139,6 +213,72 @@ class TestDockService(IsolatedBusTestCase):
             self.assertEqual(status['status'], 'interrupted')
         live = self.db.get_dock_task('live')
         self.assertEqual((live['status'], live['heartbeat_at'], live['finished_at']), ('running', now, ''))
+        with self.assertRaisesRegex(RuntimeError, 'task_cancelled_while_queued'):
+            with self.svc._acquire_dispatch_lock(task_id='stale'):
+                self.fail('Reaped task acquired the dispatch lock')
+
+    def test_status_reaps_live_watcher_without_stopping_late_result(self):
+        self.driver.on_fast_submit = None
+        entered, resume = threading.Event(), threading.Event()
+        wait = self.svc._wait_for_result
+
+        def pause_watcher(**kwargs):
+            entered.set()
+            resume.wait(5)
+            return wait(**kwargs)
+
+        with (
+            mock.patch.object(self.svc, '_wait_for_result', side_effect=pause_watcher),
+            mock.patch.object(self.svc, '_stop_once', wraps=self.svc._stop_once) as stop,
+        ):
+            running = self.svc.run_task('long', cwd=str(self.proj), wait=False)
+            tid, sid = running['task_id'], running['session_id']
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertIn(tid, self.svc._active_tasks)
+                self.db.touch_dock_task_heartbeat(tid, timestamp='2000-01-01T00:00:00+00:00')
+                status = self.svc.get_task_status(tid)
+                self.assertEqual((status['status'], status['error_code']), ('interrupted', 'stale_lease_expired'))
+                self.assertNotIn(tid, self.svc._active_tasks)
+            finally:
+                resume.set()
+                self.svc.join_watchers(timeout=3)
+            self.assertNotIn(tid, self.svc._watchers)
+            stop.assert_not_called()
+        self.assertFalse(self.driver.stop_conv_calls)
+        Path(running['result_path']).write_bytes(b'late answer')
+        done = self.svc.get_task_status(tid)
+        self.assertEqual((done['status'], done['reply_text'], done['turns']), ('completed', 'late answer', 1))
+        self.assertEqual(self.svc.get_task_status(tid), done)
+
+    def test_reaped_local_task_does_not_block_followup_before_watcher_exits(self):
+        self.svc._DISK_POLL_INTERVAL = 0.01
+        self.db.create_dock_session(dict(session_id='old', cwd=str(self.proj), conversation_id='conv123'))
+        self.db.create_dock_task(dict(task_id='stale', session_id='old', status='running',
+                                      heartbeat_at='2000-01-01T00:00:00+00:00'))
+        self.svc._active_tasks['stale'] = dict(session_id='old', status='running', conversation_id='conv123')
+        reaped, = self.db.reap_stale_dock_tasks()
+        self.assertEqual(reaped['error_code'], 'stale_lease_expired')
+        follow = self.svc.followup('old', 'resume')
+        self.assertEqual(follow['status'], 'completed', follow)
+        self.assertNotIn('stale', self.svc._active_tasks)
+
+    def test_watcher_exits_on_rejected_heartbeat_but_tolerates_unavailable_heartbeat(self):
+        for unavailable in (None, mock.Mock(side_effect=OSError('busy'))):
+            with mock.patch.object(self.db, 'touch_dock_task_heartbeat', unavailable):
+                self.assertIs(self.svc._touch_task_heartbeat('id'), True)
+        PollClock(self)
+        self.svc._DISK_POLL_INTERVAL = 16
+        self.driver.on_fast_submit = None
+        with (
+            mock.patch.object(self.db, 'touch_dock_task_heartbeat', return_value=False) as touch,
+            mock.patch.object(self.svc, '_stop_once') as stop,
+        ):
+            out = self.svc.run_task('lost lease', cwd=str(self.proj), timeout=60, cancel_event=threading.Event())
+        touch.assert_called_once_with(out['task_id'])
+        stop.assert_not_called()
+        self.assertEqual(out['status'], 'interrupted')
+        self.assertFalse(self.svc.has_active_tasks())
 
     def test_f15_interrupt_stops_generation_and_releases_session(self):
         created = []

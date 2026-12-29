@@ -151,6 +151,9 @@ Call `gemini_dock_info` on the first call in a session or after any error:
     reconciles valid `result.md`** for `queued`, `running`, `needs_approval`,
     `timed_out`, unconfirmed `cancelled`, and reaped `interrupted`
     (`owner_exited` / `stale_lease_expired`) tasks and releases `session_busy`.
+    For lightweight status checks or batch `result.md` reconciliation, set
+    `include_reply: false` to omit `reply_text` and retain `summary`, metadata,
+    and `reply_chars`. Omit the option to get the full reply.
   - `gemini_cancel_task` (optional `task_id`): cancel one task without
     disturbing siblings (omitting `task_id` stops all active tasks in this
     server).

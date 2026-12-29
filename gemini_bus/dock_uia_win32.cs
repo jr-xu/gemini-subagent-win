@@ -200,6 +200,7 @@ partial class GeminiDockUiaHelper {
     const int SW_HIDE = 0;
     const int SW_SHOWNOACTIVATE = 4;
     const int SW_SHOWMINNOACTIVE = 7;
+    const int SW_SHOWNA = 8;
     const uint LSFW_LOCK = 1;
     const uint LSFW_UNLOCK = 2;
     const int VK_SHIFT = 0x10;
@@ -227,9 +228,13 @@ partial class GeminiDockUiaHelper {
 
     static string NormPath(string p) {
         if (string.IsNullOrEmpty(p)) return "";
-        string path = p.Trim().Trim('"').Replace('/', '\\').ToLowerInvariant();
-        if (path.StartsWith(@"\\?\unc\", StringComparison.Ordinal)) path = @"\\" + path.Substring(8);
+        string path = p.Trim().Trim('"').Replace('/', '\\');
+        if (path.StartsWith(@"\\?\unc\", StringComparison.OrdinalIgnoreCase)) path = @"\\" + path.Substring(8);
         else if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) path = path.Substring(4);
+        try {
+            if (Path.IsPathRooted(path)) path = Path.GetFullPath(path);
+        } catch {}
+        path = path.ToLowerInvariant();
         string trimmed = path.TrimEnd('\\');
         return trimmed.Length == 2 && trimmed[1] == ':' && path.Length > 2 ? trimmed + "\\" : trimmed;
     }
@@ -949,7 +954,7 @@ partial class GeminiDockUiaHelper {
                 return res;
             }
             bool wake = wasIconicNow || !wasVisible;
-            if (wake) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if (wake) ShowWindow(hwnd, wasIconicNow ? SW_SHOWNOACTIVATE : SW_SHOWNA);
             // Keep 100% invisible click-through primary window un-occluded so Chromium BeginMainFrame / Angular Router stays live.
             uint wakeFlags = wake && (IsIconic(hwnd) || !IsWindowVisible(hwnd)) ? SWP_SHOWWINDOW : 0;
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags | wakeFlags);
@@ -1017,9 +1022,14 @@ partial class GeminiDockUiaHelper {
                         SetWindowPlacement(hwnd, ref wp);
                     }
                 }
-            } else if (!wasVisible) {
-                ShowWindow(hwnd, SW_HIDE);
+            } else if (!wasVisible && restoreMaximized) {
+                var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(WINDOWPLACEMENT)) };
+                if (GetWindowPlacement(hwnd, ref wp) && wp.showCmd != SW_SHOWMAXIMIZED) {
+                    ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                    GuardCloakAfterAction(hwnd, prevFg, pids, true, wasTopmost);
+                }
             }
+            if (!wasVisible) ShowWindow(hwnd, SW_HIDE);
             bool lwaOk = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
             int lwaErr = lwaOk ? 0 : Marshal.GetLastWin32Error();
             int setExErr;
@@ -1358,14 +1368,22 @@ partial class GeminiDockUiaHelper {
     static bool TryGetProcessToken(uint pid, out string token) {
         token = "";
         if (pid == 0) return false;
-        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (handle == IntPtr.Zero) {
-            return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED;
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
+        bool canWait = handle != IntPtr.Zero;
+        if (!canWait) {
+            if (Marshal.GetLastWin32Error() != ERROR_ACCESS_DENIED) return false;
+            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (handle == IntPtr.Zero) return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED;
         }
         try {
-            uint exitCode;
-            if (!GetExitCodeProcess(handle, out exitCode)) return true;
-            if (exitCode != STILL_ACTIVE) return false;
+            // An exited process can also return STILL_ACTIVE (259) as its exit code.
+            if (canWait) {
+                if (WaitForSingleObject(handle, 0) != WAIT_TIMEOUT) return false;
+            } else {
+                uint exitCode;
+                if (!GetExitCodeProcess(handle, out exitCode)) return true;
+                if (exitCode != STILL_ACTIVE) return false;
+            }
             System.Runtime.InteropServices.ComTypes.FILETIME creation, exitTime, kernel, user;
             if (!GetProcessTimes(handle, out creation, out exitTime, out kernel, out user)) return true;
             token = string.Format("filetime:{0:x8}{1:x8}", unchecked((uint)creation.dwHighDateTime), unchecked((uint)creation.dwLowDateTime));
