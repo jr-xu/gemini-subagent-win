@@ -123,6 +123,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
                 mock.patch.object(cfg.locale, 'getencoding', return_value='cp850'),
                 mock.patch.object(cfg, '_localized_privileged_names', return_value={'administratören'}),
                 mock.patch.object(cfg, '_win32_user_identity', return_value=('DOMAIN\\Me', 'S-1-5-21-1')),
+                mock.patch.object(cfg, '_file_owner_sid_win32', return_value=('S-1-5-21-1', '')),
                 mock.patch.object(subprocess, 'run', side_effect=icacls),
             ):
                 report = cfg.ensure_private_dir_acl(parent)
@@ -286,6 +287,58 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             with self.assertRaises(PermissionError):
                 startup.install_startup()
             probe.assert_not_called()
+
+    def test_app_root_acl_checks_all_modules_and_cached_bytecode(self):
+        pkg = self.app / 'gemini_bus'
+        cache = pkg / '__pycache__'
+        cache.mkdir(parents=True)
+        run = pkg / 'run.py'
+        targets = (pkg, run, pkg / '__init__.py', pkg / 'worker.PY', cache,
+                   cache / 'worker.cpython-311.pyc', cache / 'other.PYC')
+        for path in targets:
+            if path not in (pkg, cache):
+                path.touch()
+
+        def inspect(target, *, check_read):
+            self.assertFalse(check_read)
+            return ([f'{target}: Everyone:(M)'], {'everyone': 'Everyone'}) if target == unsafe else ([], {})
+
+        with mock.patch.object(cfg, '_inspect_path_dacl', side_effect=inspect):
+            for unsafe in targets:
+                with self.subTest(unsafe=unsafe):
+                    report = cfg.check_app_root_acl(self.app)
+                    self.assertFalse(report['ok'], report)
+                    self.assertIn(str(unsafe), report['remediation'])
+            unsafe = None
+            self.assertTrue(cfg.check_app_root_acl(self.app)['ok'])
+            run.unlink()
+            self.assertFalse(cfg.check_app_root_acl(self.app)['ok'])
+
+    def test_app_root_acl_rejects_unreadable_scans_and_non_regular_entries(self):
+        pkg = self.app / 'gemini_bus'
+        cache = pkg / '__pycache__'
+        cache.mkdir(parents=True)
+        (pkg / 'run.py').touch()
+        self.enterContext(mock.patch.object(cfg, '_inspect_path_dacl', return_value=([], {})))
+        scandir = os.scandir
+
+        def scan(path):
+            if path == denied:
+                raise PermissionError('access denied')
+            return scandir(path)
+
+        for denied in (pkg, cache):
+            with self.subTest(denied=denied), mock.patch.object(os, 'scandir', side_effect=scan):
+                report = cfg.check_app_root_acl(self.app)
+                self.assertFalse(report['ok'], report)
+                self.assertIn('access denied', '\n'.join(report['warnings']))
+        for path in (pkg / 'module.py', cache / 'module.pyc', cache / 'subdir'):
+            path.mkdir()
+            self.assertFalse(cfg.check_app_root_acl(self.app)['ok'])
+            path.rmdir()
+        cache.rmdir()
+        self._mk_junction(cache, self.bus)
+        self.assertFalse(cfg.check_app_root_acl(self.app)['ok'])
 
     def test_startup_acl_refuses_by_default_allows_force_and_validates_tampering(self):
         entry = self.app / 'gemini_bus/run.py'
@@ -480,6 +533,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         # A1-03: check_startup_pythonw_acl checks write-only ACL on both parent dir and pythonw.exe file.
         with (
             mock.patch.object(startup, 'check_startup_pythonw_acl', self.real_check_startup_pythonw_acl),
+            mock.patch.object(cfg, '_file_owner_sid_win32', return_value=('S-1-5-18', '')),
             mock.patch.object(cfg.subprocess, 'run') as run,
         ):
             run.side_effect = lambda argv, **kw: subprocess.CompletedProcess(
