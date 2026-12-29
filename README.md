@@ -33,12 +33,13 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 .\gemini-bus.cmd dock sessions --limit 10
 .\gemini-bus.cmd dock followup "<session_id>" "给出最小修复方案" --json
 .\gemini-bus.cmd dock task-status "<task_id>" --json
+.\gemini-bus.cmd dock wait "<task_id_1>" "<task_id_2>" --timeout 900 --json
 .\gemini-bus.cmd dock cancel "<task_id>"
 .\gemini-bus.cmd dock diagnose-uia --json
 .\gemini-bus.cmd dock smoke --json
 ```
 
-`run` 默认新建会话，可传 `--session-id` 继续已有会话，仍需提供 `--cwd`。`followup` 沿用会话的项目目录和模型。两者都支持按次指定模型、`--timeout`（秒）和 `--json`。运行 `.\gemini-bus.cmd dock run --help` 查看完整选项。 `dock task-status <task_id>` 查询进度和结果。省略 `dock cancel` 的任务 ID 只会列出活动任务。`dock diagnose-uia --json` 用于只读诊断主窗口的 UIA 文档与控件地标结构，不修改界面，也不输出对话或草稿正文；`dock smoke --json` 执行非破坏性真机冒烟体检（汇总状态与地标，不新建或发送对话；附加 `--test-cloak` 可额外验证一次无损隐身借用/恢复往返）。
+`run` 默认新建会话，可传 `--session-id` 继续已有会话，仍需提供 `--cwd`。`followup` 沿用会话的项目目录和模型。两者都支持按次指定模型、`--timeout`（秒）和 `--json`。运行 `.\gemini-bus.cmd dock run --help` 查看完整选项。 `dock task-status <task_id>` 查询进度和结果；`dock wait <task_id...> [--any] [--timeout 900] --json` 用于零 token 后台等待异步任务到达终态并自动对账（输出精简元数据，省略 `reply_text`）。省略 `dock cancel` 的任务 ID 只会列出活动任务。`dock diagnose-uia --json` 用于只读诊断主窗口的 UIA 文档与控件地标结构，不修改界面，也不输出对话或草稿正文；`dock smoke --json` 执行非破坏性真机冒烟体检（汇总状态与地标，不新建或发送对话；附加 `--test-cloak` 可额外验证一次无损隐身借用/恢复往返）。
 
 `dock run` 和 `dock followup` 都支持用 `--prompt-file <path>` 读取 UTF-8 文件，或用 `--prompt-file -` 从标准输入读取 UTF-8 文本。使用该选项时，省略命令行中的提示词。
 

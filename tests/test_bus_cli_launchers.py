@@ -1924,5 +1924,95 @@ class Windows(unittest.TestCase):
             [],
         )
 
+    def test_dock_wait_all_any_reconcile_and_errors(self):
+        class FakeDockSvc:
+            def __init__(self, sequences):
+                self.sequences = {k: list(v) for k, v in sequences.items()}
+                self.db = mock.MagicMock()
+
+            def get_task_status(self, task_id):
+                seq = self.sequences.get(task_id)
+                if not seq:
+                    return {'ok': False, 'found': False, 'task_id': task_id, 'error_code': 'task_not_found'}
+                return seq.pop(0) if len(seq) > 1 else seq[0]
+
+            def emergency_uncloak(self):
+                return {'ok': True}
+
+        # 1. All-mode waits across polls, waits through unconfirmed cancel to reconciled completion, omits reply_text.
+        svc_all = FakeDockSvc({
+            't1': [
+                {'ok': True, 'found': True, 'task_id': 't1', 'status': 'running', 'stop_confirmed': False, 'reply_text': ''},
+                {'ok': True, 'found': True, 'task_id': 't1', 'status': 'completed', 'stop_confirmed': True,
+                 'reply_source': 'result_file', 'reply_text': 'X' * 500, 'summary': 'done 1', 'result_path': 'r1.md'},
+            ],
+            't2': [
+                {'ok': False, 'found': True, 'task_id': 't2', 'status': 'cancelled', 'stop_confirmed': False, 'reply_text': ''},
+                {'ok': True, 'found': True, 'task_id': 't2', 'status': 'completed', 'stop_confirmed': True,
+                 'reply_source': 'result_file', 'reply_text': 'Y' * 250, 'summary': 'done 2', 'result_path': 'r2.md'},
+            ],
+        })
+        with mock.patch.object(cli, '_build_dock_service', return_value=svc_all):
+            rc, out, _ = self._cli('dock', 'wait', 't1', 't2', 't1', '--interval', '0.01', '--timeout', '5', '--json')
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['mode'], 'all')
+        self.assertFalse(data['timed_out'])
+        self.assertEqual(data['ready_task_ids'], ['t1', 't2'])
+        self.assertEqual(data['pending_task_ids'], [])
+        self.assertEqual(len(data['tasks']), 2)
+        for item, expected_len in zip(data['tasks'], (500, 250)):
+            self.assertNotIn('reply_text', item)
+            self.assertTrue(item['reply_omitted'])
+            self.assertEqual(item['reply_chars'], expected_len)
+
+        # 2. --any wakes as soon as first task finishes while sibling stays running.
+        svc_any = FakeDockSvc({
+            'fast': [{'ok': True, 'found': True, 'task_id': 'fast', 'status': 'completed', 'stop_confirmed': True,
+                      'reply_text': 'ok', 'result_path': 'fast.md'}],
+            'slow': [{'ok': True, 'found': True, 'task_id': 'slow', 'status': 'running', 'stop_confirmed': False, 'reply_text': ''}],
+        })
+        with mock.patch.object(cli, '_build_dock_service', return_value=svc_any):
+            rc, out, _ = self._cli('dock', 'wait', 'fast', 'slow', '--any', '--interval', '0.01', '--timeout', '5', '--json')
+        self.assertEqual(rc, 0)
+        any_data = json.loads(out)
+        self.assertEqual(any_data['mode'], 'any')
+        self.assertEqual(any_data['ready_task_ids'], ['fast'])
+        self.assertEqual(any_data['pending_task_ids'], ['slow'])
+
+        # 3. Blocked / missing tasks return immediately with rc=1 and full metadata.
+        svc_err = FakeDockSvc({
+            'blocked': [{'ok': False, 'found': True, 'task_id': 'blocked', 'status': 'needs_approval',
+                         'stop_confirmed': True, 'needs_approval': True, 'conversation_url': 'https://gemini.google.com/app/x',
+                         'reply_text': ''}],
+        })
+        with mock.patch.object(cli, '_build_dock_service', return_value=svc_err):
+            rc, out, _ = self._cli('dock', 'wait', 'blocked', 'missing', '--interval', '0.01', '--timeout', '5', '--json')
+        self.assertEqual(rc, 1)
+        err_data = json.loads(out)
+        self.assertFalse(err_data['ok'])
+        self.assertEqual(err_data['ready_task_ids'], ['blocked', 'missing'])
+        self.assertEqual(err_data['tasks'][0]['conversation_url'], 'https://gemini.google.com/app/x')
+        self.assertEqual(err_data['tasks'][1]['error_code'], 'task_not_found')
+
+        # 4. Timeout expires cleanly when tasks remain running.
+        svc_to = FakeDockSvc({
+            'hang': [{'ok': True, 'found': True, 'task_id': 'hang', 'status': 'running', 'stop_confirmed': False, 'reply_text': ''}],
+        })
+        with mock.patch.object(cli, '_build_dock_service', return_value=svc_to):
+            rc, out, _ = self._cli('dock', 'wait', 'hang', '--interval', '0.01', '--timeout', '0.03', '--json')
+        self.assertEqual(rc, 1)
+        to_data = json.loads(out)
+        self.assertTrue(to_data['timed_out'])
+        self.assertFalse(to_data['ok'])
+        self.assertEqual(to_data['pending_task_ids'], ['hang'])
+
+        # 5. Blank task_id fails fast with invalid_task_id.
+        with mock.patch.object(cli, '_build_dock_service', return_value=svc_to):
+            rc, out, _ = self._cli('dock', 'wait', '   ', '--json')
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out)['error_code'], 'invalid_task_id')
+
 if __name__ == '__main__':
     unittest.main()

@@ -62,7 +62,7 @@ from .config import (
     validate_cwd,
     worker_is_alive,
 )
-from .db import TERMINAL_STATUSES, BusDB, format_task_result
+from .db import DOCK_TERMINAL_STATUSES, TERMINAL_STATUSES, BusDB, format_task_result
 from .logs import read_log_slice
 from .shims import add_git_exclude, sync_channel
 from .startup import install_startup, is_installed, startup_entry, uninstall_startup, validate_startup_entry
@@ -1478,8 +1478,91 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
 
     if action == 'cancel':
         return _dock_cancel(svc, args, as_json)
+    if action == 'wait':
+        return _dock_wait(svc, args, as_json)
     print(f'未知 dock 子命令: {action}', file=sys.stderr)
     return 1
+
+
+def _is_dock_task_terminal(res: dict) -> bool:
+    if not res.get('found'):
+        return True
+    status = str(res.get('status') or '')
+    if status not in DOCK_TERMINAL_STATUSES:
+        return False
+    return status != 'cancelled' or bool(res.get('stop_confirmed'))
+
+
+def _compact_dock_status(res: dict) -> dict:
+    out = dict(res)
+    if 'reply_text' in out:
+        reply_text = str(out.pop('reply_text') or '')
+        out['reply_omitted'] = True
+        out['reply_chars'] = len(reply_text)
+    return out
+
+
+def _dock_wait(svc, args, as_json: bool) -> int:
+    raw_ids = [str(tid or '').strip() for tid in (getattr(args, 'task_ids', None) or ())]
+    if not raw_ids or any(not tid for tid in raw_ids):
+        return _emit_dock_error(as_json, 'invalid_task_id', 'Dock 参数无效', '请提供至少一个非空的 task_id。')
+    task_ids = list(dict.fromkeys(raw_ids))
+    wait_any = bool(getattr(args, 'any', False))
+    timeout = float(getattr(args, 'timeout', 900.0))
+    interval = float(getattr(args, 'interval', 5.0))
+    start = time.monotonic()
+    deadline = start + timeout
+    snapshots: dict[str, dict] = {}
+    timed_out = False
+    while True:
+        ready_ids: list[str] = []
+        pending_ids: list[str] = []
+        for tid in task_ids:
+            if tid in snapshots and _is_dock_task_terminal(snapshots[tid]):
+                ready_ids.append(tid)
+                continue
+            status = svc.get_task_status(tid)
+            snapshots[tid] = status
+            if _is_dock_task_terminal(status):
+                ready_ids.append(tid)
+            else:
+                pending_ids.append(tid)
+        if (wait_any and ready_ids) or not pending_ids:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        time.sleep(min(interval, remaining))
+
+    tasks = [_compact_dock_status(snapshots[tid]) for tid in task_ids]
+    checked = [snapshots[tid] for tid in (ready_ids if wait_any else task_ids)]
+    ok = (not timed_out) and bool(checked) and all(bool(item.get('ok')) for item in checked)
+    payload = {
+        'ok': ok,
+        'mode': 'any' if wait_any else 'all',
+        'timed_out': timed_out,
+        'elapsed_seconds': round(time.monotonic() - start, 2),
+        'completed_count': sum(1 for t in tasks if t.get('status') == 'completed'),
+        'terminal_count': len(ready_ids),
+        'ready_task_ids': ready_ids,
+        'pending_task_ids': pending_ids,
+        'tasks': tasks,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"dock_wait ok={ok} mode={payload['mode']} timed_out={timed_out} "
+            f"ready={len(ready_ids)}/{len(task_ids)} elapsed={payload['elapsed_seconds']}s"
+        )
+        for item in tasks:
+            print(
+                f"  {item.get('task_id') or '-'}  status={item.get('status') or 'not_found'}  "
+                f"ok={bool(item.get('ok'))}  reply_chars={item.get('reply_chars', 0)}  "
+                f"result={item.get('result_path') or '-'}"
+            )
+    return 0 if ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1604,6 +1687,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_dtask.add_argument('task_id')
     p_dtask.add_argument('--json', action='store_true')
     p_dtask.set_defaults(func=cmd_dock)
+
+    p_dwait = dock_sub.add_parser('wait', help='零 LLM 消耗阻塞等待一个或多个异步任务到达终态并自动对账（省略 reply_text）')
+    p_dwait.add_argument('task_ids', nargs='+', help='要等待的一个或多个 Dock task_id')
+    p_dwait.add_argument('--any', action='store_true', help='任一任务到达终态即返回（适用于流式交接下一阶段）')
+    p_dwait.add_argument('--timeout', type=_positive_finite_float, default=900.0, help='最长等待秒数（默认 900）')
+    p_dwait.add_argument('--interval', type=_positive_finite_float, default=5.0, help='本地轮询间隔秒数（默认 5）')
+    p_dwait.add_argument('--json', action='store_true')
+    p_dwait.set_defaults(func=cmd_dock)
 
     p_dcan = dock_sub.add_parser('cancel', help='取消指定任务，省略 ID 时仅列出活动任务')
     p_dcan.add_argument('task_id', nargs='?', default='')
