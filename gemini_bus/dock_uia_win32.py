@@ -223,7 +223,7 @@ def _acquire_compile_locks(lock, lock_path: Path, lock_deadline: float):
             yield
 
 
-def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path]) -> str:
+def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path], timeout: float = 30.0) -> str:
     try:
         res = subprocess.run(
             [
@@ -250,12 +250,14 @@ def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path]) ->
             text=True,
             encoding='utf-8',
             errors='replace',
-            timeout=30,
+            timeout=timeout,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
     except FileNotFoundError as exc:
         raise _UiaDotnetMissingError(f'.NET Framework compiler not found: {csc}') from exc
     except subprocess.TimeoutExpired as exc:
+        if timeout < 30.0:
+            raise BusBusy(str(exe_tmp.parent / 'helper_compile.lock')) from exc
         raise _UiaCompileFailedError(f'Timed out compiling UIA helper: {exc}') from exc
     exe_stat = _assert_not_reparse_regular(exe_tmp)
     if res.returncode != 0 or exe_stat is None or not exe_stat.st_size:
@@ -303,6 +305,7 @@ def ensure_compiled_helper(
     else:
         raise ValueError('Either helper_cs or helper_cs_files must be provided.')
     target_dir = ensure_real_dir(Path(os.path.abspath(os.fspath(cache_dir))))
+    # ACL repair takes helper_compile.lock itself. Finish it before taking either compile lock.
     tightened = _enforce_private_dir_acl(target_dir)
     exe_path = target_dir / f'dock_uia_helper_{digest}.exe'
     sha_path = _helper_sha_path(exe_path)
@@ -316,6 +319,8 @@ def ensure_compiled_helper(
             return exe_path, actual
 
     with _acquire_compile_locks(_COMPILE_LOCK, lock_path, lock_deadline):
+        if lock_deadline <= time.monotonic():
+            raise BusBusy(str(lock_path))
         if tightened:
             purge_helper_cache_files(target_dir)
             if any(map(os.path.lexists, (exe_path, sha_path))):
@@ -348,7 +353,10 @@ def ensure_compiled_helper(
             for cs_tmp, (_, content) in zip(cs_tmps, sources):
                 with cs_tmp.open('x', encoding='utf-8', newline='\n') as source:
                     source.write(content)
-            compiled_sha = _compile_helper(csc, wpf, exe_tmp, cs_tmps)
+            rem = lock_deadline - time.monotonic()
+            if rem <= 0:
+                raise BusBusy(str(lock_path))
+            compiled_sha = _compile_helper(csc, wpf, exe_tmp, cs_tmps, timeout=min(30.0, rem))
             _assert_not_reparse_regular(exe_path)
             _assert_not_reparse_regular(sha_path)
             try:
@@ -448,7 +456,7 @@ CLOAK_MASK = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
 LWA_ALPHA = 2
 HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
 WPF_RESTORETOMAXIMIZED = 0x0002
-SW_SHOWMINNOACTIVE, SW_HIDE = 7, 0
+SW_SHOWMINNOACTIVE, SW_SHOWMAXIMIZED, SW_HIDE = 7, 3, 0
 
 
 def _uncloak_target_error(u32, hwnd: int, allowed_pids: set[int] | None) -> dict | None:
@@ -601,6 +609,23 @@ def _restore_placement(u32, hwnd: int) -> None:
             set_dpi(previous)
 
 
+def _restore_visibility(
+    u32, hwnd: int, was_iconic: bool, was_visible: bool, restore_maximized: bool,
+    restore_foreground: Callable[[], None],
+) -> None:
+    if was_iconic:
+        u32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
+        if restore_maximized:
+            _restore_placement(u32, hwnd)
+    elif not was_visible and restore_maximized:
+        wp = _WINDOWPLACEMENT(length=ctypes.sizeof(_WINDOWPLACEMENT))
+        if u32.GetWindowPlacement(hwnd, ctypes.byref(wp)) and wp.showCmd != SW_SHOWMAXIMIZED:
+            u32.ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+            restore_foreground()
+    if not was_visible:
+        u32.ShowWindow(hwnd, SW_HIDE)
+
+
 def _uncloak_hwnd_win32_fallback(
     hwnd: int, orig_ex_style: int, was_iconic: bool, was_visible: bool, allowed_pids: set[int] | None = None,
     *, was_topmost: bool = False, restore_maximized: bool = False, orig_prev_hwnd: int = 0,
@@ -659,6 +684,9 @@ def _uncloak_hwnd_win32_fallback(
         elif not was_topmost and _read_style(u32, hwnd) & WS_EX_TOPMOST:
             set_position(HWND_NOTOPMOST)
 
+    def restore_foreground() -> None:
+        _restore_foreground(u32, hwnd, prev_fg, allowed_pids or set(), was_topmost, is_dwm_cloaked, set_position)
+
     def restore_attributes(restore_ex: int) -> dict:
         ctypes.set_last_error(0)
         lwa_ok = bool(u32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
@@ -708,13 +736,8 @@ def _uncloak_hwnd_win32_fallback(
         else:
             set_position(HWND_NOTOPMOST)
         restore_z_order()
-        _restore_foreground(u32, hwnd, prev_fg, allowed_pids or set(), was_topmost, is_dwm_cloaked, set_position)
-        if was_iconic:
-            u32.ShowWindow(hwnd, SW_SHOWMINNOACTIVE)
-            if restore_maximized:
-                _restore_placement(u32, hwnd)
-        elif not was_visible:
-            u32.ShowWindow(hwnd, SW_HIDE)
+        restore_foreground()
+        _restore_visibility(u32, hwnd, was_iconic, was_visible, restore_maximized, restore_foreground)
         return restore_attributes(restore_ex)
     except OSError as exc:
         if getattr(exc, 'winerror', None) == 1400 or not u32.IsWindow(hwnd):
