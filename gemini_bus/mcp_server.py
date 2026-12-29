@@ -103,7 +103,7 @@ TOOL_DEFINITIONS: list[dict] = [
         'name': 'gemini_task_status',
         'description': (
             'Get status, stop_confirmed, summary, reply text and conversation metadata. Automatically '
-            'reconcile result.md for queued, running or unconfirmed cancelled tasks.'
+            'reconcile result.md for queued, running, needs_approval, or unconfirmed cancelled tasks.'
         ),
         'inputSchema': {
             'type': 'object',

@@ -262,7 +262,8 @@ def _bus_instructions(cwd: Path, result_path: Path) -> str:
     return (
         f'You are running in Gemini Desktop **Task Mode** with workspace `{cwd}`. '
         f'Use your native file read/edit/write tools directly in `{cwd}`.\n'
-        f'**To run host commands** (tests, builds, Python, Node, Git, scripts), use `write_to_file` '
+        '**Only when the task requires running host commands** (tests, builds, Python, Node, Git, scripts), '
+        'use `write_to_file` '
         f'to write `{request}` to `{bus}\\in\\<unique_id>.json`. Replace the placeholders. '
         'Use a fresh globally unique ID (`1-64` chars `[A-Za-z0-9._-]`, no trailing dot or reserved device name) '
         'for each request. Commands default to PowerShell (`"shell":"pwsh"`) and also accept `"shell":"cmd"`; '
@@ -484,6 +485,7 @@ class GeminiDockService:
     """Serialize driver interaction while independent Task Mode results arrive on disk."""
 
     _DISK_POLL_INTERVAL = 0.35
+    _RESULT_STABILITY_DELAY = 0.15
     _STOP_TIMEOUT = 20.0
     _MAX_STOP_LOCK_WAIT = 75.0
     _BORROW_PROBE_TIMEOUT = 0.25
@@ -1113,9 +1115,10 @@ class GeminiDockService:
                     """UPDATE dock_tasks SET status='completed', reply_source=?, reply_text=?, summary=?,
                               finished_at=?, error_code='', error_message='', mode='task', model=COALESCE(NULLIF(?, ''), model)
                        WHERE task_id=? AND (status IN ('running', 'queued')
-                           OR (? AND status='cancelled' AND finished_at=''))
+                           OR (? AND status='cancelled' AND finished_at='')
+                           OR (? AND status='needs_approval'))
                        RETURNING session_id""",
-                    (reply_source, reply_text, summary, finished_at, model, task_id, reconcile),
+                    (reply_source, reply_text, summary, finished_at, model, task_id, reconcile, reconcile),
                 ).fetchone()
                 if task is None:
                     return False, None
@@ -1128,8 +1131,23 @@ class GeminiDockService:
     def _reconcile_result(self, row: dict) -> None:
         if not row.get('cwd') or not row.get('result_path') or self.db.read_only:
             return
+        root, path = Path(row['cwd']), Path(row['result_path'])
+
+        def result_signature() -> tuple[int, int] | None:
+            _validate_handoff_ancestors(root, path)
+            st = path.lstat()
+            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_RESULT_BYTES:
+                return None
+            return st.st_size, st.st_mtime_ns
+
         try:
-            reply, error, _, read = _read_result_file_checked(Path(row['result_path']), root_dir=Path(row['cwd']))
+            signature = result_signature()
+            if signature is None:
+                return
+            time.sleep(self._RESULT_STABILITY_DELAY)
+            if result_signature() != signature:
+                return
+            reply, error, _, read = _read_result_file_checked(path, root_dir=root, expected_signature=signature)
         except (OSError, ValueError):
             return
         if error or not read or not reply:
@@ -1150,11 +1168,12 @@ class GeminiDockService:
             }
         row = self.db.get_dock_task(task_id.strip())
         if row and (
-            row['status'] in ('queued', 'running')
+            row['status'] in ('queued', 'running', 'needs_approval')
             or (row['status'] == 'cancelled' and not row.get('finished_at'))
         ):
             self._reconcile_result(row)
-            self._reap_stale_dock_tasks()
+            if row['status'] != 'needs_approval':
+                self._reap_stale_dock_tasks()
             row = self.db.get_dock_task(task_id.strip())
         if row is None:
             return {
@@ -1195,7 +1214,7 @@ class GeminiDockService:
     ) -> bool:
         with self._state_lock:
             for tid, entry in self._active_tasks.items():
-                if tid == task_id:
+                if tid == task_id or entry.get('status') == 'queued':
                     continue
                 if (session_id and entry.get('session_id') == session_id) or (
                     conversation_id and _same_conv_id(entry.get('conversation_id'), conversation_id)
@@ -1206,7 +1225,7 @@ class GeminiDockService:
                 session_id=session_id,
                 conversation_id=conversation_id,
                 exclude_task_id=task_id,
-                statuses=('queued', 'running'),
+                statuses=('running',),
                 include_unconfirmed_cancelled=True,
                 limit=1,
             )
@@ -1228,6 +1247,17 @@ class GeminiDockService:
         if isinstance(res, dict):
             return {**res, 'ok': bool(res.get('ok', True))}
         return {'ok': True, 'stopped': bool(res)}
+
+    def _confirm_cancelled_stop(self, task_id: str) -> str:
+        """Stamp a pending cancellation or report a competing terminal state."""
+        if self.db.update_dock_task(
+            task_id, expected_status='cancelled', expected_finished_at='', finished_at=utc_now(),
+        ):
+            return ''
+        row = self.db.get_dock_task(task_id)
+        if row and row['status'] in DOCK_TERMINAL_STATUSES and row['status'] not in ('cancelled', 'interrupted'):
+            return row['status']
+        return ''
 
     def _stop_task_under_lock(self, *, task_id: str, fallback_conv_id: str = '') -> dict:
         """Re-verify task DB state under _dispatch_lock + dock.lock before stopping Gemini."""
@@ -1263,11 +1293,9 @@ class GeminiDockService:
                 'status': fresh_status,
             }
         stop_res = self._stop_driver_locked(conv_id)
-        if stop_res.get('ok') and fresh_status == 'cancelled' and not fresh_row.get('finished_at'):
-            self.db.update_dock_task(
-                task_id, expected_status='cancelled',
-                expected_finished_at='', finished_at=utc_now(),
-            )
+        if stop_res.get('ok'):
+            if finalized := self._confirm_cancelled_stop(task_id):
+                return {**stop_res, 'already_finalized': True, 'status': finalized}
         if is_interrupted:
             stop_res = {**stop_res, 'status': 'interrupted'}
         return stop_res
@@ -1357,12 +1385,20 @@ class GeminiDockService:
             **({'blocked_url': blocked_url} if clean_driver.get('error') == 'window_blocked_by_approval' else {}),
         }
 
+    @staticmethod
+    def _cancel_already_finished(task_id: str, status: str) -> dict:
+        return {
+            'ok': True, 'cancelled': False, 'stop_confirmed': True,
+            'task_id': task_id, 'status': status, 'message': f'任务已结束，当前状态为 {status}。',
+        }
+
     def cancel_task(self, task_id: str = '') -> dict:
         self._reap_stale_dock_tasks()
         target_id = (task_id or '').strip()
         with self._state_lock:
             matches = [entry for key, entry in self._active_tasks.items() if not target_id or key == target_id]
             pending = []
+            finalized = {}
             for entry in matches:
                 entry['cancel_event'].set()
                 tid = entry['task_id']
@@ -1380,30 +1416,32 @@ class GeminiDockService:
                     tid, expected_status='running', status='cancelled', finished_at='' if needs_stop else utc_now(),
                     error_code='cancelled', error_message='已按请求取消任务。',
                 )
-                if not needs_stop:
-                    continue
                 if not updated:
                     row = self.db.get_dock_task(tid)
-                    if not row or (row['status'] != 'interrupted' and (row['status'] != 'cancelled' or row.get('finished_at'))):
+                    if not row:
                         continue
-                pending.append(entry)
+                    if row['status'] not in ('cancelled', 'interrupted'):
+                        if row['status'] in DOCK_TERMINAL_STATUSES:
+                            finalized[tid] = row['status']
+                        continue
+                    if row['status'] == 'cancelled' and row.get('finished_at'):
+                        continue
+                if needs_stop:
+                    pending.append(entry)
 
         if matches:
             stop_res = {}
             failure = None
             for entry in pending:
+                tid = entry['task_id']
                 with self._stop_condition:
                     ready = self._stop_condition.wait_for(
                         lambda: not entry.get('submitting') and not entry.get('stop_in_progress'),
                         timeout=self._MAX_STOP_LOCK_WAIT + self._STOP_TIMEOUT,
                     )
-                    if entry.get('stop_dispatched'):
-                        continue
-                    if ready and 'submitted' in entry and not entry.get('submitted'):
-                        self.db.update_dock_task(
-                            entry['task_id'], expected_status='cancelled',
-                            expected_finished_at='', finished_at=utc_now(),
-                        )
+                    if entry.get('stop_dispatched') or (ready and 'submitted' in entry and not entry.get('submitted')):
+                        if status := self._confirm_cancelled_stop(tid):
+                            finalized[tid] = status
                         continue
                     conv_id = self._claim_stop_locked(entry) if ready else None
                 if conv_id is None:
@@ -1411,20 +1449,24 @@ class GeminiDockService:
                 else:
                     stop_res = self._run_claimed_stop(entry, conv_id)
                 if stop_res.get('ok'):
-                    self.db.update_dock_task(
-                        entry['task_id'], expected_status='cancelled',
-                        expected_finished_at='', finished_at=utc_now(),
-                    )
+                    status = (stop_res.get('status') if stop_res.get('already_finalized')
+                              else self._confirm_cancelled_stop(tid))
+                    if status and status != 'cancelled':
+                        finalized[tid] = status
                 elif failure is None:
-                    failure = self._cancel_unconfirmed(entry['task_id'], stop_res)
-            out = failure or {
-                'ok': True, 'cancelled': True, 'stop_confirmed': True,
-                'task_id': matches[0]['task_id'], 'status': 'cancelling', 'driver': stop_res,
-            }
-            if len(matches) > 1:
-                out['task_ids'] = [entry['task_id'] for entry in matches]
+                    failure = self._cancel_unconfirmed(tid, stop_res)
+            task_ids = [entry['task_id'] for entry in matches if entry['task_id'] not in finalized]
             if not failure:
                 self.join_watchers(timeout=2.0, task_ids={entry['task_id'] for entry in matches})
+            if not task_ids:
+                tid = matches[0]['task_id']
+                return self._cancel_already_finished(tid, finalized[tid])
+            out = failure or {
+                'ok': True, 'cancelled': True, 'stop_confirmed': True,
+                'task_id': task_ids[0], 'status': 'cancelling', 'driver': stop_res,
+            }
+            if len(task_ids) > 1:
+                out['task_ids'] = task_ids
             return out
 
         if target_id:
@@ -1441,13 +1483,7 @@ class GeminiDockService:
                 if row['status'] in DOCK_TERMINAL_STATUSES and row['status'] != 'interrupted' and (
                     row['status'] != 'cancelled' or row.get('finished_at')
                 ):
-                    return {
-                        'ok': True,
-                        'cancelled': False,
-                        'task_id': target_id,
-                        'status': row['status'],
-                        'message': f"任务已结束，当前状态为 {row['status']}。",
-                    }
+                    return self._cancel_already_finished(target_id, row['status'])
                 is_interrupted = row['status'] == 'interrupted'
                 was_running = row['status'] in ('running', 'cancelled', 'interrupted')
                 if row['status'] not in ('cancelled', 'interrupted') and not self.db.update_dock_task(
@@ -1467,6 +1503,8 @@ class GeminiDockService:
                     if stop_res.get('already_finalized'):
                         if stop_res.get('status') and stop_res['status'] != 'cancelled':
                             out['status'] = stop_res['status']
+                            if not is_interrupted:
+                                out['cancelled'] = False
                         return {**out, 'stop_confirmed': True}
                     if stop_res.get('status') == 'interrupted':
                         out['status'] = 'interrupted'
@@ -1977,7 +2015,7 @@ class GeminiDockService:
                 if not expired:
                     return None
                 # A file first seen at the deadline still needs a matching second stat.
-                if combined_cancel.wait(0.15):
+                if combined_cancel.wait(self._RESULT_STABILITY_DELAY):
                     self._stop_once(active_entry)
                     return finish('cancelled', error_code='cancelled', error_message='任务已取消。')
                 confirmed, error = result_signature()
@@ -2086,7 +2124,7 @@ class GeminiDockService:
                 increment_turn = False
                 reply_text = reply_source = ''
             if error_code == 'dock_busy':
-                error_message = 'Gemini 正在生成回复。请等待完成、取消当前任务或新建会话。'
+                error_message = 'Gemini 正在前台生成回复。请等待完成、切离当前对话或取消当前任务。'
             entry = self._active_tasks.get(task_id)
             has_stoppable_identity = not (entry and entry.get('conversation_mismatch')) and bool(
                 (entry and (entry.get('conversation_id') or entry.get('submitting')))
