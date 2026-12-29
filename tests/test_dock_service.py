@@ -649,7 +649,7 @@ class TestDockService(IsolatedBusTestCase):
     def test_dock_info_distinguishes_minimized_modal_and_missing_input(self):
         for state, warning in (
             (dict(iconic=True, modal_blocked=True), 'window_minimized_may_suspend'),
-            (dict(modal_blocked=True, has_input=True), 'window_modal_or_unloaded'),
+            (dict(modal_blocked=True, modal_buttons=['取消生成', '继续'], has_input=True), 'window_modal_or_unloaded'),
             (dict(has_input=False), 'window_modal_or_unloaded'),
             (dict(needs_login=True), ''), (dict(has_input=True), ''), (dict(alive=False), ''),
         ):
@@ -659,6 +659,25 @@ class TestDockService(IsolatedBusTestCase):
                 info = self.svc.dock_info()
                 self.assertEqual(info.get('warnings', []), [warning] if warning else [])
                 self.assertEqual(info.get('modal_blocked'), state.get('modal_blocked'))
+                if state.get('modal_buttons'):
+                    self.assertEqual(info.get('modal_buttons'), state['modal_buttons'])
+        with (
+            mock.patch.object(
+                self.driver, 'inspect_state',
+                return_value={'alive': True, 'has_doc': True, 'has_input': False,
+                              'modal_blocked': True, 'modal_buttons': ['停止生成']},
+            ),
+            mock.patch.object(
+                self.driver, 'diagnose_uia',
+                return_value={'ok': True, 'alive': True, 'has_doc': True,
+                              'modal_blocked': True, 'modal_buttons': ['停止生成'], 'landmarks': {}},
+            ),
+        ):
+            diag = self.svc.diagnose_uia()
+            self.assertTrue(diag.get('modal_blocked'))
+            self.assertEqual(diag.get('modal_buttons'), ['停止生成'])
+            smoke = self.svc.smoke_check()
+            self.assertTrue(any('modal_blocked' in w for w in smoke['warnings']), smoke['warnings'])
 
     def test_early_uia_fallback_requires_two_fresh_stable_idle_polls(self):
         first = self.svc.run_task('first', cwd=str(self.proj))

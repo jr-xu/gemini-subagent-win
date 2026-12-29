@@ -917,6 +917,8 @@ class GeminiDockService:
         }
         if state.get('modal_blocked'):
             out['modal_blocked'] = True
+        if isinstance(state.get('modal_buttons'), list) and state['modal_buttons']:
+            out['modal_buttons'] = [s for s in state['modal_buttons'] if isinstance(s, str)]
         if borrow_in_progress:
             out['borrow_in_progress'] = True
         elif out['alive']:
@@ -1004,6 +1006,10 @@ class GeminiDockService:
             'doc_candidates': _sanitize_dock_doc_candidates(raw.get('doc_candidates')),
             'landmarks': raw.get('landmarks') if isinstance(raw.get('landmarks'), dict) else {},
         }
+        if raw.get('modal_blocked'):
+            out['modal_blocked'] = True
+        if isinstance(raw.get('modal_buttons'), list) and raw['modal_buttons']:
+            out['modal_buttons'] = [s for s in raw['modal_buttons'] if isinstance(s, str)]
         if err_code or (raw.get('ok') is False and raw.get('has_doc') is not False):
             out.update(
                 ok=False,
@@ -1163,6 +1169,8 @@ class GeminiDockService:
             warnings.append(f'needs_login: {_LOGIN_HINT}')
         if needs_approval:
             warnings.append('needs_approval: Gemini Desktop 当前存在待处理的授权请求。')
+        if info.get('modal_blocked') or diag.get('modal_blocked'):
+            warnings.append('modal_blocked: Gemini Desktop 当前存在阻塞模态对话框，请先处理后重试。')
         if alive and not borrow_in_progress and (iconic or not has_doc):
             warnings.append('window_minimized_or_no_doc: Gemini 窗口当前处于最小化或未加载主文档状态。')
         if has_doc and logged_in:

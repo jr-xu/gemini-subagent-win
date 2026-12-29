@@ -1607,11 +1607,19 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
 
     def test_verify_windll_ast_indirect_access(self):
         for source in (
-            'from ctypes import *', 'c = ctypes; c.windll', "getattr(ctypes, 'windll')",
+            'from ctypes import *', 'from ctypes import windll', 'import ctypes.windll',
+            'c = ctypes; c.windll', "getattr(ctypes, 'windll')",
             "builtins.getattr(c, 'windll', None)", "getattr(c, name='windll')",
+            "from builtins import getattr as ga\nga(c, 'windll')",
+            "import ctypes as ct\nct.__dict__",
+            "ctypes.__dict__['windll']", "ctypes.__dict__.get('windll')",
+            "vars(ctypes)['windll']", "vars(ctypes).get('windll')",
+            "from operator import attrgetter as ag\nag('windll')",
+            "__import__('ctypes.windll')",
+            "import importlib as il\nil.import_module('ctypes.windll')",
         ):
             with self.subTest(source=source):
-                self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse(source)), [1])
+                self.assertTrue(verify_mod._has_ctypes_windll_ast(ast.parse(source)), source)
         for source in ('ctypes.WinDLL', 'ct.WinDLL', "getattr(ctypes, 'WinDLL')", "obj.getattr(c, 'windll')"):
             self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse(source)), [], source)
 
@@ -1641,16 +1649,30 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         run_gate(stricter)
         limits = base['docs']['line_limits']
         path = next(iter(limits))
+        base_dag = base['code']['dag']
+        dag_mod = 'gemini_bus.dock'
         for section, field, value in (
             ('baseline', 'file', 'other.json'),
             ('docs', 'line_limits', {}), ('docs', 'line_limits', {**limits, path: limits[path] + 1}),
             ('docs', 'line_limits', {**limits, path: 0}),
             ('docs', 'check_links', False), ('docs', 'check_local_paths', False),
             ('disk', 'check_git_garbage', False), ('main_gate', 'enabled', 1),
+            ('main_gate', 'require_checklist', False), ('main_gate', 'protected_files_require_tty', False),
+            ('main_gate', 'allow_agent_ack', False), ('main_gate', 'allow_agent_ack', 1),
+            ('main_gate', 'ack_env_var', ''), ('main_gate', 'ack_env_var', 'OTHER_ACK'),
+            ('main_gate', 'branches', []),
             ('disk', 'build_limit_mb', 0), ('disk', 'max_tracked_file_kb', base['disk']['max_tracked_file_kb'] + 0.5),
-            ('code', 'forbidden_tokens', []), ('disk', 'pycache_roots', []),
+            ('code', 'forbidden_tokens', []), ('code', 'source_roots', []),
+            ('code', 'extra_reference_roots', ['tests']),
+            ('disk', 'pycache_roots', []), ('disk', 'ephemeral_root_dirs', []),
+            ('disk', 'allowed_build_entries', [*base['disk']['allowed_build_entries'], 'extra']),
             ('main_gate', 'protected_files', []), ('docs', 'path_scan_extra', []),
             ('code', 'skip_dirs', ['extra']), ('docs', 'skip_dirs', ['extra']), ('docs', 'allowed_md', ['extra.md']),
+            ('code', 'dag', {k: v for k, v in base_dag.items() if k != dag_mod}),
+            ('code', 'dag', {**base_dag, dag_mod: [*base_dag[dag_mod], 'gemini_bus.cli']}),
+            ('code', 'dag', {**base_dag, dag_mod: base_dag[dag_mod][:-1]}),
+            ('code', 'dag', {**base_dag, 'gemini_bus.new_module': ['gemini_bus.config']}),
+            ('code', 'dag', 'not-a-dict'),
         ):
             with self.subTest(section=section, field=field, value=value):
                 current = copy.deepcopy(base)
@@ -1769,9 +1791,64 @@ class Windows(unittest.TestCase):
         ci_text = (REPO_ROOT / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
         self.assertIn('::warning::Headless Session 0 desktop detected', ci_text)
         self.assertIn('$env:GITHUB_STEP_SUMMARY', ci_text)
+        self.assertIn("$env:GEMINI_VERIFY_MAX_SKIPS = '12'", ci_text)
+
+    def test_verify_skip_cap_expected_failures_and_root_py_checks(self):
+        # Root-level *.py files are included in compile & hygiene AST/windll checks.
+        root = self.tmp / 'root_py_repo'
+        root.mkdir()
+        root_py = root / 'top_script.py'
+        root_py.write_bytes(b'import ctypes\nx = ctypes.windll\n')
+        with mock.patch.object(verify_mod, 'REPO_ROOT', root), contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn(root_py, verify_mod._iter_python_files())
+            errs = verify_mod.step_hygiene()
+        self.assertTrue(any('top_script.py' in e and 'windll' in e for e in errs), errs)
+
+        def run_mocked_unittest(summary_obj, *, env=None):
+            def child(argv, **kwargs):
+                Path(argv[-1]).write_text(json.dumps(summary_obj), encoding='utf-8')
+                return mock.Mock(_handle=None, **{'wait.return_value': 0})
+
+            patch_env = {'GEMINI_VERIFY_ALLOW_SKIPS': '1', 'GITHUB_STEP_SUMMARY': ''}
+            if env:
+                patch_env.update(env)
+            with (
+                mock.patch.object(subprocess, 'Popen', side_effect=child),
+                mock.patch.dict(os.environ, patch_env, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                if env and 'GEMINI_VERIFY_MAX_SKIPS' not in env:
+                    os.environ.pop('GEMINI_VERIFY_MAX_SKIPS', None)
+                return verify_mod.step_unittest(), err.getvalue()
+
+        # GEMINI_VERIFY_MAX_SKIPS boundary (12 allowed, 13 rejected, custom 0, invalid).
+        ok_12 = {'ran': 20, 'skipped': 12, 'expected_failures': 0,
+                 'skip_reasons': ['No interactive input desktop'] * 12, 'was_successful': True}
+        self.assertEqual(run_mocked_unittest(ok_12, env={})[0], 0)
+        bad_13 = {**ok_12, 'skipped': 13, 'skip_reasons': ['No interactive input desktop'] * 13}
+        rc, err = run_mocked_unittest(bad_13, env={})
+        self.assertEqual(rc, 1)
+        self.assertIn('exceed allowed cap (12)', err)
+        rc, err = run_mocked_unittest(ok_12, env={'GEMINI_VERIFY_MAX_SKIPS': '0'})
+        self.assertEqual(rc, 1)
+        self.assertIn('exceed allowed cap (0)', err)
+        rc, err = run_mocked_unittest(ok_12, env={'GEMINI_VERIFY_MAX_SKIPS': '-1'})
+        self.assertEqual(rc, 1)
+        self.assertIn('invalid GEMINI_VERIFY_MAX_SKIPS', err)
+        rc, err = run_mocked_unittest(ok_12, env={'GEMINI_VERIFY_MAX_SKIPS': 'abc'})
+        self.assertEqual(rc, 1)
+        self.assertIn('invalid GEMINI_VERIFY_MAX_SKIPS', err)
+
+        # expectedFailures rejected even when was_successful=True.
+        xfail = {'ran': 5, 'skipped': 0, 'expected_failures': 1, 'skip_reasons': [], 'was_successful': True}
+        rc, err = run_mocked_unittest(xfail, env={})
+        self.assertEqual(rc, 1)
+        self.assertIn('expectedFailure', err)
 
     def test_verify_rejects_missing_inconsistent_or_failed_result(self):
         for result in (None, {'ran': 1, 'skipped': 1, 'skip_reasons': [], 'was_successful': True},
+                       {'ran': 1, 'skipped': 0, 'expected_failures': -1, 'skip_reasons': [], 'was_successful': True},
                        {'ran': 1, 'skipped': 0, 'skip_reasons': [], 'was_successful': False}):
             def child(argv, **kwargs):
                 if result is not None:
