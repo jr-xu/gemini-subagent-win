@@ -13,18 +13,40 @@ partial class GeminiDockUiaHelper {
     static readonly string[] STOP_EXACT_OR_SUB = new string[] {
         "停止回答", "停止生成", "Stop response", "Stop generating"
     };
+    static readonly string[] DIALOG_MARKERS = {
+        "mat-mdc-dialog", "mat-dialog", "cdk-overlay-pane", "modal-dialog", "dialog-container",
+        "confirm-dialog", "alertdialog", "stop-dialog", "cancel-dialog", "stop-confirm", "cancel-confirm"
+    };
+    static readonly string[] STOP_CONFIRM_NAMES = {
+        "停止", "停止生成", "停止回答", "停止任务", "取消任务", "取消生成", "确认停止", "确认取消", "结束任务",
+        "Stop", "Stop generating", "Stop response", "Stop task", "Cancel task", "Cancel generation",
+        "Confirm stop", "Yes, stop", "End task"
+    };
+    static readonly string[] STOP_CONFIRM_MARKERS = { "confirm-stop", "stop-confirm", "cancel-confirm", "dialog-confirm" };
+    static readonly string[] CONFIRM_NAMES = { "确认", "确定", "Confirm" };
+    static readonly string[] KEEP_RUNNING_NAMES = {
+        "继续", "继续生成", "继续运行", "返回", "保留", "取消", "关闭", "Continue", "Keep going",
+        "Keep running", "Resume", "Cancel", "Close", "Dismiss", "No"
+    };
+    static readonly string[] PERMISSION_MARKERS = {
+        "approval", "permission", "consent", "tool-call", "tool-confirm", "command-confirm", "action-card",
+        "grant-folder", "folder-grant", "folder-access", "grant-access", "tool-approve", "approve-tool"
+    };
+    static readonly string[] CHROME_BUTTONS = {
+        "Minimize", "Maximize", "Restore", "最小化", "最大化", "还原"
+    };
     static readonly string[] NEW_CHAT_NAMES = new string[] {
         "发起新对话", "新对话", "New chat", "Start a new chat"
     };
     static readonly string[] EXPAND_SIDEBAR_NAMES = new string[] {
-        "展开边栏", "打开边栏", "显示边栏", "Open sidebar", "Expand menu", "Show sidebar"
+        "展开边栏", "打开边栏", "显示边栏", "展开侧边栏", "Open sidebar", "Expand menu", "Expand sidebar", "Show sidebar"
     };
     static readonly string[] TOGGLE_SIDEBAR_NAMES = new string[] {
         "主菜单", "Main menu"
     };
     static readonly string[] COLLAPSE_SIDEBAR_NAMES = new string[] {
-        "关闭边栏", "收起边栏", "隐藏边栏",
-        "Close sidebar", "Collapse menu", "Hide sidebar"
+        "关闭边栏", "收起边栏", "隐藏边栏", "收起侧边栏",
+        "Close sidebar", "Collapse menu", "Collapse sidebar", "Hide sidebar"
     };
     static readonly string[] LOGIN_NAMES = new string[] {
         "登录", "使用 Google 账号登录", "Sign in", "Log in", "Sign in with Google"
@@ -782,9 +804,135 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool IsDocumentStopButton(AutomationElement el, AutomationElement doc, string name, string cls, string aid) {
-        if (!IsStopControl(name, cls, aid) || IsInsideMessageOrSidebar(el, doc)) return false;
+        bool highConf;
+        if (!IsStopControl(name, cls, aid) || IsApprovalButton(name, cls, aid, out highConf)
+                || !IsSafeStopElement(el, doc) || HasMarker(el, STOP_CONFIRM_MARKERS)) return false;
+        foreach (var parent in Ancestors(el, doc)) {
+            if (parent.Cached.ControlType == ControlType.Window || HasMarker(parent, DIALOG_MARKERS)) return false;
+        }
         if (HasStructuralStopMarker(cls, aid) || IsExactStopName(name)) return true;
         return IsInputAreaStop(el, doc);
+    }
+
+    static bool IsSafeStopElement(AutomationElement el, AutomationElement doc) {
+        if (HasMarker(el, PERMISSION_MARKERS) || IsInsideProseOrSidebar(el, doc)
+                || IsMessageContent(el) || HasMarker(el, PROSE_MARKERS)) return false;
+        foreach (var parent in Ancestors(el, doc)) {
+            if (parent.Cached.ControlType == ControlType.TitleBar || HasMarker(parent, PERMISSION_MARKERS)
+                    || IsMessageContent(parent) || HasMarker(parent, PROSE_MARKERS)) return false;
+        }
+        return true;
+    }
+
+    static AutomationElement ModalWindowRoot(IntPtr hwnd) {
+        return hwnd == IntPtr.Zero || !IsWindow(hwnd) ? null : AutomationElement.FromHandle(hwnd);
+    }
+
+    static AutomationElement FindDialogContainer(AutomationElement root, AutomationElement doc) {
+        var cache = MakeButtonCache();
+        cache.Add(AutomationElement.LocalizedControlTypeProperty);
+        var containers = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Pane),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom),
+            new PropertyCondition(AutomationElement.LocalizedControlTypeProperty, "dialog"),
+            new PropertyCondition(AutomationElement.LocalizedControlTypeProperty, "对话框"));
+        using (cache.Activate()) {
+            foreach (AutomationElement el in root.FindAll(TreeScope.Descendants, containers)) {
+                if (IsCommandTimedOut()) break;
+                string type = el.Cached.LocalizedControlType ?? "";
+                if (el.Cached.ControlType != ControlType.Window && !HasMarker(el, DIALOG_MARKERS)
+                        && !type.Equals("dialog", StringComparison.OrdinalIgnoreCase) && type != "对话框") continue;
+                if (CachedOffscreen(el) && !HasNonEmptyBounds(el)) continue;
+                if (!IsSafeStopElement(el, root)) continue;
+                // A sibling WebView can contain an unrelated conversation's dialog.
+                if (root != doc) {
+                    var parent = TreeWalker.RawViewWalker.GetParent(el);
+                    while (parent != null && !Automation.Compare(parent, root)) {
+                        if (parent.Current.ControlType == ControlType.Document || Automation.Compare(parent, doc)) break;
+                        parent = TreeWalker.RawViewWalker.GetParent(parent);
+                    }
+                    if (parent == null || !Automation.Compare(parent, root)) continue;
+                }
+                return el;
+            }
+        }
+        return null;
+    }
+
+    // A non-null list also signals a blocking dialog when it has no usable buttons.
+    static bool FindStopConfirmModal(AutomationElement doc, AutomationElement winRoot,
+            out AutomationElement confirmBtn, out List<string> modalButtons) {
+        confirmBtn = null;
+        modalButtons = null;
+        if (doc == null) return false;
+        var dialog = FindDialogContainer(doc, doc);
+        if (dialog == null && winRoot != null && !Automation.Compare(winRoot, doc))
+            dialog = FindDialogContainer(winRoot, doc);
+        if (dialog == null) {
+            string lookupError;
+            if (FindInputEditWithError(doc, out lookupError) != null) return false;
+            if (lookupError != "") throw new InvalidOperationException(lookupError);
+        }
+        string title = dialog == null ? "" : CleanInputText(dialog.Cached.Name);
+        bool stopContext = dialog != null && (HasMarker(dialog, STOP_CONFIRM_MARKERS)
+            || Regex.IsMatch(title, "停止|取消生成|取消任务|结束任务|\\bstop\\b|cancel (generation|task)|end task", RegexOptions.IgnoreCase));
+        // A generic confirmation on another named dialog may grant access or delete data.
+        bool genericAllowed = stopContext || title == "" || MatchesAnyExact(title, CONFIRM_NAMES);
+        bool approval = false;
+        bool nativeDialog = dialog != null && dialog.Cached.ControlType == ControlType.Window;
+        var dismiss = new List<AutomationElement>();
+        AutomationElement candidate = null;
+        int candidates = 0;
+        var names = new List<string>();
+        using (MakeButtonCache().Activate()) {
+            var buttons = (dialog ?? doc).FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            foreach (AutomationElement b in buttons) {
+                if (IsCommandTimedOut()) break;
+                string name = CleanInputText(b.Cached.Name);
+                string aid = b.Cached.AutomationId ?? "";
+                bool highConf;
+                bool grant = IsApprovalButton(name, b.Cached.ClassName, aid, out highConf) || HasMarker(b, PERMISSION_MARKERS);
+                bool keep = MatchesAnyExact(name, KEEP_RUNNING_NAMES);
+                bool confirm = !keep && (MatchesAnyExact(name, STOP_CONFIRM_NAMES)
+                    || (genericAllowed && (MatchesAnyExact(name, CONFIRM_NAMES) || HasMarker(b, STOP_CONFIRM_MARKERS))));
+                if (dialog == null && !grant && !keep && !confirm) continue;
+                if (CachedOffscreen(b) || MatchesAnyExact(aid, CHROME_BUTTONS) || MatchesAnyExact(name, CHROME_BUTTONS)
+                        || aid.Equals("Close", StringComparison.OrdinalIgnoreCase)
+                        || (nativeDialog && (name.Equals("Close", StringComparison.OrdinalIgnoreCase) || name == "关闭"))) continue;
+                if (grant) { approval = true; continue; }
+                if (!IsSafeStopElement(b, doc)) continue;
+                if (names.Count < 8 && name != "") names.Add(RedactNamePreview(name, !keep && !confirm));
+                if (keep) dismiss.Add(b);
+                if (dialog != null && (name == "继续生成" || name == "继续运行"
+                        || name.Equals("Keep running", StringComparison.OrdinalIgnoreCase))) stopContext = true;
+                if (!confirm) continue;
+                candidates++;
+                candidate = b;
+                if (CachedEnabled(b)) confirmBtn = b;
+            }
+        }
+        bool paired = dialog == null && candidate != null && dismiss.Exists(b =>
+            SharePermissionContainer(candidate, b, 4, false, doc)
+            || Automation.Compare(TreeWalker.RawViewWalker.GetParent(candidate), TreeWalker.RawViewWalker.GetParent(b)));
+        if (approval || (dialog == null && !paired)) {
+            confirmBtn = null;
+            if (dialog != null) modalButtons = names;
+            return false;
+        }
+        modalButtons = names;
+        if (candidates != 1) confirmBtn = null;
+        return stopContext || candidates > 0;
+    }
+
+    static bool DetectBlockingModal(AutomationElement doc, IntPtr hwnd, out List<string> modalButtons) {
+        AutomationElement unused;
+        FindStopConfirmModal(doc, ModalWindowRoot(hwnd), out unused, out modalButtons);
+        if (modalButtons != null) return true;
+        modalButtons = new List<string>();
+        return false;
     }
 
     static bool IsApprovalButton(string name, string cls, string aid, out bool highConf) {
@@ -1101,7 +1249,17 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool TryExpandSidebar(AutomationElement doc) {
-        if (doc == null || IsCommandTimedOut() || IsSidebarAlreadyExpanded(doc) || IsCommandTimedOut()) return false;
+        return TrySetSidebarExpanded(doc, true);
+    }
+
+    static bool TryCollapseSidebar(AutomationElement doc) {
+        return TrySetSidebarExpanded(doc, false);
+    }
+
+    static bool TrySetSidebarExpanded(AutomationElement doc, bool expand) {
+        if (doc == null || IsCommandTimedOut() || IsSidebarAlreadyExpanded(doc) == expand || IsCommandTimedOut()) return false;
+        string[] wanted = expand ? EXPAND_SIDEBAR_NAMES : COLLAPSE_SIDEBAR_NAMES;
+        string[] opposite = expand ? COLLAPSE_SIDEBAR_NAMES : EXPAND_SIDEBAR_NAMES;
         try {
             using (MakeButtonCache().Activate()) {
                 var btns = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
@@ -1113,24 +1271,29 @@ partial class GeminiDockUiaHelper {
                             string n = b.Cached.Name ?? "";
                             string c = b.Cached.ClassName ?? "";
                             string aid = b.Cached.AutomationId ?? "";
-                            bool matched = pass == 0 ? MatchesAnyExact(n, EXPAND_SIDEBAR_NAMES)
+                            bool matched = pass == 0 ? MatchesAnyExact(n, wanted)
                                 : pass == 1 ? MatchesAnyExact(n, TOGGLE_SIDEBAR_NAMES)
-                                : (!MatchesAnyExact(n, COLLAPSE_SIDEBAR_NAMES)
+                                : (!MatchesAnyExact(n, opposite)
                                     && (MatchesAnySub(c, SIDEBAR_TOGGLE_MARKERS) || MatchesAnySub(aid, SIDEBAR_TOGGLE_MARKERS)));
-                            if (!matched || IsInsideMessageContent(b, doc)) continue;
+                            bool highConf;
+                            if (!matched || IsApprovalButton(n, c, aid, out highConf) || IsInsideMessageContent(b, doc)) continue;
                             bool expanded;
                             bool known = TryGetSidebarToggleExpanded(b, out expanded);
-                            if (known && expanded) return false;
+                            if (known && expanded == expand) return false;
                             object pat;
                             if (b.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
                                 var ecp = (ExpandCollapsePattern)pat;
-                                if (ecp.Current.ExpandCollapseState != ExpandCollapseState.Collapsed) return false;
-                                ecp.Expand();
+                                if (!known || IsCommandTimedOut()) return false;
+                                if (expand) ecp.Expand();
+                                else ecp.Collapse();
                             } else {
-                                if (!known && pass >= 1 && HasVisibleSidebarLink(doc)) return false;
-                                if (!InvokeEl(b)) continue;
+                                if (!known && pass >= 1 && HasVisibleSidebarLink(doc) == expand) return false;
+                                if (IsCommandTimedOut()) return false;
+                                if (known && b.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                                    ((TogglePattern)pat).Toggle();
+                                else if (!InvokeEl(b)) continue;
                             }
-                            SleepGuardingCloak(600);
+                            if (expand) SleepGuardingCloak(600);
                             return true;
                         } catch (ElementNotAvailableException) { continue; }
                         catch (InvalidOperationException) { continue; }

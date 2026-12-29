@@ -5,6 +5,7 @@ import base64
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 import datetime as dt
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -62,6 +63,7 @@ _CANONICAL_MODELS = frozenset({'auto', 'helium', 'neon', 'carbon'})
 _CANONICAL_UI_MODES = frozenset({'task', 'chat'})
 _HELPER_FAIL_TTL_SEC = 30.0
 _HELPER_ERRORS = ('uia_dotnet_missing', 'uia_compile_failed', 'uia_helper_unsafe', 'uia_exec_failed')
+_MODAL_MESSAGE = 'Gemini Desktop 有阻塞对话框，请先手动处理后重试。'
 _DRAFT_MESSAGE = 'Gemini Desktop 输入框中有未发送的草稿，请先保存或清空草稿后重试。'
 _RETRYABLE_OPEN_CONV_ERRORS = (
     'conversation_not_found', 'open_conversation_invoke_failed', 'open_conversation_not_navigated',
@@ -211,7 +213,7 @@ def _redact_diagnostic_url(raw_url: str) -> str:
 
 _SAFE_CONTROLS_SUMMARY_KEYS = (
     'edits', 'buttons', 'hyperlinks', 'has_quill', 'has_new_chat',
-    'has_mode_picker', 'has_ui_mode_toggle', 'has_account',
+    'has_mode_picker', 'has_ui_mode_toggle', 'has_account', 'modal_blocked',
 )
 _DIAG_CANDIDATE_KEYS = ('score', 'offscreen', 'has_valid_bounds', 'url_kind', 'url', 'selected')
 
@@ -233,6 +235,8 @@ def _sanitize_controls_summary(raw_summary) -> dict:
 
 
 def _wake_stalled(state: dict) -> bool:
+    if state.get('modal_blocked'):
+        return False
     if state.get('iconic'):
         return True
     cs = _sanitize_controls_summary(state.get('controls_summary'))
@@ -243,11 +247,61 @@ def _wake_stalled(state: dict) -> bool:
     )
 
 
+def _startup_cancelled(result: dict) -> dict:
+    return {**result, 'ok': False, 'cancelled': True, 'error': 'cancelled',
+            'message': '已取消等待 Gemini Desktop 启动。'}
+
+
+def _startup_deadline(result: dict) -> dict:
+    return {**result, 'error': 'timed_out', 'message': '等待 Gemini Desktop 就绪已超时。'}
+
+
+def _needs_startup_wake(state: dict, hidden_or_iconic: bool, skipped_fg_wake: bool) -> bool:
+    if state.get('needs_approval') or state.get('modal_blocked'):
+        return False
+    if not _inspect_error(state) and state.get('logged_in') and state.get('has_quill'):
+        return False
+    return hidden_or_iconic or (state.get('has_doc') is False and not skipped_fg_wake)
+
+
+def _startup_ready(last_state: dict, result: dict, root_pid: int | None, cookie_grace_until: float) -> dict | None:
+    if _inspect_error(last_state):
+        return None
+    raw_url = str(last_state.get('url') or '')
+    cs = last_state.get('controls_summary') if isinstance(last_state.get('controls_summary'), dict) else {}
+    result.update(
+        alive=True, pid=root_pid, url=_redact_diagnostic_url(raw_url),
+        logged_in=bool(last_state.get('logged_in')), needs_login=bool(last_state.get('needs_login')),
+        busy=bool(last_state.get('busy')), needs_approval=bool(last_state.get('needs_approval')),
+        approval_buttons=_approval_buttons(last_state), conversation_id=_state_conversation_id(last_state),
+        current_model=str(last_state.get('current_model') or ''), ui_mode=str(last_state.get('ui_mode') or ''),
+    )
+    result.update(modal_blocked=bool(last_state.get('modal_blocked')), modal_buttons=_modal_buttons(last_state))
+    if result['modal_blocked']:
+        return {**result, 'ok': False, 'error': 'modal_blocked', 'message': _MODAL_MESSAGE}
+    if result['needs_login']:
+        if 'accounts.google.com' in raw_url.lower() or '/signin' in raw_url.lower() or time.monotonic() >= cookie_grace_until:
+            return {**result, 'ok': True, 'logged_in': False}
+    elif result['needs_approval']:
+        return {**result, 'ok': True}
+    elif result['logged_in'] and cs.get('has_new_chat') and _gemini_shell_path(raw_url):
+        return {**result, 'ok': True}
+    elif result['logged_in'] and last_state.get('has_quill') and (
+        cs.get('has_new_chat') or cs.get('has_ui_mode_toggle') or int(cs.get('buttons') or 0) >= 5
+    ):
+        return {**result, 'ok': True}
+    return None
+
+
 def _startup_timeout(state: dict, timeout: float, *, suspended: bool = False) -> dict:
     iconic = bool(state.get('iconic'))
     has_doc = bool(state.get('has_doc'))
     has_quill = bool(state.get('has_quill'))
-    if iconic or suspended:
+    blocked = bool(state.get('modal_blocked'))
+    summary = _sanitize_controls_summary(state.get('controls_summary'))
+    if blocked:
+        message = _MODAL_MESSAGE
+    elif iconic or suspended:
         message = 'Gemini Desktop 窗口仍处于最小化或挂起状态，请手动还原窗口，待输入框加载后重试。'
     elif has_doc and not has_quill:
         message = 'Gemini Desktop 已打开页面但未找到输入框，请切换到对话页面后重试。'
@@ -256,7 +310,9 @@ def _startup_timeout(state: dict, timeout: float, *, suspended: bool = False) ->
     return {
         'error': 'startup_timeout', 'message': message, 'iconic': iconic,
         'has_doc': has_doc, 'has_quill': has_quill,
-        'controls_summary': _sanitize_controls_summary(state.get('controls_summary')),
+        'controls_summary': summary, 'modal_blocked': blocked, 'modal_buttons': _modal_buttons(state),
+        'webview_blank': not (iconic or suspended or blocked or has_quill) and has_doc
+                         and all(summary.get(key) == 0 for key in ('edits', 'buttons', 'hyperlinks')),
     }
 
 
@@ -282,15 +338,23 @@ def _approval_buttons(state: dict) -> list[str]:
     return [s for s in buttons if isinstance(s, str)] if isinstance(buttons, list) else []
 
 
+def _modal_buttons(state: dict) -> list[str]:
+    buttons = state.get('modal_buttons')
+    summary = state.get('controls_summary')
+    if buttons is None and isinstance(summary, dict):
+        buttons = summary.get('modal_buttons')
+    return [s for s in buttons if isinstance(s, str)] if isinstance(buttons, list) else []
+
+
 def _state_conversation_id(state: dict) -> str:
     return str(state.get('conversation_id') or _extract_conversation_id(str(state.get('url') or '')))
 
 
 def _selection_may_have_changed(state: dict) -> bool:
-    if state.get('ok') and not state.get('uia_error'):
-        return not state.get('already_selected')
     if 'clicked' in state:
         return bool(state['clicked'])
+    if state.get('ok') and not state.get('uia_error'):
+        return not state.get('already_selected')
     # A timeout or an unreadable reply can follow a successful click.
     return state.get('error') not in (
         *_HELPER_ERRORS, 'no_main_doc', 'mode_button_not_found', 'invalid_mode',
@@ -347,11 +411,15 @@ def _inspect_error(state: dict) -> dict:
 def _composer_error(state: dict, missing: str = 'no_main_doc', *, allow_busy: bool = False) -> dict:
     """Check the composer before changing its mode or sending a prompt."""
     if error := _inspect_error(state):
+        if state.get('modal_blocked'):
+            error.update(modal_blocked=True, modal_buttons=_modal_buttons(state))
         return error
     if state.get('needs_login'):
         code, message = 'needs_login', '请在 Gemini Desktop 中登录 Google 账号。'
     elif state.get('needs_approval'):
         code, message = 'needs_approval', '请在 Gemini Desktop 中处理授权请求。'
+    elif state.get('modal_blocked'):
+        code, message = 'modal_blocked', _MODAL_MESSAGE
     elif state.get('busy') and not allow_busy:
         code, message = 'dock_busy', 'Gemini Desktop 正在生成回复。'
     elif not state.get('ok') or state.get('has_doc') is False:
@@ -368,6 +436,8 @@ def _composer_error(state: dict, missing: str = 'no_main_doc', *, allow_busy: bo
     }
     if error['needs_approval']:
         error['approval_buttons'] = _approval_buttons(state)
+    if code == 'modal_blocked':
+        error.update(modal_blocked=True, modal_buttons=_modal_buttons(state))
     return error
 
 
@@ -378,7 +448,21 @@ def _b64(text: str) -> str:
 def _current_helper_digest() -> str:
     if _HELPER_CS != _DEFAULT_HELPER_CS:
         return hashlib.sha256(_HELPER_CS.encode('utf-8')).hexdigest()[:12]
-    return dock_uia_win32.helper_sources_digest(dock_uia_win32.load_helper_sources(HELPER_CS_FILES))
+    key = []
+    for source in HELPER_CS_FILES:
+        path = Path(os.path.abspath(source))
+        _assert_real_existing_dir(path.parent)
+        st = _assert_not_reparse_regular(path)
+        if st is None:
+            raise FileNotFoundError(str(path))
+        key.append((str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+    return _cached_source_digest(tuple(key))
+
+
+@lru_cache(maxsize=1)
+def _cached_source_digest(key: tuple) -> str:
+    sources = dock_uia_win32.load_helper_sources([Path(entry[0]) for entry in key])
+    return dock_uia_win32.helper_sources_digest(sources)
 
 
 def _ensure_compiled_helper(
@@ -977,19 +1061,20 @@ class GeminiDockDriver:
                                 owner_pid=state['owner_pid'], cloak_path=cloak_path,
                                 max_lease_sec=state['lease_seconds'], token=token, **wd_kwargs,
                             )
-                        except (_UiaHelperUnsafeError, ValueError) as exc:
-                            self._end_primary_cloak(state, allow_missing_state=True)
-                            return {
-                                'ok': False, 'cloaked': False, 'error': 'uia_helper_unsafe',
-                                'message': str(exc), 'watchdog_started': False,
-                            }
                         except Exception as exc:
-                            begin = {**begin, 'watchdog_started': False, 'watchdog_error': str(exc)}
-                        else:
-                            if wd_started is False:
-                                begin = {**begin, 'watchdog_started': False, 'watchdog_error': 'helper_unavailable'}
+                            if isinstance(exc, (_UiaHelperUnsafeError, ValueError)):
+                                failure = {'error': 'uia_helper_unsafe', 'message': str(exc)}
+                            elif isinstance(exc, BusBusy) and _deadline_expired(deadline):
+                                failure = {'error': 'timed_out', 'watchdog_error': str(exc)}
                             else:
-                                begin = {**begin, 'watchdog_started': True}
+                                failure = {'error': 'watchdog_start_failed', 'message': str(exc), 'watchdog_error': str(exc)}
+                        else:
+                            if wd_started:
+                                return {**begin, 'watchdog_started': True}
+                            failure = {'error': 'watchdog_start_failed', 'message': '无法启动隐身看门狗进程。',
+                                       'watchdog_error': 'helper_unavailable'}
+                        self._end_primary_cloak(state, allow_missing_state=True)
+                        return {'ok': False, 'cloaked': False, 'watchdog_started': False, **failure}
                     return begin
         except BaseException:
             self._end_primary_cloak(state, allow_missing_state=True)
@@ -1017,17 +1102,14 @@ class GeminiDockDriver:
                     self._cloak_cond.wait(timeout=rem)
                 else:
                     self._cloak_cond.wait()
-            if (self._cloak_transitioning or (self._primary_cloak_depth > 0 and self._cloak_owner_tid != tid)
-                    or (_deadline_expired(deadline)
-                        and not (self._primary_cloak_depth > 0 and self._cloak_owner_tid == tid))):
+            nested = self._primary_cloak_depth > 0 and self._cloak_owner_tid == tid
+            if self._cloak_transitioning or (not nested and (self._primary_cloak_depth > 0 or _deadline_expired(deadline))):
                 timed_out_waiting = True
+            elif nested:
+                self._primary_cloak_depth += 1
             else:
-                nested = self._primary_cloak_depth > 0 and self._cloak_owner_tid == tid
-                if nested:
-                    self._primary_cloak_depth += 1
-                else:
-                    self._cloak_transitioning = True
-                    self._cloak_owner_tid = tid
+                self._cloak_transitioning = True
+                self._cloak_owner_tid = tid
         if timed_out_waiting:
             yield {'ok': False, 'cloaked': False, 'error': 'timed_out'}
             return
@@ -1058,6 +1140,7 @@ class GeminiDockDriver:
                     state = {
                         'state': 'pending', 'token': secrets.token_hex(16), 'owner_pid': os.getpid(), 'pids': list(pids),
                         'owner_token': _process_token_win32(os.getpid()) or '',
+                        'pid_tokens': {str(p): token for p in pids if (token := _process_token_win32(p))},
                         'hwnd': 0, 'orig_ex_style': -1, 'prev_fg': 0, 'was_iconic': False, 'was_visible': True,
                         'was_topmost': False, 'restore_maximized': False, 'orig_prev_hwnd': 0, 'lease_seconds': lease,
                         'created_at': utc_now(), 'updated_at': utc_now(),
@@ -1159,11 +1242,15 @@ class GeminiDockDriver:
         if timeout <= 0:
             return {'ok': False, 'error': 'timed_out', 'clicked': False}
         state = self._run_helper(*args, timeout=timeout)
+        if args[0] == 'stop_gen' and state.get('modal_blocked'):
+            return state
         if state.get('ok') and not state.get('uia_error'):
             return state
         if deadline is not None and time.monotonic() >= deadline:
             if args[0] in ('set_mode', 'set_model') and not _selection_may_have_changed(state):
                 return {'ok': False, 'error': 'timed_out', 'clicked': False}
+            if args[0] == 'open_conv' and state.get('sidebar_expanded'):
+                return {'ok': False, 'error': 'timed_out', 'sidebar_expanded': True}
             return {'ok': False, 'error': 'timed_out'}
         if state.get('uia_error'):
             return {**state, **_inspect_error(state)}
@@ -1175,39 +1262,32 @@ class GeminiDockDriver:
         result = {
             'ok': False, 'alive': False, 'pid': None, 'launched': False,
             'logged_in': False, 'needs_login': False, 'url': '', 'conversation_id': '',
-            'current_model': '', 'ui_mode': '',
+            'current_model': '', 'ui_mode': '', 'modal_blocked': False, 'modal_buttons': [],
         }
 
-        def cancelled() -> dict:
-            return {**result, 'ok': False, 'cancelled': True, 'error': 'cancelled',
-                    'message': '已取消等待 Gemini Desktop 启动。'}
-
-        def timed_out() -> dict:
-            return {**result, 'error': 'timed_out', 'message': '等待 Gemini Desktop 就绪已超时。'}
-
         if deadline is not None and time.monotonic() >= deadline:
-            return timed_out()
+            return _startup_deadline(result)
         if _is_cancelled(cancel_event):
-            return cancelled()
+            return _startup_cancelled(result)
         if deadline is not None:
             self._recover_stale_cloak_if_present(deadline=deadline)
         else:
             self._recover_stale_cloak_if_present()
         if deadline is not None and time.monotonic() >= deadline:
-            return timed_out()
+            return _startup_deadline(result)
         if _is_cancelled(cancel_event):
-            return cancelled()
+            return _startup_cancelled(result)
         root_pid, pids = self._find_pids_before(deadline)
         if deadline is not None and time.monotonic() >= deadline:
-            return timed_out()
+            return _startup_deadline(result)
         if _is_cancelled(cancel_event):
-            return cancelled()
+            return _startup_cancelled(result)
         if not pids:
             if self._last_pid_lookup_error:
                 return {**result, **self._pid_error()}
             exe = self.discover_gemini_exe()
             if deadline is not None and time.monotonic() >= deadline:
-                return timed_out()
+                return _startup_deadline(result)
             if exe is None:
                 return {**result, 'error': 'gemini_not_found', 'message': _GEMINI_NOT_FOUND}
             try:
@@ -1219,6 +1299,20 @@ class GeminiDockDriver:
                 return {**result, 'error': 'launch_failed', 'message': f'无法启动 Gemini.exe。{exc}'}
             result['launched'] = True
 
+        return self._wait_for_startup(result, root_pid, pids, visible, cancel_event, deadline)
+
+    def _enter_startup_cloak(self, stack: ExitStack, lease: float, deadline: float | None) -> dict:
+        kwargs = {'deadline': deadline} if deadline is not None else {}
+        if lease > self._PRIMARY_CLOAK_WATCHDOG_LEASE_SEC:
+            kwargs['lease_seconds'] = lease
+        with ExitStack() as pending:
+            cloak = pending.enter_context(self.temporary_primary_cloak(**kwargs)) or {}
+            if cloak.get('ok') is not False and cloak.get('cloaked') is not False:
+                stack.enter_context(pending.pop_all())
+            return cloak
+
+    def _wait_for_startup(self, result: dict, root_pid: int | None, pids: list[int], visible: bool,
+                          cancel_event: threading.Event | None, deadline: float | None) -> dict:
         start = time.monotonic()
         wait_deadline = start + self.startup_timeout
         if deadline is not None:
@@ -1237,100 +1331,75 @@ class GeminiDockDriver:
         stalled_since = None
         skipped_fg_wake = False
         reuse_entered = False
+
+        def inspect_window(stack: ExitStack, lease: float) -> dict | None:
+            nonlocal last_state, skipped_fg_wake, reuse_entered, cloaked_for_ready
+            pid_args = [str(p) for p in pids]
+            inspected = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=budget_end)
+            if inspected.get('error') == 'timed_out':
+                return {'error': 'timed_out'}
+            last_state = inspected
+            if last_state.get('error') in _HELPER_ERRORS:
+                return {**result, **last_state}
+            hidden_or_iconic = bool(last_state.get('iconic') or last_state.get('window_visible') is False)
+            if hidden_or_iconic:
+                skipped_fg_wake = False
+            if (not visible and not result['launched'] and not cloaked_for_ready
+                    and _needs_startup_wake(last_state, hidden_or_iconic, skipped_fg_wake)):
+                if _is_cancelled(cancel_event):
+                    return _startup_cancelled(result)
+                if not reuse_entered:
+                    stack.enter_context(self._reuse_primary_pids(root_pid, pids))
+                    reuse_entered = True
+                elif getattr(self._pid_cache, 'entry', None) is not None:
+                    self._pid_cache.entry = (root_pid, tuple(pids))
+                cloak = self._enter_startup_cloak(stack, lease, budget_end)
+                if _deadline_expired(budget_end):
+                    return {'error': 'timed_out'}
+                if cloak.get('ok') is False:
+                    return {**result, **cloak}
+                if cloak.get('cloaked') is False:
+                    skipped_fg_wake = bool(cloak.get('already_foreground'))
+                else:
+                    cloaked_for_ready = True
+                    result['was_cloaked_for_ready'] = True
+                if _is_cancelled(cancel_event):
+                    return _startup_cancelled(result)
+                inspected = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=budget_end)
+                if inspected.get('error') == 'timed_out':
+                    return {'error': 'timed_out'}
+                last_state = inspected
+
+            if _is_cancelled(cancel_event):
+                return _startup_cancelled(result)
+            if last_state.get('error') in _HELPER_ERRORS:
+                return {**result, **last_state}
+            return None
+
         with ExitStack() as stack:
             while (now := time.monotonic()) < wait_deadline:
                 if _is_cancelled(cancel_event):
-                    return cancelled()
+                    return _startup_cancelled(result)
                 if not pids:
                     root_pid, pids = self._find_pids_before(budget_end, fresh=True)
-                    if budget_end is not None and time.monotonic() >= budget_end:
+                    if _deadline_expired(budget_end):
                         break
                     if not pids:
                         if self._last_pid_lookup_error:
                             return {**result, **self._pid_error()}
                         if result['launched'] and time.monotonic() < start + 5.0:
                             if _wait_or_cancel(_remaining(0.3, budget_end), cancel_event):
-                                return cancelled()
+                                return _startup_cancelled(result)
                             continue
                         return {**result, 'alive': False, 'pid': None, 'error': 'process_exited',
                                 'message': 'Gemini Desktop 在启动完成前退出。'}
-                pid_args = [str(p) for p in pids]
-                inspected = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=budget_end)
-                if inspected.get('error') == 'timed_out':
-                    break
-                last_state = inspected
-                if last_state.get('error') in _HELPER_ERRORS:
-                    return {**result, **last_state}
-                hidden_or_iconic = bool(last_state.get('iconic') or last_state.get('window_visible') is False)
-                if hidden_or_iconic:
-                    skipped_fg_wake = False
-                needs_wake = hidden_or_iconic or (last_state.get('has_doc') is False and not skipped_fg_wake)
-                if not result['launched'] and needs_wake and not last_state.get('needs_approval'):
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-                    if not visible and not cloaked_for_ready and not (
-                        not _inspect_error(last_state) and last_state.get('logged_in') and last_state.get('has_quill')
-                    ):
-                        lease = wait_deadline - now + 60.0
-                        if not reuse_entered:
-                            stack.enter_context(self._reuse_primary_pids(root_pid, pids))
-                            reuse_entered = True
-                        elif getattr(self._pid_cache, 'entry', None) is not None:
-                            self._pid_cache.entry = (root_pid, tuple(pids))
-                        cloak_kwargs: dict = {}
-                        if lease > self._PRIMARY_CLOAK_WATCHDOG_LEASE_SEC:
-                            cloak_kwargs['lease_seconds'] = lease
-                        if budget_end is not None:
-                            cloak_kwargs['deadline'] = budget_end
-                        cloak_ctx = self.temporary_primary_cloak(**cloak_kwargs)
-                        cloak = cloak_ctx.__enter__()
-                        if isinstance(cloak, dict) and cloak.get('ok') is False:
-                            cloak_ctx.__exit__(None, None, None)
-                            if budget_end is not None and time.monotonic() >= budget_end:
-                                break
-                            return {**result, **cloak}
-                        if isinstance(cloak, dict) and cloak.get('cloaked') is False:
-                            cloak_ctx.__exit__(None, None, None)
-                            if cloak.get('already_foreground'):
-                                skipped_fg_wake = True
-                        else:
-                            stack.push(cloak_ctx)
-                            cloaked_for_ready = True
-                            result['was_cloaked_for_ready'] = True
-                        if budget_end is not None and time.monotonic() >= budget_end:
-                            break
-                        if _is_cancelled(cancel_event):
-                            return cancelled()
-                        inspected = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=budget_end)
-                        if inspected.get('error') == 'timed_out':
-                            break
-                        last_state = inspected
-
-                if _is_cancelled(cancel_event):
-                    return cancelled()
-                if last_state.get('error') in _HELPER_ERRORS:
-                    return {**result, **last_state}
-                if not _inspect_error(last_state):
-                    raw_url = str(last_state.get('url') or '')
-                    cs = last_state.get('controls_summary') if isinstance(last_state.get('controls_summary'), dict) else {}
-                    result.update(
-                        alive=True, pid=root_pid, url=_redact_diagnostic_url(raw_url),
-                        logged_in=bool(last_state.get('logged_in')), needs_login=bool(last_state.get('needs_login')),
-                        busy=bool(last_state.get('busy')), needs_approval=bool(last_state.get('needs_approval')),
-                        approval_buttons=_approval_buttons(last_state), conversation_id=_state_conversation_id(last_state),
-                        current_model=str(last_state.get('current_model') or ''), ui_mode=str(last_state.get('ui_mode') or ''),
-                    )
-                    if result['needs_login']:
-                        if 'accounts.google.com' in raw_url.lower() or '/signin' in raw_url.lower() or time.monotonic() >= cookie_grace_until:
-                            return {**result, 'ok': True, 'logged_in': False}
-                    elif result['needs_approval']:
-                        return {**result, 'ok': True}
-                    elif result['logged_in'] and cs.get('has_new_chat') and _gemini_shell_path(raw_url):
-                        return {**result, 'ok': True}
-                    elif result['logged_in'] and last_state.get('has_quill') and (
-                        cs.get('has_new_chat') or cs.get('has_ui_mode_toggle') or int(cs.get('buttons') or 0) >= 5
-                    ):
-                        return {**result, 'ok': True}
+                error = inspect_window(stack, wait_deadline - now + 60.0)
+                if error:
+                    if error.get('error') == 'timed_out':
+                        break
+                    return error
+                if ready := _startup_ready(last_state, result, root_pid, cookie_grace_until):
+                    return ready
                 if result.get('was_cloaked_for_ready') and _wake_stalled(last_state):
                     observed = time.monotonic()
                     if stalled_since is None:
@@ -1340,14 +1409,14 @@ class GeminiDockDriver:
                 else:
                     stalled_since = None
                 if _wait_or_cancel(_remaining(0.5, budget_end), cancel_event):
-                    return cancelled()
+                    return _startup_cancelled(result)
                 root_pid, pids = self._find_pids_before(budget_end, fresh=True)
-                if budget_end is not None and time.monotonic() >= budget_end:
+                if _deadline_expired(budget_end):
                     break
                 if not pids and self._last_pid_lookup_error:
                     return {**result, **self._pid_error()}
         if deadline is not None and deadline <= start + self.startup_timeout:
-            return timed_out()
+            return _startup_deadline(result)
         return {**result, 'alive': bool(pids), 'pid': root_pid,
                 **_startup_timeout(last_state, self.startup_timeout, suspended=stalled_since is not None)}
 
@@ -1364,6 +1433,7 @@ class GeminiDockDriver:
                 'logged_in': False,
                 'ui_mode': '',
                 'approval_buttons': [],
+                'modal_blocked': False, 'modal_buttons': [],
                 'needs_login': False,
                 'busy': False,
                 'needs_approval': False,
@@ -1382,12 +1452,13 @@ class GeminiDockDriver:
         for attempt in range(4):
             raw = self._run_helper('inspect', *pid_args, timeout=15.0)
             if raw.get('error') in _HELPER_ERRORS:
-                return {**raw, 'alive': True, 'pid': root_pid, 'has_doc': False, 'ok': False}
+                return {**raw, 'alive': True, 'pid': root_pid, 'has_doc': False, 'ok': False,
+                        'modal_blocked': False, 'modal_buttons': []}
             if attempt == 3 or (not _inspect_error(raw) and (raw.get('has_doc') or raw.get('iconic'))):
                 break
             time.sleep(0.8)
         if error := _inspect_error(raw):
-            return {'alive': True, 'pid': root_pid, 'has_doc': False, **error}
+            return {'alive': True, 'pid': root_pid, 'has_doc': False, 'modal_blocked': False, 'modal_buttons': [], **error}
         raw_url = str(raw.get('url') or '')
         return {
             'alive': True,
@@ -1400,6 +1471,7 @@ class GeminiDockDriver:
             'needs_login': bool(raw.get('needs_login', False)),
             'busy': bool(raw.get('busy', False)),
             'needs_approval': bool(raw.get('needs_approval', False)),
+            'modal_blocked': bool(raw.get('modal_blocked')), 'modal_buttons': _modal_buttons(raw),
             'url': _redact_diagnostic_url(raw_url),
             'conversation_id': str(raw.get('conversation_id') or _extract_conversation_id(raw_url)),
             'current_model': str(raw.get('current_model') or ''),
@@ -1427,6 +1499,7 @@ class GeminiDockDriver:
             'needs_approval': False,
             'ui_mode': '',
             'model_label': '',
+            'modal_blocked': False, 'modal_buttons': [],
             'doc_candidates': [],
             'landmarks': {},
         }
@@ -1460,6 +1533,7 @@ class GeminiDockDriver:
             'logged_in': bool(raw.get('logged_in', False)),
             'needs_login': bool(raw.get('needs_login', False)),
             'needs_approval': bool(raw.get('needs_approval', False)),
+            'modal_blocked': bool(raw.get('modal_blocked')), 'modal_buttons': _modal_buttons(raw),
             'ui_mode': str(raw.get('ui_mode') or ''),
             'model_label': str(raw.get('model_label') or ''),
             'doc_candidates': _sanitize_doc_candidates(raw.get('doc_candidates')),
@@ -1647,10 +1721,15 @@ class GeminiDockDriver:
     ) -> dict:
         # The helper confirms the route. Sidebar links may still be reordering after a send.
         clicked = False
+        sidebar = {}
         for attempt in range(4):
             if _is_cancelled(cancel_event):
-                return {'ok': False, 'cancelled': True, 'error': 'cancelled', **({'clicked': True} if clicked else {})}
+                return {'ok': False, 'cancelled': True, 'error': 'cancelled', **sidebar, **({'clicked': True} if clicked else {})}
             state = self._run_before_deadline('open_conv', _b64(conv_id), *pid_args, timeout=15.0, deadline=deadline)
+            if state.get('sidebar_expanded'):
+                sidebar['sidebar_expanded'] = True
+            if sidebar:
+                state = {**state, **sidebar}
             if state.get('ok'):
                 if not _same_conv_id(_state_conversation_id(state), conv_id):
                     return {**state, 'ok': False, 'error': 'conversation_switch_mismatch'}
@@ -1661,8 +1740,8 @@ class GeminiDockDriver:
             if error not in _RETRYABLE_OPEN_CONV_ERRORS or attempt == 3:
                 return {**state, 'clicked': True} if clicked and not state.get('clicked') else state
             if _wait_or_cancel(_remaining(1.5 if error == 'conversation_not_found' else 0.55, deadline), cancel_event):
-                return {'ok': False, 'cancelled': True, 'error': 'cancelled', **({'clicked': True} if clicked else {})}
-        return {'ok': False, 'error': 'conversation_switch_failed', **({'clicked': True} if clicked else {})}
+                return {'ok': False, 'cancelled': True, 'error': 'cancelled', **sidebar, **({'clicked': True} if clicked else {})}
+        return {'ok': False, 'error': 'conversation_switch_failed', **sidebar, **({'clicked': True} if clicked else {})}
 
     def _select_mode(
         self, pid_args: list[str], mode: str, known_state: dict, *, cancel_event: threading.Event | None = None,
@@ -1730,7 +1809,8 @@ class GeminiDockDriver:
             if pre.get('error') in _HELPER_ERRORS or pre.get('error') == 'timed_out':
                 break
             if not _inspect_error(pre) and (
-                pre.get('needs_login') or pre.get('needs_approval') or pre.get('busy') or pre.get('has_quill')
+                pre.get('needs_login') or pre.get('needs_approval') or pre.get('modal_blocked')
+                or pre.get('busy') or pre.get('has_quill')
             ):
                 break
             if attempt < 4 and _wait_or_cancel(_remaining(0.6, deadline), cancel_event):
@@ -1755,13 +1835,14 @@ class GeminiDockDriver:
         *,
         orig_model: str = '',
         restore_navigation: bool = True,
+        collapse_sidebar: bool = False,
         observed_needs_approval: bool = False,
         cancel_event: threading.Event | None = None,
         deadline: float | None = None,
     ) -> None:
         """Navigate back without interacting with approval cards, then restore composer settings."""
-        with suppress(Exception):
-            known_state: dict = {}
+        known_state: dict = {}
+        try:
             budget = {'deadline': deadline} if deadline is not None else {}
             if restore_navigation:
                 if (_is_cancelled(cancel_event) or observed_needs_approval
@@ -1775,7 +1856,8 @@ class GeminiDockDriver:
                     known_state = self._open_conversation(pid_args, orig_conv_id, cancel_event=cancel_event, **budget)
                 else:
                     known_state = self._new_chat(pid_args, cancel_event=cancel_event, **budget)
-                if any(known_state.get(k) for k in ('input_has_draft', 'needs_approval', 'needs_login')):
+                collapse_sidebar |= bool(known_state.get('sidebar_expanded'))
+                if any(known_state.get(k) for k in ('input_has_draft', 'needs_approval', 'needs_login', 'modal_blocked')):
                     return
                 if (not known_state.get('ok') or known_state.get('uia_error')
                         or (orig_conv_id and not _same_conv_id(_state_conversation_id(known_state), orig_conv_id))):
@@ -1806,6 +1888,13 @@ class GeminiDockDriver:
                         model_state = sel
             if model and not _is_cancelled(cancel_event):
                 self._select_model(pid_args, model, model_state, cancel_event=cancel_event, **budget)
+        except Exception:
+            pass
+        finally:
+            if (collapse_sidebar and not observed_needs_approval and not _is_cancelled(cancel_event)
+                    and not known_state.get('needs_approval') and not known_state.get('modal_blocked')):
+                with suppress(Exception):
+                    self._run_helper('collapse_sidebar', *pid_args, timeout=3.0)
 
     def _inspect_before_borrow(self, pid_args: list[str], *, deadline: float | None = None) -> dict:
         state = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=deadline)
@@ -1854,11 +1943,15 @@ class GeminiDockDriver:
                 needs_login=code == 'needs_login', needs_approval=code == 'needs_approval',
                 approval_buttons=_approval_buttons(state),
             )
+            if state.get('modal_blocked'):
+                result.update(modal_blocked=True, modal_buttons=_modal_buttons(state))
+            if state.get('concurrent_user_input'):
+                result.update(concurrent_user_input=True, input_draft_len=int(state.get('input_draft_len') or 0))
             return result
 
         if _is_cancelled(cancel_event):
             return fail('cancelled')
-        if deadline is not None and time.monotonic() >= deadline:
+        if _deadline_expired(deadline):
             return fail('timed_out')
         if not isinstance(text, str) or not text.strip():
             return fail('empty_message')
@@ -1870,7 +1963,7 @@ class GeminiDockDriver:
             if not target_conv_id:
                 return fail('invalid_conversation_id')
         root_pid, pids = self._find_pids_before(deadline)
-        if deadline is not None and time.monotonic() >= deadline:
+        if _deadline_expired(deadline):
             return fail('timed_out')
         budget = {'deadline': deadline} if deadline is not None else {}
         if not pids:
@@ -1960,16 +2053,17 @@ class GeminiDockDriver:
         orig_model = str(initial.get('current_model') or '')
         result['orig_conversation_id'] = orig_conv_id
         known_state = initial
-        dirty_nav = dirty_mode = dirty_model = dirty_folder = False
+        dirty_nav = dirty_mode = dirty_model = dirty_folder = sidebar_expanded = False
 
         def navigate() -> dict | None:
-            nonlocal dirty_nav, known_state
+            nonlocal dirty_nav, known_state, sidebar_expanded
             if new_conversation and not self._clean_composer(initial):
                 dirty_nav = True
                 known_state = self._new_chat(pid_args, cancel_event=cancel_event, **budget)
             elif not new_conversation and not _same_conv_id(orig_conv_id, target_conv_id):
                 dirty_nav = True
                 known_state = self._open_conversation(pid_args, target_conv_id, cancel_event=cancel_event, **budget)
+                sidebar_expanded = bool(known_state.get('sidebar_expanded'))
             if known_state.get('cancelled') or _is_cancelled(cancel_event):
                 return fail('cancelled')
             if not known_state.get('ok') or known_state.get('uia_error'):
@@ -2022,6 +2116,7 @@ class GeminiDockDriver:
                 pid_args, orig_conv_id, orig_ui_mode if dirty_mode or reset_composer else '',
                 orig_model=orig_model if dirty_model or dirty_mode or reset_composer else '',
                 restore_navigation=restore_navigation, observed_needs_approval=result['needs_approval'],
+                collapse_sidebar=sidebar_expanded,
                 cancel_event=cancel_event, **budget,
             )
 
@@ -2057,7 +2152,7 @@ class GeminiDockDriver:
                 pid_args, target_conv_id, send_text, send_timeout, pre, result, fail, cancel_event, deadline,
             )
         finally:
-            if return_to_original and any((dirty_nav, dirty_mode, dirty_model, dirty_folder)):
+            if return_to_original and any((dirty_nav, dirty_mode, dirty_model, dirty_folder, sidebar_expanded)):
                 restore()
 
     @staticmethod
@@ -2121,6 +2216,8 @@ class GeminiDockDriver:
             result['url'] = _redact_diagnostic_url(str(sent.get('url') or pre.get('url') or ''))
             result['conversation_id'] = _state_conversation_id(sent) or _state_conversation_id(pre) or target_conv_id
         if not sent_ok:
+            if sent.get('concurrent_user_input'):
+                return fail('user_draft_present', sent)
             if deadline is not None and time.monotonic() >= deadline:
                 return fail('timed_out')
             return fail('send_failed', sent)
@@ -2236,7 +2333,12 @@ class GeminiDockDriver:
                           last_reply='', resp_count=0, error='', message='')
 
         def fail(code: str, state: dict | None = None) -> dict:
+            if code == 'cancelled':
+                result['cancelled'] = True
+                state = {'message': '已取消访问对话。'}
             state = state or {}
+            if state.get('modal_blocked'):
+                result.update(modal_blocked=True, modal_buttons=_modal_buttons(state))
             code = str(state.get('error') or code)
             result.update(error=code, message=str(state.get('message') or _default_error_message(code)))
             if not stop:
@@ -2244,20 +2346,16 @@ class GeminiDockDriver:
                               approval_buttons=_approval_buttons(state))
             return result
 
-        def cancelled() -> dict:
-            result['cancelled'] = True
-            return fail('cancelled', {'cancelled': True, 'message': '已取消访问对话。'})
-
         if _is_cancelled(cancel_event):
-            return cancelled()
-        if deadline is not None and time.monotonic() >= deadline:
+            return fail('cancelled')
+        if _deadline_expired(deadline):
             return fail('timed_out')
         if not target:
             return fail('invalid_conversation_id')
         root_pid, pids = self._find_pids_before(deadline)
         if _is_cancelled(cancel_event):
-            return cancelled()
-        if deadline is not None and time.monotonic() >= deadline:
+            return fail('cancelled')
+        if _deadline_expired(deadline):
             return fail('timed_out')
         if not pids:
             return fail('dock_not_running', self._last_pid_lookup_error)
@@ -2265,105 +2363,124 @@ class GeminiDockDriver:
         budget = {'deadline': deadline} if deadline is not None else {}
         with self._reuse_primary_pids(root_pid, pids), self.temporary_primary_cloak(**budget) as cloak:
             if _is_cancelled(cancel_event):
-                return cancelled()
+                return fail('cancelled')
             if cloak and cloak.get('ok') is False:
                 return fail('cloak_failed', cloak)
             initial = self._inspect_before_borrow(pid_args, **budget)
             if _is_cancelled(cancel_event):
-                return cancelled()
-            if initial.get('error') == 'timed_out' or (deadline is not None and time.monotonic() >= deadline):
+                return fail('cancelled')
+            if initial.get('error') == 'timed_out' or _deadline_expired(deadline):
                 return fail('timed_out')
             if error := _inspect_error(initial):
                 return fail(error['error'], error)
             if initial.get('needs_login'):
                 return fail('needs_login', initial)
-            orig_conv_id = _state_conversation_id(initial)
-            orig_ui_mode = str(initial.get('ui_mode') or '')
-            switching = not _same_conv_id(target, orig_conv_id)
-            if switching and initial.get('input_has_draft'):
-                return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
-            if switching and initial.get('needs_approval'):
-                result.update(_other_tab_approval(initial, submitting=False))
-                return result
-            if not initial.get('ok') or not initial.get('has_doc'):
-                return fail('no_main_doc', initial)
-            state = initial
-            switched_away = False
-            try:
-                if switching:
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-                    switched_away = True
-                    state = self._open_conversation(pid_args, target, cancel_event=cancel_event, **budget)
-                    if state.get('cancelled') or _is_cancelled(cancel_event):
-                        return cancelled()
-                    if not state.get('ok') or state.get('uia_error'):
-                        if _nav_failed_without_leaving_origin(
-                            state, orig_conv_id, _OPEN_CONV_NO_CLICK_ERRORS, str(initial.get('url') or ''),
-                        ):
-                            switched_away = False
-                        return fail('conversation_switch_failed', state)
-                result['url'] = _redact_diagnostic_url(str(state.get('url') or ''))
-                if _is_cancelled(cancel_event):
-                    return cancelled()
-                if stop:
-                    state = self._stop_generation(pid_args, target, **budget)
-                    if not state.get('ok') or state.get('uia_error'):
-                        return fail('stop_failed', state)
-                    stopped_id = _state_conversation_id(state)
-                    if stopped_id and not _same_conv_id(stopped_id, target):
-                        return fail('conversation_switch_mismatch', state)
-                    result.update(
-                        ok=True, stopped=bool(state.get('stopped')),
-                        url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
-                    )
-                    return result
+            return self._visit_target(pid_args, initial, target, result, fail, stop=stop,
+                                      return_to_original=return_to_original, cancel_event=cancel_event, deadline=deadline)
 
-                state = self._run_before_deadline('poll', *pid_args, timeout=15.0, deadline=deadline)
+    def _visit_target(self, pid_args: list[str], initial: dict, target: str, result: dict, fail: Callable,
+                      *, stop: bool, return_to_original: bool, cancel_event: threading.Event | None,
+                      deadline: float | None) -> dict:
+        budget = {'deadline': deadline} if deadline is not None else {}
+        orig_conv_id = _state_conversation_id(initial)
+        orig_ui_mode = str(initial.get('ui_mode') or '')
+        switching = not _same_conv_id(target, orig_conv_id)
+        if initial.get('modal_blocked') and (switching or not stop):
+            return fail('modal_blocked', initial)
+        if switching and initial.get('input_has_draft'):
+            return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
+        if switching and initial.get('needs_approval'):
+            result.update(_other_tab_approval(initial, submitting=False))
+            return result
+        if not initial.get('ok') or not initial.get('has_doc'):
+            return fail('no_main_doc', initial)
+        state = initial
+        switched_away = sidebar_expanded = False
+        try:
+            if switching:
                 if _is_cancelled(cancel_event):
-                    return cancelled()
-                if state.get('error') == 'timed_out':
-                    return fail('timed_out')
-                if error := _inspect_error(state):
-                    return fail(error['error'], error)
-                if (switching and _same_conv_id(_state_conversation_id(state), target)
-                        and not int(state.get('resp_count') or 0) and not state.get('busy')
-                        and not state.get('needs_approval') and not state.get('needs_login')):
-                    if _wait_or_cancel(_remaining(0.35, deadline), cancel_event):
-                        return cancelled()
-                    state = self._run_before_deadline('poll', *pid_args, timeout=15.0, deadline=deadline)
-                    if _is_cancelled(cancel_event):
-                        return cancelled()
-                    if state.get('error') == 'timed_out':
-                        return fail('timed_out')
-                if error := _inspect_error(state):
-                    return fail(error['error'], error)
-                if not state.get('ok') or state.get('has_doc') is False:
-                    return fail('poll_failed', state)
-                current_id = _state_conversation_id(state)
-                if not _same_conv_id(current_id, target):
-                    if state.get('needs_approval'):
-                        result.update(_other_tab_approval(state, submitting=False))
-                        return result
-                    return fail('conversation_switch_mismatch', state)
-                result.update(
-                    ok=True, busy=state.get('busy'), needs_login=bool(state.get('needs_login')),
-                    needs_approval=bool(state.get('needs_approval')), approval_buttons=_approval_buttons(state),
-                    last_reply=str(state.get('last_reply') or ''), resp_count=int(state.get('resp_count') or 0),
-                    has_response_actions=bool(state.get('has_response_actions')),
-                    response_truncated=bool(state.get('response_truncated')),
-                    response_action_count=state.get('response_action_count'),
-                    url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
+                    return fail('cancelled')
+                switched_away = True
+                state = self._open_conversation(pid_args, target, cancel_event=cancel_event, **budget)
+                sidebar_expanded = bool(state.get('sidebar_expanded'))
+                if state.get('cancelled') or _is_cancelled(cancel_event):
+                    return fail('cancelled')
+                if not state.get('ok') or state.get('uia_error'):
+                    if _nav_failed_without_leaving_origin(
+                        state, orig_conv_id, _OPEN_CONV_NO_CLICK_ERRORS, str(initial.get('url') or ''),
+                    ):
+                        switched_away = False
+                    return fail('conversation_switch_failed', state)
+            result['url'] = _redact_diagnostic_url(str(state.get('url') or ''))
+            if _is_cancelled(cancel_event):
+                return fail('cancelled')
+            if stop:
+                state = self._stop_generation(pid_args, target, **budget)
+                return self._stopped_result(state, target, result, fail)
+
+            state = self._poll_visited_conversation(pid_args, target, switching, cancel_event, deadline)
+            if state.get('cancelled') or _is_cancelled(cancel_event):
+                return fail('cancelled')
+            return self._visited_result(state, target, result, fail)
+        finally:
+            if return_to_original and (switched_away or sidebar_expanded):
+                reset_composer = switched_away and not orig_conv_id
+                self._restore_after_borrow(
+                    pid_args, orig_conv_id, orig_ui_mode if reset_composer else '',
+                    orig_model=str(initial.get('current_model') or '') if reset_composer else '',
+                    restore_navigation=switched_away, collapse_sidebar=sidebar_expanded,
+                    observed_needs_approval=bool(state.get('needs_approval')),
+                    cancel_event=cancel_event,
+                    **budget,
                 )
+
+    @staticmethod
+    def _stopped_result(state: dict, target: str, result: dict, fail: Callable) -> dict:
+        if not state.get('ok') or state.get('uia_error'):
+            return fail('stop_failed', state)
+        stopped_id = _state_conversation_id(state)
+        if stopped_id and not _same_conv_id(stopped_id, target):
+            return fail('conversation_switch_mismatch', state)
+        result.update(
+            ok=True, stopped=bool(state.get('stopped')),
+            url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
+        )
+        return result
+
+    def _poll_visited_conversation(self, pid_args: list[str], target: str, switching: bool,
+                                   cancel_event: threading.Event | None, deadline: float | None) -> dict:
+        state = self._run_before_deadline('poll', *pid_args, timeout=15.0, deadline=deadline)
+        if (switching and not _inspect_error(state) and _same_conv_id(_state_conversation_id(state), target)
+                and not int(state.get('resp_count') or 0) and not state.get('busy')
+                and not state.get('needs_approval') and not state.get('needs_login') and not state.get('modal_blocked')):
+            if _wait_or_cancel(_remaining(0.35, deadline), cancel_event):
+                return {'cancelled': True}
+            state = self._run_before_deadline('poll', *pid_args, timeout=15.0, deadline=deadline)
+        return state
+
+    @staticmethod
+    def _visited_result(state: dict, target: str, result: dict, fail: Callable) -> dict:
+        if state.get('error') == 'timed_out':
+            return fail('timed_out')
+        if state.get('modal_blocked'):
+            return fail('modal_blocked', state)
+        if error := _inspect_error(state):
+            return fail(error['error'], error)
+        if not state.get('ok') or state.get('has_doc') is False:
+            return fail('poll_failed', state)
+        current_id = _state_conversation_id(state)
+        if not _same_conv_id(current_id, target):
+            if state.get('needs_approval'):
+                result.update(_other_tab_approval(state, submitting=False))
                 return result
-            finally:
-                if return_to_original and switched_away:
-                    self._restore_after_borrow(
-                        pid_args,
-                        orig_conv_id,
-                        orig_ui_mode if not orig_conv_id else '',
-                        orig_model=str(initial.get('current_model') or '') if not orig_conv_id else '',
-                        observed_needs_approval=bool(state.get('needs_approval')),
-                        cancel_event=cancel_event,
-                        **budget,
-                    )
+            return fail('conversation_switch_mismatch', state)
+        result.update(
+            ok=True, busy=state.get('busy'), needs_login=bool(state.get('needs_login')),
+            needs_approval=bool(state.get('needs_approval')), approval_buttons=_approval_buttons(state),
+            last_reply=str(state.get('last_reply') or ''), resp_count=int(state.get('resp_count') or 0),
+            has_response_actions=bool(state.get('has_response_actions')),
+            response_truncated=bool(state.get('response_truncated')),
+            response_action_count=state.get('response_action_count'),
+            url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
+        )
+        return result

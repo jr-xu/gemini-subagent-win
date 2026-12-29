@@ -302,6 +302,89 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                     navigate.assert_called_once()
                     self.assertIs(restore.called, restore_expected)
 
+    def test_modal_state_blocks_startup_and_submit_without_waking(self):
+        summary = dict(edits=0, buttons=2, hyperlinks=0, modal_blocked=True)
+        state = self._doc('target01', has_quill=False, modal_blocked=True, window_visible=False,
+                          modal_buttons=['取消生成', None, '继续'], controls_summary=summary)
+        with (mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+              mock.patch.object(self.drv, '_run_helper', return_value=state) as run,
+              mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})) as cloak):
+            ready = self.drv.ensure_running()
+            self.assertEqual(run.call_count, 1)
+            cloak.assert_not_called()
+            self.assertFalse(ready['ok'])
+            self.assertEqual(ready['error'], 'modal_blocked')
+            self.assertFalse(uia_mod._wake_stalled(state))
+            timeout = uia_mod._startup_timeout(state, 10, suspended=True)
+            self.assertNotIn('挂起', timeout['message'])
+            self.assertFalse(timeout['webview_blank'])
+            self.assertTrue(uia_mod._startup_timeout(
+                dict(has_doc=True, controls_summary=dict(edits=0, buttons=0, hyperlinks=0)), 10)['webview_blank'])
+            inspect = self.drv.inspect_state()
+            self.assertEqual(inspect['controls_summary'], summary)
+            submitted = self.drv.fast_submit_task('test')
+            self.assertEqual(submitted['error'], 'modal_blocked')
+            for res in (inspect, self.drv.diagnose_uia(), submitted, timeout, ready):
+                self.assertTrue(res['modal_blocked'])
+                self.assertEqual(res['modal_buttons'], ['取消生成', '继续'])
+        with mock.patch.object(self.drv, '_find_primary_pids', return_value=(None, [])):
+            for res in (self.drv.inspect_state(), self.drv.diagnose_uia()):
+                self.assertFalse(res['modal_blocked'])
+                self.assertEqual(res['modal_buttons'], [])
+
+    def test_stop_pending_keeps_modal_diagnostics_at_deadline(self):
+        for error in ('cancel_confirm_pending', 'modal_blocked'):
+            state = dict(ok=False, stopped=False, modal_blocked=True, modal_buttons=['Stop', 'Cancel'], error=error)
+            with (mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+                  mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+                  mock.patch.object(self.drv, '_inspect_before_borrow', return_value=self._doc('target01', modal_blocked=True)),
+                  mock.patch.object(self.drv, '_run_helper', return_value=state)):
+                result = self.drv.stop_conversation('target01')
+                for key, value in state.items():
+                    self.assertEqual(result[key], value)
+                with mock.patch.object(uia_mod.time, 'monotonic', side_effect=[9.0, 10.0]):
+                    self.assertEqual(self.drv._run_before_deadline('stop_gen', timeout=3, deadline=10), state)
+
+    def test_sidebar_expansion_survives_retries_and_failed_navigation(self):
+        missing = dict(ok=False, error='conversation_not_found')
+        expanded = dict(missing, sidebar_expanded=True)
+        with (mock.patch.object(uia_mod, '_wait_or_cancel', return_value=False),
+              mock.patch.object(self.drv, '_run_helper', side_effect=[expanded, self._doc('target01')])):
+            self.assertTrue(self.drv._open_conversation(['42'], 'target01')['sidebar_expanded'])
+        with (mock.patch.object(uia_mod.time, 'monotonic', side_effect=[9.0, 10.0]),
+              mock.patch.object(self.drv, '_run_helper', return_value=expanded)):
+            timeout = self.drv._open_conversation(['42'], 'target01', deadline=10)
+            self.assertTrue(timeout['sidebar_expanded'])
+            self.assertEqual(timeout['error'], 'timed_out')
+        self.enterContext(mock.patch.object(uia_mod, '_wait_or_cancel', return_value=False))
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
+        self.enterContext(mock.patch.object(self.drv, '_inspect_before_borrow', return_value=self._doc('origin01')))
+        for submit in (False, True):
+            with mock.patch.object(self.drv, '_run_helper', side_effect=[expanded, missing, missing, missing, {}]) as run:
+                if submit:
+                    res = self.drv.fast_submit_task('test', new_conversation=False, conversation_id='target01')
+                else:
+                    res = self.drv.inspect_conversation('target01')
+                self.assertEqual(res['error'], 'conversation_not_found')
+                self.assertEqual([c.args[0] for c in run.call_args_list], ['open_conv'] * 4 + ['collapse_sidebar'])
+
+    def test_sidebar_cleanup_after_restoring_settings_skips_approval_and_cancellation(self):
+        with mock.patch.object(self.drv, '_run_helper', side_effect=[
+            self._doc('origin01', ui_mode='task'), self._doc('origin01', ui_mode='chat'),
+            self._doc('origin01', current_model='auto'), {},
+        ]) as run:
+            self.drv._restore_after_borrow(['42'], 'origin01', 'chat', orig_model='auto', collapse_sidebar=True)
+            self.assertEqual([c.args[0] for c in run.call_args_list],
+                             ['open_conv', 'set_mode', 'set_model', 'collapse_sidebar'])
+            self.assertLessEqual(run.call_args.kwargs['timeout'], 3.0)
+            run.reset_mock()
+            cancel = threading.Event()
+            cancel.set()
+            for kwargs in ({'cancel_event': cancel}, {'observed_needs_approval': True}):
+                self.drv._restore_after_borrow(['42'], '', '', restore_navigation=False, collapse_sidebar=True, **kwargs)
+            run.assert_not_called()
+
     def test_stalled_wake_uses_elapsed_time_and_sanitized_diagnostics(self):
         minimized = dict(ok=True, iconic=True, has_doc=False)
         empty = dict(edits=0, hyperlinks=0, has_account=False, has_new_chat=False)
@@ -680,12 +763,14 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         path = self.state / 'primary_cloak.json'
         with (
             mock.patch.object(prim, '_find_primary_pids', return_value=(42, [42])),
-            mock.patch.object(prim, '_spawn_cloak_watchdog'),
+            mock.patch.object(uia_mod, '_process_token_win32', return_value='filetime:0000000000001234'),
+            mock.patch.object(prim, '_spawn_cloak_watchdog', return_value=True),
             mock.patch.object(prim, '_run_helper', side_effect=[begin, {'ok': True, 'restored': True}]) as helper,
             mock.patch.object(uia_mod, '_uncloak_hwnd_win32_fallback') as fallback,
         ):
             with prim.temporary_primary_cloak():
                 saved = cfg_mod.load_json(path)
+                self.assertEqual(saved['pid_tokens'], {'42': 'filetime:0000000000001234'})
                 self.assertEqual({key: saved[key] for key in placement}, placement)
             fallback.assert_not_called()
         end = helper.call_args.args
@@ -1197,6 +1282,8 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             original = self._doc(ui_mode=mode, current_model='auto')
             for failure, expired, dirty in (
                 ({'error': 'uia_timeout', 'clicked': True}, False, True),
+                ({'error': 'uia_timeout', 'clicked': False}, True, False),
+                ({'error': cmd[4:] + '_select_failed', 'clicked': False}, False, False),
                 ({'error': 'uia_timeout'}, True, True),
                 ({'error': 'timed_out'}, False, True),
                 ({'error': 'uia_invalid_json'}, False, True),
@@ -1227,7 +1314,8 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                     if dirty:
                         restore.assert_called_once_with(
                             ['42'], '', 'chat' if cmd == 'set_mode' else '', orig_model='auto',
-                            restore_navigation=False, observed_needs_approval=False, cancel_event=None, deadline=10.0,
+                            restore_navigation=False, collapse_sidebar=False, observed_needs_approval=False,
+                            cancel_event=None, deadline=10.0,
                         )
                     else:
                         restore.assert_not_called()
