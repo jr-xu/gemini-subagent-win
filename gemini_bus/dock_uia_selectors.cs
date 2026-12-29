@@ -788,19 +788,15 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool IsApprovalButton(string name, string cls, string aid, out bool highConf) {
-        highConf = MatchesAnyExact(name, HIGH_CONF_APPROVAL_NAMES);
-        if (MatchesAnyExact(name, APPROVAL_NAMES)) return true;
-        return MatchesAnySub(cls, APPROVAL_BUTTON_MARKERS) || MatchesAnySub(aid, APPROVAL_BUTTON_MARKERS);
+        bool hasMarker = MatchesAnySub(cls, APPROVAL_BUTTON_MARKERS) || MatchesAnySub(aid, APPROVAL_BUTTON_MARKERS);
+        highConf = hasMarker || MatchesAnyExact(name, HIGH_CONF_APPROVAL_NAMES);
+        return hasMarker || MatchesAnyExact(name, APPROVAL_NAMES);
     }
 
     static bool IsDenyButton(string name, string cls, string aid, out bool isStrong) {
-        isStrong = MatchesAnyExact(name, STRONG_DENY_NAMES);
-        if (MatchesAnyExact(name, DENY_NAMES)) return true;
-        if (MatchesAnySub(cls, DENY_BUTTON_MARKERS) || MatchesAnySub(aid, DENY_BUTTON_MARKERS)) {
-            isStrong = true;
-            return true;
-        }
-        return false;
+        bool hasMarker = MatchesAnySub(cls, DENY_BUTTON_MARKERS) || MatchesAnySub(aid, DENY_BUTTON_MARKERS);
+        isStrong = hasMarker || MatchesAnyExact(name, STRONG_DENY_NAMES);
+        return hasMarker || MatchesAnyExact(name, DENY_NAMES);
     }
 
     static bool IsMainInput(string name, string cls) {

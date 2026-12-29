@@ -542,7 +542,7 @@ partial class GeminiDockUiaHelper {
                                     && !IsInsideMessageContent(el, cand.Doc)) hasLoginBtn = true;
                             bool highConf;
                             if (enabled && IsApprovalButton(name, cls, aid, out highConf)) {
-                                if ((!offscreen || (highConf && HasNonEmptyBounds(el)))
+                                if ((!offscreen || HasNonEmptyBounds(el))
                                         && !IsInsideProseOrSidebar(el, cand.Doc)) {
                                     approvalEls.Add(el);
                                     approvalNames.Add(string.IsNullOrEmpty(name) ? aid : name);
@@ -550,7 +550,8 @@ partial class GeminiDockUiaHelper {
                                 }
                             }
                             bool isStrongDeny;
-                            if (enabled && !offscreen && IsDenyButton(name, cls, aid, out isStrongDeny)
+                            if (enabled && IsDenyButton(name, cls, aid, out isStrongDeny)
+                                    && (!offscreen || HasNonEmptyBounds(el))
                                     && !IsInsideProseOrSidebar(el, cand.Doc)) {
                                 if (isStrongDeny) strongDenyEls.Add(el);
                                 else weakDenyEls.Add(el);
@@ -648,7 +649,7 @@ partial class GeminiDockUiaHelper {
         outObj["has_doc"] = true;
         outObj["busy"] = busy;
         outObj["needs_approval"] = needsApproval;
-        outObj["approval_buttons"] = approvalNames;
+        outObj["approval_buttons"] = needsApproval ? approvalNames : new List<string>();
         outObj["has_input"] = hasInput;
         outObj["input_has_draft"] = inputDraftLen > 0;
         outObj["input_draft_len"] = inputDraftLen;
@@ -669,7 +670,7 @@ partial class GeminiDockUiaHelper {
             { "ui_mode", uiMode },
             { "current_model", currentModel },
             { "has_account", hasAccount },
-            { "approval_buttons", approvalNames }
+            { "approval_buttons", outObj["approval_buttons"] }
         };
 
         return outObj;
@@ -886,7 +887,7 @@ partial class GeminiDockUiaHelper {
                                     && !IsInsideMessageContent(el, cand.Doc)) hasLoginBtn = true;
                             bool highConf;
                             if (enabled && IsApprovalButton(name, cls, aid, out highConf)) {
-                                if ((!offscreen || (highConf && HasNonEmptyBounds(el)))
+                                if ((!offscreen || HasNonEmptyBounds(el))
                                         && !IsInsideProseOrSidebar(el, cand.Doc)) {
                                     approvalEls.Add(el);
                                     if (highConf) highConfApprovalEls.Add(el);
@@ -895,7 +896,8 @@ partial class GeminiDockUiaHelper {
                                 }
                             }
                             bool isStrongDeny;
-                            if (enabled && !offscreen && IsDenyButton(name, cls, aid, out isStrongDeny)
+                            if (enabled && IsDenyButton(name, cls, aid, out isStrongDeny)
+                                    && (!offscreen || HasNonEmptyBounds(el))
                                     && !IsInsideProseOrSidebar(el, cand.Doc)) {
                                 if (isStrongDeny) strongDenyEls.Add(el);
                                 else weakDenyEls.Add(el);
@@ -1475,26 +1477,28 @@ partial class GeminiDockUiaHelper {
         string before = TryValue(cand.Doc);
         bool alreadyBare = IsBareAppUrl(before);
         if (RefuseNavigationWithDraft(cand.Doc, res)) return res;
-        bool invoked = InvokeEl(target);
+        bool invokeAttempted;
+        bool invoked = InvokeElDetailed(target, out invokeAttempted);
+        bool clicked = invoked || invokeAttempted;
         var sw = Stopwatch.StartNew();
         string url = TryValue(cand.Doc);
-        while (invoked && sw.ElapsedMilliseconds < 1500 && !IsCommandTimedOut()) {
+        while (clicked && sw.ElapsedMilliseconds < 1500 && !IsCommandTimedOut()) {
             if (IsBareAppUrl(url) && (!alreadyBare || sw.ElapsedMilliseconds >= 450)) break;
             SleepGuardingCloak(150);
             url = TryValue(cand.Doc);
         }
-        if (invoked && IsBareAppUrl(url)) return InspectDoc(cand, false);
-        if (IsCommandTimedOut()) return CommandTimedOutResult("新建对话导航超时。");
-        res["ok"] = false;
-        res["url"] = url;
-        res["conversation_id"] = ExtractConvId(url);
-        if (!invoked) {
-            res["error"] = "new_chat_invoke_failed";
-            res["message"] = "无法点击新建对话按钮。";
+        if (IsCommandTimedOut()) {
+            res = CommandTimedOutResult("新建对话导航超时。");
+        } else if (clicked && IsBareAppUrl(url)) {
+            res = InspectDoc(cand, false);
         } else {
-            res["error"] = "new_chat_not_navigated";
-            res["message"] = "未能切换到新对话。";
+            res["ok"] = false;
+            res["url"] = url;
+            res["conversation_id"] = ExtractConvId(url);
+            res["error"] = clicked ? "new_chat_not_navigated" : "new_chat_invoke_failed";
+            res["message"] = clicked ? "未能切换到新对话。" : "无法点击新建对话按钮。";
         }
+        if (!(bool)res["ok"]) res["clicked"] = clicked;
         return res;
     }
 
@@ -1610,10 +1614,12 @@ partial class GeminiDockUiaHelper {
         } catch {}
         if (IsCommandTimedOut()) return CommandTimedOutResult("切换对话超时。");
         if (RefuseNavigationWithDraft(cand.Doc, res)) return res;
-        bool invoked = InvokeEl(target);
+        bool invokeAttempted;
+        bool invoked = InvokeElDetailed(target, out invokeAttempted);
+        bool clicked = invoked || invokeAttempted;
         var sw = Stopwatch.StartNew();
         string urlAfter = TryValue(cand.Doc);
-        while (invoked && sw.ElapsedMilliseconds < 2500 && !IsCommandTimedOut()) {
+        while (clicked && sw.ElapsedMilliseconds < 2500 && !IsCommandTimedOut()) {
             if (string.Equals(ExtractConvId(urlAfter), targetId, StringComparison.OrdinalIgnoreCase)
                     && (HasMainInputLight(cand.Doc) || FindInputEdit(cand.Doc) != null || HasEnabledStopButton(cand.Doc))) {
                 break;
@@ -1621,20 +1627,18 @@ partial class GeminiDockUiaHelper {
             SleepGuardingCloak(150);
             urlAfter = TryValue(cand.Doc);
         }
-        if (invoked && string.Equals(ExtractConvId(urlAfter), targetId, StringComparison.OrdinalIgnoreCase)) {
-            return InspectDoc(cand, false);
-        }
-        if (IsCommandTimedOut()) return CommandTimedOutResult("切换对话导航超时。");
-        res["ok"] = false;
-        res["url"] = urlAfter;
-        res["conversation_id"] = ExtractConvId(urlAfter);
-        if (!invoked) {
-            res["error"] = "open_conversation_invoke_failed";
-            res["message"] = "无法打开对话 " + targetId;
+        if (IsCommandTimedOut()) {
+            res = CommandTimedOutResult("切换对话导航超时。");
+        } else if (clicked && string.Equals(ExtractConvId(urlAfter), targetId, StringComparison.OrdinalIgnoreCase)) {
+            res = InspectDoc(cand, false);
         } else {
-            res["error"] = "open_conversation_not_navigated";
-            res["message"] = "未能切换到对话 " + targetId + "。";
+            res["ok"] = false;
+            res["url"] = urlAfter;
+            res["conversation_id"] = ExtractConvId(urlAfter);
+            res["error"] = clicked ? "open_conversation_not_navigated" : "open_conversation_invoke_failed";
+            res["message"] = clicked ? "未能切换到对话 " + targetId + "。" : "无法打开对话 " + targetId;
         }
+        if (!(bool)res["ok"]) res["clicked"] = clicked;
         return res;
     }
 
