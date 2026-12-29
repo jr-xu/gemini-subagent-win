@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import sqlite3
 import stat
 import threading
@@ -155,7 +156,7 @@ class BusWorker:
         return self._norm_path_key(ch) == self._norm_path_key(_config_mod.CENTRAL_BUS_DIR)
 
     def _is_project_channel(self, ch: Path) -> bool:
-        return ch.name == CHANNEL_SUBDIR and not self._is_central_channel(ch)
+        return ch.name.casefold() == CHANNEL_SUBDIR.casefold() and not self._is_central_channel(ch)
 
     def _ensure_private_dirs_acl(self) -> None:
         for directory in (_config_mod.STATE_DIR, _config_mod.CENTRAL_BUS_DIR):
@@ -671,8 +672,16 @@ class BusWorker:
 
     def run_forever(self) -> None:
         """Run as the single-instance foreground daemon (holds worker.lock)."""
+        def request_stop(signum, frame):
+            self._stop_event.set()
+
         start_wall_ns = time.time_ns()
+        previous_handlers = {}
         try:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, getattr(signal, 'SIGBREAK', None)):
+                    if sig is not None:
+                        previous_handlers[sig] = signal.signal(sig, request_stop)
             with single_instance_lock(retry_timeout=0.5):
                 self._ensure_private_dirs_acl()
                 self._discard_stale_stop(start_wall_ns)
@@ -693,6 +702,8 @@ class BusWorker:
                             safe_unlink_real_file(STOP_FILE, expected_dir=_config_mod.STATE_DIR)
                         safe_unlink_real_file(PID_FILE, expected_dir=_config_mod.STATE_DIR)
         finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
             if not self._has_live_threads():
                 self.db.close()
 
@@ -1430,6 +1441,7 @@ class BusWorker:
             pending = self.db.by_status('pending')
             self._has_pending_hint = bool(pending)
         launched = False
+        blocked_workspaces: list[str] = []
         now_utc = dt.datetime.now(dt.timezone.utc)
         for row in pending:
             tid = row['id']
@@ -1450,15 +1462,22 @@ class BusWorker:
             if (now_utc - created).total_seconds() > queue_ttl:
                 self._cancel_pending(tid, 'queue_ttl_expired', '任务排队超时，已自动取消。')
                 continue
+            if self.is_stopping():
+                break
             with self._lock:
-                if self.is_stopping():
+                if self._stop_event.is_set():
                     break
-                if len(self._active) >= self.cfg['max_workers']:
-                    continue
-                if any(workspaces_conflict(row['workspace_key'], info['workspace_key']) for info in self._active.values()):
+                key = row['workspace_key']
+                if (
+                    len(self._active) >= self.cfg['max_workers']
+                    or any(workspaces_conflict(key, info['workspace_key']) for info in self._active.values())
+                    or any(workspaces_conflict(key, blocked) for blocked in blocked_workspaces)
+                ):
+                    # A waiting parent must also block newer tasks in its other children.
+                    blocked_workspaces.append(key)
                     continue
                 # The previous owner may have quarantined this workspace before leaving _active.
-                quarantined = self._find_quarantine(row['workspace_key'])
+                quarantined = self._find_quarantine(key)
                 if quarantined is None:
                     if self._start_pending_locked(row):
                         launched = True

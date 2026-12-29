@@ -401,7 +401,7 @@ def _resolve_cwd_safe(cwd: Path) -> Path | None:
 
 def _is_inside_cwd(path: Path, cwd_real: Path | None) -> bool:
     if cwd_real is None:
-        return False
+        return True
     try:
         raw = str(path)
         if _is_unsafe_reparse_target(raw):
@@ -554,6 +554,9 @@ def build_argv(
     registry_path: list[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     cwd = Path(row['cwd'])
+    cwd_real = _resolve_cwd_safe(cwd)
+    if cwd_real is None:
+        raise ValueError(f'无法安全解析工作目录: {cwd}')
     extra_env = json.loads(row.get('env_json') or '{}')
     env = build_host_env(cwd, extra_env, registry_path=registry_path)
     if row['kind'] == 'cmd' and row.get('shell') == 'cmd':
@@ -561,7 +564,6 @@ def build_argv(
         comspec = str(_config_mod._windows_dir() / 'System32' / 'cmd.exe')
         return [comspec, '/d', '/c', row['cmd']], env
 
-    cwd_real = _resolve_cwd_safe(cwd)
     trusted_dirs = _trusted_search_dirs(cwd_real, registry_path)
     if row['kind'] == 'cmd':
         exe = _resolve_trusted_pwsh(trusted_dirs, cwd_real)
