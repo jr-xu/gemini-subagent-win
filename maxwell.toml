@@ -4,6 +4,7 @@ allowed_md = [
     "AGENTS.md",
     "README.md",
     "doc/*.md",
+    "skills/*/SKILL.md",
 ]
 check_links = true
 check_local_paths = true
