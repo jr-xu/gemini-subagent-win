@@ -44,6 +44,7 @@ partial class GeminiDockUiaHelper {
     const uint WAIT_TIMEOUT = 258;
     const int ERROR_ACCESS_DENIED = 5;
     const int ERROR_LOCK_VIOLATION = 33;
+    const int ERROR_INVALID_PARAMETER = 87;
     const int ERROR_INVALID_WINDOW_HANDLE = 1400;
     const uint LOCKFILE_FAIL_IMMEDIATELY = 0x00000001;
     const uint LOCKFILE_EXCLUSIVE_LOCK = 0x00000002;
@@ -562,7 +563,15 @@ partial class GeminiDockUiaHelper {
         byte bAlpha;
         SetLastError(0);
         if (!GetLayeredWindowAttributes(hWnd, out crKey, out bAlpha, out dwFlags)) {
-            winError = Marshal.GetLastWin32Error();
+            int err = Marshal.GetLastWin32Error();
+            if ((err == ERROR_INVALID_PARAMETER || err == 0)
+                    && (exStyle & PRIMARY_CLOAK_EX_MASK) != PRIMARY_CLOAK_EX_MASK
+                    && IsWindow(hWnd)) {
+                winError = 0;
+                alpha = 255;
+                return true;
+            }
+            winError = err;
             return false;
         }
         alpha = (dwFlags & LWA_ALPHA) != 0 ? (int)bAlpha : 255;
@@ -963,6 +972,10 @@ partial class GeminiDockUiaHelper {
             if (wake) {
                 // Chromium can stay suspended even when the window no longer reports as iconic.
                 RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+                IntPtr fgAfterWake = GetForegroundWindow();
+                if (fgAfterWake != IntPtr.Zero && pids.Contains(GetWindowPid(fgAfterWake))) {
+                    GuardCloakAfterAction(hwnd, prevFg, pids);
+                }
                 res["iconic"] = IsIconic(hwnd);
             }
             res["ok"] = true;

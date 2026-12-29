@@ -10,6 +10,7 @@ using System.Windows.Automation;
 
 partial class GeminiDockUiaHelper {
     const int MAX_RESPONSE_CHARS = 2000000;
+    const int MAX_SEND_STDIN_CHARS = 2000000;
 
     static Stopwatch _cmdSw = null;
     static long _cmdBudgetMs = 0;
@@ -51,6 +52,23 @@ partial class GeminiDockUiaHelper {
         if (long.TryParse(arg.Substring(prefix.Length), out parsed) && parsed > 0) {
             budgetMs = Math.Min(3600000L, parsed);
         }
+        return true;
+    }
+
+    static bool TryReadBoundedStdin(int maxChars, out string payload) {
+        payload = "";
+        var sb = new StringBuilder();
+        var buf = new char[4096];
+        int remaining = maxChars + 1;
+        while (remaining > 0) {
+            int toRead = Math.Min(buf.Length, remaining);
+            int n = Console.In.Read(buf, 0, toRead);
+            if (n <= 0) break;
+            sb.Append(buf, 0, n);
+            remaining -= n;
+        }
+        if (sb.Length > maxChars) return false;
+        payload = sb.ToString();
         return true;
     }
 
@@ -410,10 +428,11 @@ partial class GeminiDockUiaHelper {
 
     static void SetModalState(Dictionary<string, object> result, AutomationElement doc, IntPtr hwnd,
             bool hasInput, int editCount) {
-        if ((bool)result["iconic"] || hasInput || editCount != 0
-                || (bool)result["needs_login"] || (bool)result["needs_approval"]) return;
+        if ((bool)result["iconic"] || (bool)result["needs_login"] || (bool)result["needs_approval"]) return;
         List<string> buttons;
-        bool blocked = DetectBlockingModal(doc, hwnd, out buttons);
+        bool blocked = DetectBlockingModal(doc, hwnd, out buttons,
+            allowHeuristic: !hasInput && editCount == 0,
+            scanGenericContainers: !hasInput);
         result["modal_blocked"] = blocked;
         result["modal_buttons"] = buttons;
         ((Dictionary<string, object>)result["controls_summary"])["modal_blocked"] = blocked;
@@ -615,7 +634,7 @@ partial class GeminiDockUiaHelper {
                         inputDraftLen = 0;
                     } else {
                         string rawDraft = CachedValue(bestInput);
-                        if (bestInputQuill && string.IsNullOrEmpty(rawDraft)) {
+                        if (string.IsNullOrEmpty(rawDraft)) {
                             string draftErr;
                             if (!TryReadText(bestInput, 256, out rawDraft, out draftErr))
                                 return InspectionFailed(outObj, draftErr);
@@ -1537,6 +1556,7 @@ partial class GeminiDockUiaHelper {
             res["message"] = "Gemini 主窗口尚未就绪。";
             return res;
         }
+        bool sidebarExpanded = false;
         AutomationElement target = null;
         int bestScore = 0;
         for (int attempt = 0; attempt < 2 && target == null && !IsCommandTimedOut(); attempt++) {
@@ -1569,9 +1589,13 @@ partial class GeminiDockUiaHelper {
                     }
                 }
             } catch {}
-            if (target == null && attempt == 0 && !IsCommandTimedOut() && !TryExpandSidebar(cand.Doc)) break;
+            if (target == null && attempt == 0 && !IsCommandTimedOut()) {
+                sidebarExpanded = TryExpandSidebar(cand.Doc);
+                if (sidebarExpanded) res["sidebar_expanded"] = true;
+                else break;
+            }
         }
-        if (IsCommandTimedOut()) return CommandTimedOutResult("新建对话超时。");
+        if (IsCommandTimedOut()) return CommandTimedOutResult("新建对话超时。", res);
         if (target == null) {
             res["ok"] = false;
             res["error"] = "new_chat_not_found";
@@ -1592,9 +1616,10 @@ partial class GeminiDockUiaHelper {
             url = TryValue(cand.Doc);
         }
         if (IsCommandTimedOut()) {
-            res = CommandTimedOutResult("新建对话导航超时。");
+            res = CommandTimedOutResult("新建对话导航超时。", res);
         } else if (clicked && IsBareAppUrl(url)) {
             res = InspectDoc(cand, false);
+            if (sidebarExpanded) res["sidebar_expanded"] = true;
         } else {
             res["ok"] = false;
             res["url"] = url;
@@ -1779,18 +1804,20 @@ partial class GeminiDockUiaHelper {
 
     // A pending confirmation is invoked once. Only a subsequent clean scan can confirm the stop.
     static bool TryResolveStopConfirmModal(DocCandidate cand, string expectedId, Dictionary<string, object> res,
-            ref List<string> pendingButtons) {
+            ref List<string> pendingButtons, bool scanGenericContainers = true) {
         AutomationElement confirm;
         List<string> buttons;
-        bool cancel = FindStopConfirmModal(cand.Doc, ModalWindowRoot(cand.Hwnd), out confirm, out buttons);
+        bool cancel = FindStopConfirmModal(cand.Doc, ModalWindowRoot(cand.Hwnd), out confirm, out buttons,
+            allowHeuristic: scanGenericContainers, scanGenericContainers: scanGenericContainers);
         if (buttons == null) return false;
         if (!cancel) {
             ModalBlocked(res, buttons, false);
         } else if (pendingButtons == null) {
             pendingButtons = buttons;
             if (!CheckStopConversation(cand.Doc, expectedId, res)) return true;
-            bool attempted;
-            if (confirm == null || IsCommandTimedOut() || !InvokeElDetailed(confirm, out attempted))
+            bool attempted = false;
+            bool invoked = confirm != null && !IsCommandTimedOut() && InvokeElDetailed(confirm, out attempted);
+            if (confirm == null || IsCommandTimedOut() || !(invoked || attempted))
                 ModalBlocked(res, buttons, true);
         }
         return true;
@@ -1812,8 +1839,9 @@ partial class GeminiDockUiaHelper {
             if (IsCommandTimedOut()) break;
             bool modal;
             bool confirming = pendingButtons != null;
+            bool scanGeneric = clicked || confirming || stopBtn == null;
             try {
-                modal = TryResolveStopConfirmModal(cand, expectedId, res, ref pendingButtons);
+                modal = TryResolveStopConfirmModal(cand, expectedId, res, ref pendingButtons, scanGeneric);
             } catch (Exception ex) {
                 if (pendingButtons != null) break;
                 res["error"] = "stop_lookup_failed";
@@ -2433,6 +2461,16 @@ partial class GeminiDockUiaHelper {
                     result = new Dictionary<string, object> { { "ok", false }, { "error", "invalid_cloak_args" } };
                 }
             } else {
+                string sendPayload = null;
+                if (cmd == "send" && arg1 == "-") {
+                    if (!TryReadBoundedStdin(MAX_SEND_STDIN_CHARS, out sendPayload)) {
+                        return new Dictionary<string, object> {
+                            { "ok", false },
+                            { "error", "payload_too_large" },
+                            { "message", "通过 stdin 发送的提示词超过最大长度限制。" }
+                        };
+                    }
+                }
                 if (IsCommandTimedOut()) return BeforeDispatchTimeout(cmd, "等待界面自动化助手响应超时。");
                 IntPtr primaryHwnd;
                 List<DocCandidate> docCandidates = null;
@@ -2464,7 +2502,7 @@ partial class GeminiDockUiaHelper {
                     if (cmd == "inspect" || cmd == "poll") {
                         result = InspectDoc(cand, cmd == "poll", primaryHwnd);
                     } else if (cmd == "send") {
-                        string payload = (arg1 == "-") ? Console.In.ReadToEnd() : DecodeB64(arg1);
+                        string payload = (arg1 == "-") ? sendPayload : DecodeB64(arg1);
                         result = CmdSend(cand, payload, expectedId);
                     } else if (cmd == "new_chat") {
                         result = CmdNewChat(cand);
