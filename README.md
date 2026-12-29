@@ -69,17 +69,17 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 如需固定解释器版本，可将 `command` 改为本机 `python.exe` 的绝对路径，`args` 改为 `["-I", "-B", "-u", "-X", "utf8", "<install-dir>/gemini_bus/run.py", "mcp"]`，并按实际位置调整入口路径。
 
-调用 `gemini_run_task` 时，`prompt` 和 `cwd` 都是必填字段。示例参数如下。
+调用 `gemini_run_task` 时，`prompt` 和 `cwd` 都是必填字段。长任务或并发扇出可传 `"wait": false`（提交后立即返回 `status: "running"`、`task_id`、`session_id`、`conversation_url`、`result_path`，由当前 MCP 服务后台监听，轮询期间需保持 MCP 服务运行）。示例参数如下。
 
 ```json
-{"prompt":"检查构建失败的原因","cwd":"<project-dir>","timeout":300,"model":"neon"}
+{"prompt":"检查构建失败的原因","cwd":"<project-dir>","timeout":300,"model":"neon","wait":true}
 ```
 
 | 工具 | 用途 |
 | --- | --- |
-| `gemini_run_task` | 在指定项目提交任务，模型可选 `neon`、`carbon`、`helium` 或 `auto` |
-| `gemini_followup` | 给出 `session_id` 和 `prompt`，在同一会话中追问 |
-| `gemini_task_status` | 按 `task_id` 查询持久化状态、回复和会话信息 |
+| `gemini_run_task` | 在指定项目提交任务，模型可选 `neon`、`carbon`、`helium` 或 `auto`，支持 `wait: false` 异步返回 |
+| `gemini_followup` | 给出 `session_id` 和 `prompt`，在同一会话中追问，同样支持 `wait: false` 异步返回 |
+| `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、回复与会话信息，并自动对账 `queued`/`running`/`needs_approval`/未确认 `cancelled` 任务的 `result.md` |
 | `gemini_list_sessions` | 列出会话、对话 ID 和 URL |
 | `gemini_dock_info` | 检查主实例、登录、目录授权、后台和活动任务 |
 | `gemini_cancel_task` | 按 `task_id` 取消任务。省略时会取消**当前 MCP 服务中的全部活动任务**。CLI 的 `dock cancel` 省略 ID 时只列出活动任务 |
@@ -146,6 +146,6 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 .\gemini-bus.cmd clean --dry-run
 ```
 
-`start`、`stop` 和 `restart` 管理命令总线进程。`install-startup` 和 `uninstall-startup` 通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（直接静默调用 `pythonw.exe`，不依赖 VBScript/WSH）管理登录自启；若安装目录 ACL 过宽，`install-startup` 默认拒绝安装并输出修复建议（确认仅单用户使用时可附加 `--force` 强制覆盖）。使用 `.\gemini-bus.cmd --help` 查看全部命令。
+`start`、`stop` 和 `restart` 管理命令总线进程。`install-startup` 和 `uninstall-startup` 通过当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`（直接静默调用 `pythonw.exe`，不依赖 VBScript/WSH）管理登录自启；若安装目录或 `pythonw.exe`（及其所在目录）ACL 过宽，`install-startup` 默认拒绝安装并输出修复建议（确认仅单用户使用时可附加 `--force` 强制覆盖）。使用 `.\gemini-bus.cmd --help` 查看全部命令。
 
 在项目根目录运行 `python -B -m unittest discover -s tests` 执行单元测试，或运行 `python -B -X utf8 scripts/verify.py` 一键执行仓库规范检查、`py_compile`、64 位 C# Helper 编译与全量测试；提交前可执行 `maxwell check --strict` 检查文档、磁盘与 Python AST/DAG 防熵增门禁（规则见 [maxwell.toml](./maxwell.toml) 与 [doc/ARCHITECTURE.md](./doc/ARCHITECTURE.md)）。

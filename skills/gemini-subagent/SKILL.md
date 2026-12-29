@@ -130,15 +130,19 @@ immediately, and tracks `<cwd>\.gemini-bus\dock\<task_id>\result.md` on disk
      same conversation** (inherits `cwd` and `model`). Call
      `gemini_list_sessions` first if `session_id` is not in context.
 9. **`/run-workflow` orchestration discipline**:
-   - Submit all N independent tracks with `wait: false` first (~5s each,
-     serialized safely inside the server, zero 3-minute MCP timeouts).
-   - Wait for completion by polling `gemini_task_status(task_id)` (or checking
-     disk `result.md` directly in the workflow script) rather than holding N
-     blocking agent turns open.
+   - Keep lightweight MCP dispatch (`wait: false`, ~5s each) and completion
+     waiting (`schedule` + direct disk `result.md` / `gemini_task_status`) in
+     the main conversation; reserve `/run-workflow` parallel fan-out for heavy
+     multi-agent phases (such as independent codebase verification or synthesis)
+     instead of spawning repeated cold-start polling agents every 60–90s.
+   - When polling inside a workflow script, rely on zero-token Python checks on
+     `result.md` and call `gemini_task_status` only once after tracks land (or
+     after a long stall threshold), reusing a single lightweight inspector agent
+     rather than creating a fresh agent per poll tick.
    - Keep dispatcher agents single-shot: submit once, inspect status once, and
      return raw metadata — **never** let workflow dispatchers autonomously spawn
-     duplicate `new_chat: true` retries or broadcast concurrent
-     `gemini_cancel_task` storms.
+     duplicate `new_chat: true` retries, blast remaining tracks after a
+     `dock_busy` failure, or broadcast concurrent `gemini_cancel_task` storms.
    - Gate downstream verification/aggregation phases on verified non-empty
      `reply_text` / `result.md` so failed tracks never burn downstream tokens.
 
@@ -152,12 +156,19 @@ session or after any error, and apply these decision gates before dispatching:
 - `needs_login: true` → stop and ask the user to sign in to Gemini Desktop.
 - `needs_approval: true` → stop and ask the user to resolve the pending approval
   card in Gemini Desktop before submitting new tasks.
+- `busy: true` → if Gemini Desktop is actively in the foreground (or right after
+  the user clicked `允许`), wait until `busy: false` or confirm Gemini Desktop
+  is backgrounded/cloaked before launching a parallel batch; stop dispatching
+  remaining sibling tracks immediately if any submission returns `dock_busy`.
 - `iconic: true` and `has_input: false` → Gemini Desktop is minimized; the
   driver attempts stealth wake and fails fast (~15s) with a descriptive
   `startup_timeout` `error_message` if Chromium stays suspended — if that
   happens, ask the user to restore the Gemini Desktop window once.
 - Target `<cwd>` missing from `mounted_folders` → send ONE task first (never
-  parallel fan-out) to complete the 1-time folder approval.
+  parallel fan-out) and wait ~45–60s before the first `gemini_task_status`
+  check so the background approval probe cleanly lands on `needs_approval`.
+  Once the user clicks `允许`, Gemini resumes that exact task and writes its
+  original `result.md`, which `gemini_task_status(task_id)` auto-reconciles.
 - `gemini_run_task` / `gemini_followup` auto-start `BusWorker` if stopped and
   fail fast with `error_code: "worker_not_running"` if auto-start fails.
 
@@ -213,8 +224,8 @@ and expected output format for `<result_path>`.
     <-> `conversation_id` / `conversation_url` mappings in SQLite.
   - `gemini_task_status` (`task_id`): fetch status, `stop_confirmed`, summary,
     `reply_source`, and `reply_text`; **automatically reconciles valid
-    `result.md` on disk** for `queued`, `running`, or unconfirmed `cancelled`
-    tasks and releases `session_busy`.
+    `result.md` on disk** for `queued`, `running`, `needs_approval`, or
+    unconfirmed `cancelled` tasks and releases `session_busy`.
   - `gemini_cancel_task` (optional `task_id`): cancel a specific task by
     `task_id` without disturbing siblings (or omit `task_id` to stop all active
     tasks in this server).
@@ -237,7 +248,13 @@ and expected output format for `<result_path>`.
    `uia`), and `reply_text`:
    - `needs_login`: stop and ask the user to sign in to Gemini Desktop.
    - `needs_approval`: ask the user to open `conversation_url` and click `允许`
-     once for `<cwd>`; never auto-approve.
+     once for `<cwd>`; never auto-approve. After approval, Gemini resumes the
+     same task and `gemini_task_status(task_id)` auto-reconciles its
+     `result.md` once written.
+   - `dock_busy`: Gemini Desktop is actively generating in the foreground (or
+     in the same target conversation); wait until idle or switch away from the
+     foreground busy tab before retrying (do not keep firing remaining tracks in
+     a batch).
    - `window_blocked_by_approval`: another tab has an unresolved approval card;
      ask the user to open `blocked_url` (or Gemini Desktop) and resolve it.
    - `user_draft_present`: unsent draft text exists in Gemini Desktop's
