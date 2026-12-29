@@ -31,8 +31,8 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
    - **Host commands (`"host_commands": true`, default)**: Auto-starts `BusWorker` and syncs `<cwd>\.gemini-bus\`. Instruct Gemini to write UTF-8 JSON to `<cwd>\.gemini-bus\in\<unique_id>.json`, wait ~1–2s, and read `out\<unique_id>.json` / `logs\<unique_id>.log`.
    - For parallel write/command tasks in one worktree, use distinct `.gemini-bus/in/` ID prefixes and run cross-file builds/tests centrally (or separate `git worktree` clones). After finishing, remove/`gemini-bus.cmd detach <cwd>` **only** temporary snapshots/worktrees created by this run.
 
-3. **Contract-first brief & incremental `draft.md` -> `result.md`**:
-   - New chats (`new_chat: true`) start cold. State goal, exact core files (or upstream `result_path`s), editable files, exclusions, intentional behavior, invariants, acceptance checks, failure modes, and output format (2–4 KB brief; avoid pseudocode). **Never include secrets.**
+3. **Brief in English, distinct title & `draft.md` -> `result.md`**:
+   - New chats (`new_chat: true`) start cold. **Write briefs and follow-ups in English**, starting with a distinct short title (`<= 60` chars, used as `Task: <title>` to name the Gemini conversation). State goal, exact core files (or upstream `result_path`s), editable files, exclusions, intentional behavior, invariants, acceptance checks, failure modes, and output format (2–4 KB brief; avoid pseudocode). **Never include secrets.**
    - Instruct Gemini to write incremental notes/evidence on long tasks to sibling `draft.md` (surfaced as `draft_path` / `draft_bytes` on timeout) and write `result.md` **once when completely finished** (never write drafts to `result.md`). Require a top digest (< 8 KB) and a standalone trailing `DONE` line on long reports.
 
 4. **Dispatch, idempotency, zero-token wait & circuit-breaking**:

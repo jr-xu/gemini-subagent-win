@@ -3069,6 +3069,34 @@ class TestDockService(IsolatedBusTestCase):
         Path(pre_fail['result_path']).write_bytes(b'SHOULD_NOT_RECONCILE\n')
         self.assertEqual(self.svc.get_task_status(pre_fail['task_id'])['status'], 'failed')
 
+    def test_extract_task_title_and_opening_prompt_header(self):
+        # 1. Title extraction strips markdown, Goal/Task prefixes, fenced code, control chars, and caps at 60 chars.
+        self.assertEqual(
+            dock_mod.extract_task_title('```python\nignored()\n```\n\n## **Goal: Check parser   empty input**\nBody'),
+            'Check parser empty input',
+        )
+        self.assertEqual(dock_mod.extract_task_title('任务：审计回测引擎\n细节'), '审计回测引擎')
+        self.assertEqual(dock_mod.extract_task_title('```\nonly code\n```'), '')
+        long_title = dock_mod.extract_task_title('A' * 80)
+        self.assertEqual(len(long_title), 60)
+
+        # 2. Fresh conversation prefixes "Task: <title>" (inline and pointer) and stores clean session title.
+        first = self.svc.run_task('# Task: Audit parser edge cases\nRead src/parser.py.', cwd=str(self.proj))
+        self.assertTrue(first['ok'])
+        self.assertTrue(self.driver.fast_submits[-1]['text'].startswith('Task: Audit parser edge cases\n'))
+        self.assertEqual(self.db.get_dock_session(first['session_id'])['title'], 'Audit parser edge cases')
+
+        # 3. Follow-up prefixes "[Follow-up]" instead of repeating "Task: ...".
+        fu = self.svc.followup(first['session_id'], 'Check error paths too.')
+        self.assertTrue(fu['ok'])
+        self.assertTrue(self.driver.fast_submits[-1]['text'].startswith('[Follow-up] '))
+
+        # 4. Empty-title brief (code-only) falls back to task_id for both header and session title.
+        code_only = self.svc.run_task('```text\nhello\n```', cwd=str(self.proj))
+        self.assertTrue(code_only['ok'])
+        self.assertTrue(self.driver.fast_submits[-1]['text'].startswith(f"Task: {code_only['task_id']}\n"))
+        self.assertEqual(self.db.get_dock_session(code_only['session_id'])['title'], code_only['task_id'])
+
 
 if __name__ == '__main__':
     unittest.main()

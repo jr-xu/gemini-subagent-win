@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import stat
@@ -290,6 +291,37 @@ def _wait_for_project_attach(project_dir: Path, attach_ns: int, cancel_event, de
             return
 
 
+_TITLE_PREFIX_RE = re.compile(r'^(?:goal|task|objective|目标|任务)\s*[:：]\s*', re.IGNORECASE)
+
+
+def extract_task_title(brief: str, *, max_chars: int = 60) -> str:
+    """Extract a clean single-line title so fresh Gemini Desktop chats get distinct names."""
+    if not isinstance(brief, str):
+        return ''
+    in_fence = False
+    for raw in brief.splitlines():
+        line = ''.join(ch for ch in raw.replace('\t', ' ') if ord(ch) >= 32 and ord(ch) != 127).strip()
+        if line.startswith('```'):
+            in_fence = not in_fence
+            continue
+        if in_fence or not line:
+            continue
+        cleaned = line.lstrip('#*-+> `').strip().strip('*_`')
+        cleaned = _TITLE_PREFIX_RE.sub('', cleaned).strip()
+        cleaned = ' '.join(cleaned.split())
+        if not cleaned:
+            continue
+        return cleaned[:max_chars].rstrip()
+    return ''
+
+
+def _opening_header(user_prompt: str, *, task_id: str = '', is_followup: bool = False) -> str:
+    if is_followup:
+        return "[Follow-up] Continue with this conversation's context.\n"
+    title = extract_task_title(user_prompt) or task_id
+    return f'Task: {title}\n' if title else ''
+
+
 def _make_title(prompt: str, limit: int = 80) -> str:
     collapsed = ' '.join((prompt or '').split())
     if len(collapsed) <= limit:
@@ -403,10 +435,13 @@ def _render_handoff_prompt(
 
 
 def _render_inline_bus_message(
-    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str, *, host_commands: bool = True,
+    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str,
+    *, host_commands: bool = True, task_id: str = '', is_followup: bool = False,
 ) -> str:
     """Include the full prompt so the task can begin before folder access is granted."""
+    header = _opening_header(user_prompt, task_id=task_id, is_followup=is_followup)
     return (
+        f'{header}'
         f'Prompt archive: `{prompt_path}`\n'
         f'{_bus_instructions(cwd, result_path, host_commands=host_commands)}\n\n'
         f'{user_prompt.strip()}'
@@ -414,9 +449,12 @@ def _render_inline_bus_message(
 
 
 def _render_pointer_bus_message(
-    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str, *, host_commands: bool = True,
+    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str,
+    *, host_commands: bool = True, task_id: str = '', is_followup: bool = False,
 ) -> str:
+    header = _opening_header(user_prompt, task_id=task_id, is_followup=is_followup)
     return (
+        f'{header}'
         f'Immediately use `view_file` on `{prompt_path}` to read the full task instructions before acting.\n'
         f'Task preview: {_make_title(user_prompt, limit=160)}\n\n'
         f'{_bus_instructions(cwd, result_path, host_commands=host_commands)}'
@@ -1909,10 +1947,12 @@ class GeminiDockService:
             )
             task.prompt_path, task.result_path = prompt_path, result_path
             outbound = _render_inline_bus_message(
-                task.cwd, prompt_path, result_path, prompt, host_commands=task.host_commands,
+                task.cwd, prompt_path, result_path, prompt,
+                host_commands=task.host_commands, task_id=task.task_id, is_followup=not task.is_new_session,
             )
             pointer = _render_pointer_bus_message(
-                task.cwd, prompt_path, result_path, prompt, host_commands=task.host_commands,
+                task.cwd, prompt_path, result_path, prompt,
+                host_commands=task.host_commands, task_id=task.task_id, is_followup=not task.is_new_session,
             ) if len(prompt) > _INLINE_PROMPT_MAX_CHARS else ''
             return outbound, pointer, None
         except (BusBusy, OSError, ValueError) as exc:
@@ -2012,7 +2052,7 @@ class GeminiDockService:
         if is_new_session:
             task.session = self.db.create_dock_session({
                 'session_id': cur_session_id, 'conversation_id': '', 'conversation_url': '',
-                'title': _make_title(prompt), 'cwd': str(resolved_cwd), 'model': eff_model,
+                'title': extract_task_title(prompt) or task_id, 'cwd': str(resolved_cwd), 'model': eff_model,
                 'mode': 'task', 'turns': 0, 'status': 'active',
             })
         return task.run(outbound_text, pointer_text, on_task_created, wait=wait)
