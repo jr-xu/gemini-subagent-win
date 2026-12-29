@@ -103,7 +103,8 @@ TOOL_DEFINITIONS: list[dict] = [
         'name': 'gemini_task_status',
         'description': (
             'Get status, stop_confirmed, summary, reply text and conversation metadata. Automatically '
-            'reconcile result.md for queued, running, needs_approval, or unconfirmed cancelled tasks.'
+            'reconcile result.md for queued, running, needs_approval, timed_out, and unconfirmed cancelled tasks, '
+            'and for interrupted tasks reaped with owner_exited or stale_lease_expired.'
         ),
         'inputSchema': {
             'type': 'object',
@@ -157,7 +158,7 @@ TOOL_DEFINITIONS: list[dict] = [
 
 _TOOL_NAMES = frozenset(t['name'] for t in TOOL_DEFINITIONS)
 _LONG_RUNNING_TOOLS = frozenset({'gemini_run_task', 'gemini_followup'})
-_CONTROL_TOOLS = frozenset({'gemini_cancel_task', 'gemini_dock_info'})
+_CONTROL_TOOLS = frozenset({'gemini_cancel_task', 'gemini_dock_info', 'gemini_task_status'})
 
 
 class _RPCError(Exception):
