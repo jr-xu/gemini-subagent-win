@@ -45,14 +45,18 @@ from .config import (
     cleanup_pruned_files,
     config_lock,
     default_user_gemini_dir,
+    detect_recursive_skill_files,
     detect_tools,
     detect_workspace_key,
     discover_pythonw,
     ensure_real_dir,
+    gemini_desktop_skill_dirs,
     is_name_surrogate_reparse,
     load_config,
     load_json,
+    loads_unique,
     normalize_config,
+    read_small_file,
     safe_remove_real_dir,
     safe_unlink_real_file,
     save_config,
@@ -688,6 +692,7 @@ def _gemini_dock_readiness() -> dict:
     info = {
         'gemini_exe': '', 'primary_running': False, 'mounted_folders': [],
         'mcp_registered': False, 'mcp_command_exists': False, 'mcp_config_file': str(mcp_file),
+        'recursive_skill_files': [],
     }
     with suppress(Exception):
         from .dock_uia import GeminiDockDriver
@@ -709,7 +714,18 @@ def _gemini_dock_readiness() -> dict:
             info['mcp_command_exists'] = Path(expanded).is_file() or (
                 bool(expanded) and not any(c in expanded for c in '\\/:') and shutil.which(expanded) is not None
             )
+    with suppress(Exception):
+        info['recursive_skill_files'] = detect_recursive_skill_files()
     return info
+
+
+def _print_recursive_skills(paths: list[str], indent: str = '    ') -> None:
+    if not paths:
+        print(f'{indent}recursive_skills: 无')
+        return
+    print(f'{indent}recursive_skills: WARN ({len(paths)})')
+    for item in paths:
+        print(f'{indent}  ! {item}')
 
 
 def _print_mounted_folders(folders: list[str], indent: str = '  ') -> None:
@@ -820,6 +836,11 @@ def cmd_doctor(args) -> int:
     gemini_dock = _gemini_dock_readiness()
     if gemini_dock['mcp_registered'] and not gemini_dock.get('mcp_command_exists'):
         warnings.append('gemini-subagent 的 MCP 启动文件不存在，请检查 mcp_config.json 中的 command 路径。')
+    recursive_skills = list(gemini_dock.get('recursive_skill_files') or ())
+    if recursive_skills:
+        warnings.append(
+            f'检测到 Gemini Desktop 本地 skill 目录存在可能触发递归派发的子代理 skill: {recursive_skills}'
+        )
     report = {
         'version': __version__,
         'worker_alive': alive,
@@ -894,6 +915,7 @@ def cmd_doctor(args) -> int:
     print(f"    mcp_registered  : {gemini_dock['mcp_registered']}")
     print(f"    mcp_command_exists: {gemini_dock.get('mcp_command_exists', False)}")
     print(f"    mcp_config_file : {gemini_dock['mcp_config_file']}")
+    _print_recursive_skills(recursive_skills)
     if not gemini_dock['mcp_registered']:
         print('    尚未注册 gemini-subagent，请将以下配置合并到 mcp_config.json 中。')
         server = {'command': str(APP_ROOT / 'gemini-subagent-mcp.cmd'), 'args': []}
@@ -1171,6 +1193,139 @@ def cmd_mcp(args) -> int:
     from .mcp_server import run_mcp_stdio
 
     return run_mcp_stdio()
+
+
+_AGENT_CLIENT_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    'antigravity': (('.gemini', 'config', 'mcp_config.json'), ('.gemini', 'config', 'skills', 'gemini-subagent')),
+    'claude': (('.claude.json',), ('.claude', 'skills', 'gemini-subagent')),
+    'cursor': (('.cursor', 'mcp.json'), ('.cursor', 'skills', 'gemini-subagent')),
+}
+
+
+def _norm_compare_path(path: Path) -> Path:
+    resolved = _strip_extended_prefix(path.resolve(strict=False))
+    return Path(os.path.normcase(os.path.abspath(resolved)))
+
+
+def _resolve_setup_path(raw: str, default: Path, label: str) -> Path:
+    text = (raw or '').strip()
+    if any(ord(ch) < 32 for ch in text):
+        raise ValueError(f'{label} 路径包含非法控制字符。')
+    target = Path(text).expanduser() if text else default
+    return Path(os.path.abspath(_strip_extended_prefix(target)))
+
+
+def _plan_mcp_config_update(mcp_path: Path, mcp_cmd: Path) -> tuple[dict, bool]:
+    assert_real_dir_ancestors(mcp_path.parent)
+    if os.path.lexists(mcp_path):
+        st = mcp_path.lstat()
+        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'拒绝覆盖符号链接或非普通文件: {mcp_path}')
+        raw = read_small_file(mcp_path, 4 * 1024 * 1024)
+        data = loads_unique(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            raise ValueError(f'MCP 配置文件顶层必须是 JSON 对象: {mcp_path}')
+    else:
+        data = {}
+    servers = data.get('mcpServers')
+    if servers is None:
+        servers = {}
+        data['mcpServers'] = servers
+    elif not isinstance(servers, dict):
+        raise ValueError(f'MCP 配置文件中的 mcpServers 必须是对象: {mcp_path}')
+    entry = {'command': str(mcp_cmd), 'args': []}
+    changed = servers.get('gemini-subagent') != entry
+    servers['gemini-subagent'] = entry
+    return data, changed
+
+
+def _plan_skill_install(skill_dir: Path, source_skill: Path) -> tuple[Path, bytes, bool]:
+    if not os.path.lexists(source_skill):
+        raise ValueError(f'缺少仓库内 SKILL.md 源文件: {source_skill}')
+    source_bytes = read_small_file(source_skill, 512 * 1024)
+    target_dir = skill_dir if skill_dir.name.casefold() == 'gemini-subagent' else skill_dir / 'gemini-subagent'
+    assert_real_dir_ancestors(target_dir)
+    norm_target = _norm_compare_path(target_dir)
+    for forbidden in gemini_desktop_skill_dirs():
+        if norm_target.is_relative_to(_norm_compare_path(forbidden)):
+            raise ValueError(f'拒绝将 SKILL.md 写入 Gemini Desktop 本地 skill 目录（会触发递归）: {target_dir}')
+    skill_file = target_dir / 'SKILL.md'
+    if os.path.lexists(skill_file):
+        st = skill_file.lstat()
+        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'拒绝覆盖符号链接或非普通文件: {skill_file}')
+        existing = read_small_file(skill_file, 512 * 1024)
+        changed = existing != source_bytes
+    else:
+        changed = True
+    return skill_file, source_bytes, changed
+
+
+def cmd_setup_agent(args) -> int:
+    as_json = bool(getattr(args, 'json', False))
+    dry_run = bool(getattr(args, 'dry_run', False))
+    skip_mcp = bool(getattr(args, 'skip_mcp', False))
+    skip_skill = bool(getattr(args, 'skip_skill', False))
+    client = str(getattr(args, 'client', 'antigravity') or 'antigravity')
+    if skip_mcp and skip_skill:
+        return _emit_dock_error(as_json, 'nothing_to_do', 'setup-agent 参数无效', ValueError('不能同时指定 --skip-mcp 和 --skip-skill。'))
+    preset = _AGENT_CLIENT_PRESETS.get(client)
+    if preset is None:
+        return _emit_dock_error(as_json, 'invalid_client', 'setup-agent 参数无效', ValueError(f'不支持的客户端预设: {client}'))
+
+    home = Path.home()
+    mcp_cmd = Path(os.path.abspath(_strip_extended_prefix(APP_ROOT / 'gemini-subagent-mcp.cmd')))
+    source_skill = APP_ROOT / 'skills' / 'gemini-subagent' / 'SKILL.md'
+    mcp_path: Path | None = None
+    mcp_data: dict | None = None
+    mcp_updated = False
+    skill_file: Path | None = None
+    skill_bytes: bytes | None = None
+    skill_updated = False
+    try:
+        if not skip_mcp:
+            mcp_path = _resolve_setup_path(getattr(args, 'mcp_config', ''), home.joinpath(*preset[0]), '--mcp-config')
+            mcp_data, mcp_updated = _plan_mcp_config_update(mcp_path, mcp_cmd)
+        if not skip_skill:
+            skill_dir = _resolve_setup_path(getattr(args, 'skill_dir', ''), home.joinpath(*preset[1]), '--skill-dir')
+            skill_file, skill_bytes, skill_updated = _plan_skill_install(skill_dir, source_skill)
+        if not dry_run:
+            if mcp_path is not None and mcp_data is not None and mcp_updated:
+                atomic_write_pinned(mcp_path, mcp_data)
+            if skill_file is not None and skill_bytes is not None and skill_updated:
+                atomic_write_pinned(skill_file, skill_bytes)
+    except (OSError, ValueError) as exc:
+        return _emit_dock_error(as_json, 'setup_agent_failed', '写入客户端配置失败', exc)
+
+    recursive_skills = detect_recursive_skill_files()
+    payload = {
+        'ok': True,
+        'client': client,
+        'dry_run': dry_run,
+        'mcp_config_file': str(mcp_path) if mcp_path is not None else '',
+        'mcp_command': str(mcp_cmd),
+        'mcp_command_exists': mcp_cmd.is_file(),
+        'mcp_updated': mcp_updated,
+        'skill_file': str(skill_file) if skill_file is not None else '',
+        'skill_updated': skill_updated,
+        'recursive_skill_files': recursive_skills,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    prefix = '[dry-run] ' if dry_run else ''
+    print(f'{prefix}setup-agent ({client}) 完成:')
+    if mcp_path is not None:
+        state = '需更新' if dry_run and mcp_updated else ('已更新' if mcp_updated else '已是最新')
+        print(f'  mcp_config : {mcp_path} [{state}]')
+    if skill_file is not None:
+        state = '需更新' if dry_run and skill_updated else ('已更新' if skill_updated else '已是最新')
+        print(f'  skill_file : {skill_file} [{state}]')
+    if recursive_skills:
+        print(f'  ! 警告: Gemini Desktop 本地 skill 目录存在可能引发递归的文件: {recursive_skills}')
+    if not dry_run and mcp_path is not None:
+        print('  提示: 请在客户端刷新/重载 MCP 服务使新配置生效。')
+    return 0
 
 
 def _build_dock_service(args):
@@ -1834,6 +1989,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mcp = sub.add_parser('mcp', help='运行标准 MCP stdio JSON-RPC 2.0 服务（Gemini Dock 子代理）')
     p_mcp.set_defaults(func=cmd_mcp)
+
+    p_setup = sub.add_parser('setup-agent', help='一键写入客户端 MCP 配置并分发 SKILL.md（含防递归目录保护）')
+    p_setup.add_argument('--client', choices=['antigravity', 'claude', 'cursor'], default='antigravity', help='目标客户端预设（默认 antigravity）')
+    p_setup.add_argument('--mcp-config', default='', help='自定义客户端 MCP 配置文件路径（覆盖预设）')
+    p_setup.add_argument('--skill-dir', default='', help='自定义客户端 skill 目录路径（覆盖预设）')
+    p_setup.add_argument('--skip-mcp', action='store_true', help='跳过写入 MCP 配置')
+    p_setup.add_argument('--skip-skill', action='store_true', help='跳过分发 SKILL.md')
+    p_setup.add_argument('--dry-run', action='store_true', help='仅预览计划变更，不写入磁盘')
+    p_setup.add_argument('--json', action='store_true')
+    p_setup.set_defaults(func=cmd_setup_agent)
 
     p_dock = sub.add_parser('dock', help='在 Gemini Desktop 主实例中使用 Task Mode')
     dock_sub = p_dock.add_subparsers(dest='dock_action', required=True)

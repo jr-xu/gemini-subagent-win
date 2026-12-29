@@ -22,7 +22,7 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 
 `dock run` 会自动启动未运行的命令总线后台并接入项目。Gemini Desktop 安装在其他位置时，可将 `GEMINI_DESKTOP_EXE` 设为 `Gemini.exe` 的完整路径。
 
-运行 `.\gemini-bus.cmd doctor` 可检查 Python 等工具、后台、数据库、目录权限、主实例和 MCP 注册情况。双击 [一键停用.cmd](./一键停用.cmd) 可停止总线并移除登录自启项，Gemini Desktop 保持打开。
+运行 `.\gemini-bus.cmd doctor` 可检查 Python 等工具、后台、数据库、目录权限、主实例、MCP 注册与 Gemini Desktop 本地 skill 防递归扫描。双击 [一键停用.cmd](./一键停用.cmd) 可停止总线并移除登录自启项，Gemini Desktop 保持打开。
 
 ## Task Mode 与会话
 
@@ -53,7 +53,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 ## MCP 接入
 
-将以下配置合并到 Antigravity 的 `mcp_config.json`，保留其他服务。按实际安装位置替换 `<install-dir>`，保存后刷新 MCP。`doctor` 输出中的 `mcp_config_file` 指出配置文件位置。
+运行 `.\gemini-bus.cmd setup-agent`（支持 `--client antigravity|claude|cursor`、`--mcp-config`、`--skill-dir`、`--dry-run`）可安全合并客户端 MCP 配置并同步 `SKILL.md`（保留其他服务并拒绝写入 Gemini Desktop 本地 skill 目录）；也可手动将以下配置合并到 Antigravity 的 `mcp_config.json`，按实际安装位置替换 `<install-dir>`，保存后刷新 MCP。`doctor` 输出中的 `mcp_config_file` 指出配置文件位置。
 
 ```json
 {

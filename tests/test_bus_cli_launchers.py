@@ -2441,5 +2441,151 @@ class Windows(unittest.TestCase):
             self.assertEqual(rc_e, 0)
             self.assertTrue(ext_prompt.exists())
 
+    def test_setup_agent_merges_mcp_distributes_skill_and_guards_recursion(self):
+        # Populate isolated app root with launcher and SKILL.md.
+        src_skill = self.app / 'skills' / 'gemini-subagent' / 'SKILL.md'
+        src_skill.parent.mkdir(parents=True, exist_ok=True)
+        src_bytes = (REPO_ROOT / 'skills' / 'gemini-subagent' / 'SKILL.md').read_bytes()
+        src_skill.write_bytes(src_bytes)
+        (self.app / 'gemini-subagent-mcp.cmd').write_text('@echo off\n', encoding='ascii')
+
+        home = Path.home()
+        mcp_file = home / '.gemini' / 'config' / 'mcp_config.json'
+        mcp_file.parent.mkdir(parents=True, exist_ok=True)
+        mcp_file.write_text(
+            json.dumps({'theme': 'dark', 'mcpServers': {'other': {'command': 'other.exe', 'args': ['--ok']}}}),
+            encoding='utf-8',
+        )
+
+        # 1. --dry-run plans updates without mutating disk.
+        rc_dry, out_dry, _ = self._cli('setup-agent', '--dry-run', '--json')
+        self.assertEqual(rc_dry, 0, out_dry)
+        dry_data = json.loads(out_dry)
+        self.assertTrue(dry_data['ok'])
+        self.assertTrue(dry_data['dry_run'])
+        self.assertTrue(dry_data['mcp_updated'])
+        self.assertTrue(dry_data['skill_updated'])
+        self.assertTrue(dry_data['mcp_command_exists'])
+        self.assertEqual(dry_data['recursive_skill_files'], [])
+        self.assertNotIn('gemini-subagent', json.loads(mcp_file.read_text(encoding='utf-8'))['mcpServers'])
+        self.assertFalse(Path(dry_data['skill_file']).exists())
+
+        # 2. Real run merges gemini-subagent while preserving sibling servers and top-level keys, and writes SKILL.md.
+        rc_run, out_run, _ = self._cli('setup-agent', '--json')
+        self.assertEqual(rc_run, 0, out_run)
+        run_data = json.loads(out_run)
+        self.assertTrue(run_data['ok'])
+        self.assertTrue(run_data['mcp_updated'])
+        self.assertTrue(run_data['skill_updated'])
+        merged = json.loads(mcp_file.read_text(encoding='utf-8'))
+        self.assertEqual(merged['theme'], 'dark')
+        self.assertEqual(merged['mcpServers']['other'], {'command': 'other.exe', 'args': ['--ok']})
+        self.assertEqual(
+            merged['mcpServers']['gemini-subagent'],
+            {'command': str(self.app / 'gemini-subagent-mcp.cmd'), 'args': []},
+        )
+        skill_dst = Path(run_data['skill_file'])
+        self.assertEqual(skill_dst, home / '.gemini' / 'config' / 'skills' / 'gemini-subagent' / 'SKILL.md')
+        self.assertEqual(skill_dst.read_bytes(), src_bytes)
+
+        # 3. Re-running is idempotent (mcp_updated=False, skill_updated=False).
+        rc_idem, out_idem, _ = self._cli('setup-agent', '--json')
+        self.assertEqual(rc_idem, 0, out_idem)
+        idem = json.loads(out_idem)
+        self.assertFalse(idem['mcp_updated'])
+        self.assertFalse(idem['skill_updated'])
+
+        # 4. Antigravity's ~/.gemini/config/skills is NOT flagged as recursive.
+        self.assertEqual(cfg_mod.detect_recursive_skill_files(), [])
+
+        # 5. Preset --client cursor and custom --mcp-config/--skill-dir work cleanly.
+        rc_cur, out_cur, _ = self._cli('setup-agent', '--client', 'cursor', '--json')
+        self.assertEqual(rc_cur, 0, out_cur)
+        cur_data = json.loads(out_cur)
+        self.assertEqual(Path(cur_data['mcp_config_file']), home / '.cursor' / 'mcp.json')
+        self.assertEqual(Path(cur_data['skill_file']), home / '.cursor' / 'skills' / 'gemini-subagent' / 'SKILL.md')
+        self.assertTrue(Path(cur_data['skill_file']).is_file())
+
+        # 6. Refuses writing SKILL.md into Gemini Desktop local skill directories (anti-recursion).
+        for forbidden_dir in (
+            home / '.gemini' / 'skills',
+            cfg_mod.default_user_gemini_dir() / 'skills',
+            cfg_mod.default_user_local_gemini_dir() / 'skills',
+        ):
+            rc_forb, out_forb, _ = self._cli('setup-agent', '--skip-mcp', '--skill-dir', str(forbidden_dir), '--json')
+            self.assertEqual(rc_forb, 1, out_forb)
+            self.assertEqual(json.loads(out_forb)['error_code'], 'setup_agent_failed')
+            self.assertFalse((forbidden_dir / 'gemini-subagent' / 'SKILL.md').exists())
+
+        # 7. Rejects invalid JSON, non-dict mcpServers, and junction/reparse targets without corruption.
+        bad_json = self.tmp / 'bad_mcp.json'
+        bad_json.write_text('{not json', encoding='utf-8')
+        rc_bad, out_bad, _ = self._cli('setup-agent', '--mcp-config', str(bad_json), '--skip-skill', '--json')
+        self.assertEqual(rc_bad, 1)
+        self.assertEqual(json.loads(out_bad)['error_code'], 'setup_agent_failed')
+        self.assertEqual(bad_json.read_text(encoding='utf-8'), '{not json')
+
+        bad_servers = self.tmp / 'bad_servers.json'
+        bad_servers.write_text('{"mcpServers": []}', encoding='utf-8')
+        rc_bs, _, _ = self._cli('setup-agent', '--mcp-config', str(bad_servers), '--skip-skill', '--json')
+        self.assertEqual(rc_bs, 1)
+
+        junc_parent = self.tmp / 'junc_target'
+        junc_parent.mkdir()
+        junc_dir = self.tmp / 'junc_dir'
+        self._mk_junction(junc_dir, junc_parent)
+        rc_junc, _, _ = self._cli('setup-agent', '--mcp-config', str(junc_dir / 'mcp.json'), '--skip-skill', '--json')
+        self.assertEqual(rc_junc, 1)
+        self.assertFalse((junc_parent / 'mcp.json').exists())
+
+    def test_doctor_detects_recursive_skills_and_handles_junction_cycles(self):
+        home = Path.home()
+        # Antigravity global skill is allowed and must not trigger recursive warning.
+        antigravity_skill = home / '.gemini' / 'config' / 'skills' / 'gemini-subagent' / 'SKILL.md'
+        antigravity_skill.parent.mkdir(parents=True, exist_ok=True)
+        antigravity_skill.write_text('Use gemini_run_task for delegation.\n', encoding='utf-8')
+        self.assertEqual(cfg_mod.detect_recursive_skill_files(), [])
+
+        # Plant recursive skills in ~/.gemini/skills (by content) and %APPDATA%\Gemini\skills (by filename),
+        # plus a self-referential NTFS junction cycle to verify cycle safety.
+        user_skills = home / '.gemini' / 'skills'
+        bad_doc = user_skills / 'nested' / 'helper.md'
+        bad_doc.parent.mkdir(parents=True, exist_ok=True)
+        bad_doc.write_text('Call gemini_run_task to delegate work.\n', encoding='utf-8')
+        self._mk_junction(bad_doc.parent / 'loop', user_skills)
+
+        roaming_bad = cfg_mod.default_user_gemini_dir() / 'skills' / 'gemini-subagent'
+        roaming_bad.mkdir(parents=True, exist_ok=True)
+        (roaming_bad / 'SKILL.md').write_text('harmless body\n', encoding='utf-8')
+
+        detected = cfg_mod.detect_recursive_skill_files()
+        self.assertIn(str(bad_doc), detected)
+        self.assertIn(str(roaming_bad), detected)
+
+        # Real _gemini_dock_readiness populates recursive_skill_files end-to-end.
+        with (
+            mock.patch.object(cli, '_primary_gemini_running', return_value=False),
+            mock.patch('gemini_bus.dock_uia.GeminiDockDriver') as drv_cls,
+        ):
+            drv_cls.return_value.discover_gemini_exe.return_value = ''
+            drv_cls.return_value.list_mounted_folders.return_value = []
+            readiness = self.real_dock_readiness()
+        self.assertEqual(readiness['recursive_skill_files'], detected)
+
+        # doctor --strict surfaces recursive_skill_files in JSON and human output, and exits non-zero.
+        with mock.patch.object(cli, '_gemini_dock_readiness', return_value={
+            'gemini_exe': '', 'primary_running': False, 'mounted_folders': [],
+            'mcp_registered': False, 'mcp_command_exists': False,
+            'mcp_config_file': str(self.tmp / 'mcp_config.json'),
+            'recursive_skill_files': detected,
+        }):
+            rc_strict, report = self._doctor('--read-only', '--strict')
+            rc_human, human_out, _ = self._cli('doctor', '--read-only', '--strict')
+        self.assertEqual(rc_strict, 1)
+        self.assertEqual(rc_human, 1)
+        self.assertIn('recursive_skills: WARN', human_out)
+        self.assertEqual(report['gemini_dock']['recursive_skill_files'], detected)
+        self.assertTrue(any('递归' in w for w in report['warnings']), report['warnings'])
+
 if __name__ == '__main__':
     unittest.main()

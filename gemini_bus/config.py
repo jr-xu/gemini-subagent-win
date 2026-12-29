@@ -1,6 +1,7 @@
 """Configuration, atomic IO, zero-dependency Windows toolchain discovery, ACL check, and guardrails."""
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
@@ -2442,3 +2443,129 @@ def check_recursion_guard(
         if isinstance(name, str) and Path(name).name.casefold() == 'gemini.exe':
             return True, '拒绝从 Gemini.exe 子进程内递归调用 gemini-subagent。'
     return False, ''
+
+
+_MAX_SKILL_SCAN_BYTES = 256 * 1024
+_MAX_SKILL_SCAN_DEPTH = 16
+_MAX_SKILL_SCAN_DIRS = 256
+_RECURSIVE_SKILL_MARKERS = (
+    'gemini-subagent',
+    'gemini_run_task',
+    'gemini_followup',
+    'gemini-bus.cmd dock',
+    'dispatch_subagent',
+)
+
+
+def gemini_desktop_skill_dirs(
+    home_dir: Path | None = None,
+    *,
+    appdata_gemini_dir: Path | None = None,
+    localappdata_gemini_dir: Path | None = None,
+) -> tuple[Path, ...]:
+    """Return local Gemini Desktop/CLI skill roots (excluding Antigravity's ~/.gemini/config/skills)."""
+    home = Path.home() if home_dir is None else Path(home_dir)
+    roaming = default_user_gemini_dir() if appdata_gemini_dir is None else Path(appdata_gemini_dir)
+    local = default_user_local_gemini_dir() if localappdata_gemini_dir is None else Path(localappdata_gemini_dir)
+    return (home / '.gemini' / 'skills', roaming / 'skills', local / 'skills')
+
+
+def _file_has_skill_marker(path: Path, markers: tuple[str, ...]) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        remaining = _MAX_SKILL_SCAN_BYTES
+        chunks: list[bytes] = []
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    text = b''.join(chunks).decode('utf-8', errors='replace').casefold()
+    return any(marker in text for marker in markers)
+
+
+def _scan_skill_root(
+    root: Path,
+    markers: tuple[str, ...],
+    visited_roots: set[tuple[int, int]],
+    matches: set[str],
+) -> None:
+    if not os.path.lexists(root):
+        return
+    with suppress(OSError):
+        if is_name_surrogate_reparse(root.lstat()) and any(
+            marker in os.path.realpath(root).casefold() for marker in markers
+        ):
+            matches.add(str(root))
+    try:
+        root_info = root.stat()
+    except OSError:
+        return
+    if not stat.S_ISDIR(root_info.st_mode):
+        return
+    root_key = (root_info.st_dev, root_info.st_ino)
+    if root_key in visited_roots:
+        return
+    visited_roots.add(root_key)
+    visited_dirs = {root_key}
+    queue: deque[tuple[Path, int]] = deque([(root, 0)])
+    while queue:
+        current, depth = queue.popleft()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for path in entries:
+            try:
+                linfo = path.lstat()
+            except OSError:
+                continue
+            if any(marker in path.name.casefold() for marker in markers):
+                matches.add(str(path))
+            if is_name_surrogate_reparse(linfo):
+                if any(marker in os.path.realpath(path).casefold() for marker in markers):
+                    matches.add(str(path))
+                try:
+                    tinfo = path.stat()
+                except OSError:
+                    continue
+            else:
+                tinfo = linfo
+            if stat.S_ISDIR(tinfo.st_mode):
+                key = (tinfo.st_dev, tinfo.st_ino)
+                if key not in visited_dirs and depth + 1 < _MAX_SKILL_SCAN_DEPTH and len(visited_dirs) < _MAX_SKILL_SCAN_DIRS:
+                    visited_dirs.add(key)
+                    queue.append((path, depth + 1))
+            elif stat.S_ISREG(tinfo.st_mode) and str(path) not in matches:
+                if _file_has_skill_marker(path, markers):
+                    matches.add(str(path))
+
+
+def detect_recursive_skill_files(
+    home_dir: Path | None = None,
+    *,
+    appdata_gemini_dir: Path | None = None,
+    localappdata_gemini_dir: Path | None = None,
+) -> list[str]:
+    """Scan local Gemini Desktop skill directories for recursive subagent skill definitions."""
+    matches: set[str] = set()
+    visited_roots: set[tuple[int, int]] = set()
+    roots = gemini_desktop_skill_dirs(
+        home_dir,
+        appdata_gemini_dir=appdata_gemini_dir,
+        localappdata_gemini_dir=localappdata_gemini_dir,
+    )
+    for root in roots:
+        _scan_skill_root(root, _RECURSIVE_SKILL_MARKERS, visited_roots, matches)
+    return sorted(matches)
