@@ -485,6 +485,40 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 else:
                     self.assertEqual(cfg_mod.load_json(path), active)
 
+    def test_pending_cloak_cleanup_gets_lock_grace_after_deadline(self):
+        drv = self.drv
+        write = drv._write_cloak_state
+
+        def write_pending(state, **kwargs):
+            path = write(state, **kwargs)
+            if expire_at == 'write':
+                clock.monotonic.return_value = 102.0
+            return path
+
+        def begin(*args, **kwargs):
+            clock.monotonic.return_value = 102.0
+            return {'ok': True, 'cloaked': False, 'already_foreground': True}
+
+        for expire_at in ('write', 'begin'):
+            with (
+                self.subTest(expire_at=expire_at),
+                mock.patch.object(uia_mod, 'time', wraps=time) as clock,
+                mock.patch.object(drv, '_find_pids_before', return_value=(42, [42])),
+                mock.patch.object(drv, '_write_cloak_state', side_effect=write_pending),
+                mock.patch.object(drv, '_run_helper', side_effect=begin) as run,
+                mock.patch.object(drv, '_clear_cloak_state', wraps=drv._clear_cloak_state) as clear,
+            ):
+                clock.monotonic.return_value = 100.0
+                with drv.temporary_primary_cloak(deadline=101.0) as result:
+                    if expire_at == 'write':
+                        self.assertEqual(result['error'], 'timed_out')
+                        run.assert_not_called()
+                    else:
+                        self.assertTrue(result['already_foreground'])
+                        run.assert_called_once()
+                clear.assert_called_once_with(mock.ANY, lock_timeout=1.0)
+                self.assertFalse(drv._cloak_state_path().exists())
+
     def test_f03_emergency_uncloak_respects_live_external_owner(self):
         prim = self.drv
         path = self.state / 'primary_cloak.json'
@@ -1557,6 +1591,24 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
                     self.assertEqual(after['ex_style'], before['ex_style'])
             self.assertTrue(query_anchor()['ex_style'] & 8)
 
+    def test_cloak_end_without_hwnd_retries_after_compile_failure(self):
+        with (
+            mock.patch.object(self.drv, '_helper', side_effect=[RuntimeError('compile failed'), self._shared_helper_exe]) as prepare,
+            mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, '{"ok":true,"restored":true}',
+            )) as run,
+        ):
+            failed = self.drv._run_helper('inspect')
+            self.assertEqual(failed['error'], 'uia_compile_failed')
+            self.assertEqual(self.drv._run_helper('primary_cloak', 'begin', '42'), failed)
+            prepare.assert_called_once()
+            run.assert_not_called()
+            result = self.drv._run_helper('primary_cloak', 'end', '0', '0', '42')
+        self.assertTrue(result['restored'])
+        self.assertEqual(self.drv._helper_fail_error, '')
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][1:6], ['primary_cloak', 'end', '0', '0', '42'])
+
     def test_f38_missing_dotnet_breaker_and_reset(self):
         with (
             mock.patch.object(win32_mod, 'ensure_private_dir_acl', return_value={'ok': True}),
@@ -1567,6 +1619,7 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
             self.assertIs(first['ok'], False)
             self.assertEqual(first['error'], 'uia_dotnet_missing')
             self.assertEqual(self.drv._run_helper('poll'), first)
+            self.assertEqual(self.drv._run_helper('primary_cloak', 'end', '0', '0', '42'), first)
             compile_helper.assert_called_once()
             find.assert_called_once()
             self.drv.reset_helper_breaker()

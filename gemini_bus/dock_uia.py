@@ -84,6 +84,10 @@ def _remaining(seconds: float, deadline: float | None) -> float:
     return seconds if deadline is None else max(0.0, min(seconds, deadline - time.monotonic()))
 
 
+def _deadline_expired(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
 def _helper_budget(seconds: float, deadline: float | None) -> float:
     """Skip CLR startup when a bounded recovery has less than half a second left."""
     remaining = _remaining(seconds, deadline)
@@ -471,7 +475,7 @@ class GeminiDockDriver:
         with self._helper_lock:
             fail_error, fail_message, fail_until = self._helper_fail_error, self._helper_fail_message, self._helper_fail_until
         is_cloak_end = args[:2] == ('primary_cloak', 'end')
-        recovering = is_cloak_end and fail_error == 'uia_exec_failed'
+        recovering = is_cloak_end and fail_error in ('uia_exec_failed', 'uia_compile_failed')
         if fail_error and not recovering and started < fail_until:
             return {'ok': False, 'error': fail_error, 'message': fail_message}
         allow_cleanup_grace = is_cloak_end and deadline is None
@@ -884,6 +888,106 @@ class GeminiDockDriver:
                 return self.emergency_uncloak_primary(force=False)
         return None
 
+    def _end_primary_cloak(self, state: dict, *, allow_missing_state: bool = False) -> None:
+        token, pids = state['token'], state['pids']
+        try:
+            with self._cloak_file_lock(timeout=20.0):
+                current = self._read_cloak_state()
+                if current is not None:
+                    if (current.get('token') or '') != token:
+                        return
+                elif not allow_missing_state or os.path.lexists(self._cloak_state_path()):
+                    return
+                res = self._uncloak_with_retry_and_fallback(
+                    orig_ex=state['orig_ex_style'], prev_fg=state['prev_fg'], hwnd=state['hwnd'],
+                    was_iconic=state['was_iconic'], was_visible=state['was_visible'], fallback_pids=pids,
+                    was_topmost=state['was_topmost'], restore_maximized=state['restore_maximized'],
+                    orig_prev_hwnd=state['orig_prev_hwnd'], allowed_pids=set(pids) or None,
+                )
+                if res.get('confirmed'):
+                    with suppress(OSError, ValueError):
+                        self._clear_cloak_state_locked(token)
+        except (BusBusy, OSError, ValueError):
+            return
+
+    def _begin_primary_cloak(self, state: dict, deadline: float | None) -> dict:
+        token, pids = state['token'], state['pids']
+        if os.path.lexists(self._cloak_state_path()):
+            rec_kwargs = {'deadline': deadline} if deadline is not None else {}
+            rec = self.emergency_uncloak_primary(force=False, _ignore_transitioning=True, **rec_kwargs)
+            if deadline is not None and (rec.get('error') == 'timed_out' or time.monotonic() >= deadline):
+                return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
+        if _deadline_expired(deadline):
+            return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
+        try:
+            write_kwargs = {'lock_timeout': _remaining(5.0, deadline)} if deadline is not None else {}
+            cloak_path = self._write_cloak_state(state, **write_kwargs)
+        except (FileExistsError, BusBusy) as exc:
+            if isinstance(exc, BusBusy) and _deadline_expired(deadline):
+                return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
+            return {'ok': False, 'cloaked': False, 'error': 'cloak_recovery_pending'}
+
+        try:
+            begin_timeout = _remaining(15.0, deadline)
+            if begin_timeout <= 0:
+                self._clear_cloak_state(token, lock_timeout=max(1.0, _remaining(5.0, deadline)))
+                return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
+            begin = self._run_helper('primary_cloak', 'begin', *map(str, pids), timeout=begin_timeout)
+            cloaked = bool(begin.get('cloaked'))
+            if cloaked:
+                hwnd = begin.get('hwnd')
+                state.update(
+                    hwnd=hwnd if type(hwnd) is int and hwnd > 0 else 0,
+                    orig_ex_style=int(begin.get('orig_ex_style', -1)), prev_fg=int(begin.get('prev_fg') or 0),
+                    was_iconic=bool(begin.get('was_iconic', False)), was_visible=begin.get('was_visible') is not False,
+                    was_topmost=bool(begin.get('was_topmost')), restore_maximized=bool(begin.get('restore_maximized')),
+                    orig_prev_hwnd=max(0, int(begin.get('orig_prev_hwnd') or 0)),
+                )
+                if begin.get('ok'):
+                    if _deadline_expired(deadline):
+                        self._end_primary_cloak(state, allow_missing_state=True)
+                        return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
+                    state.update(state='active', updated_at=utc_now())
+                    try:
+                        write_kwargs = {'lock_timeout': _remaining(5.0, deadline)} if deadline is not None else {}
+                        self._write_cloak_state(state, **write_kwargs)
+                    except (FileExistsError, BusBusy) as exc:
+                        self._end_primary_cloak(state, allow_missing_state=True)
+                        if isinstance(exc, BusBusy) and _deadline_expired(deadline):
+                            return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
+                        return {'ok': False, 'cloaked': False, 'error': 'cloak_recovery_pending'}
+                    if state['hwnd'] > 0:
+                        try:
+                            wd_kwargs = {'deadline': deadline} if deadline is not None else {}
+                            wd_started = self._spawn_cloak_watchdog(
+                                owner_pid=state['owner_pid'], cloak_path=cloak_path,
+                                max_lease_sec=state['lease_seconds'], token=token, **wd_kwargs,
+                            )
+                        except (_UiaHelperUnsafeError, ValueError) as exc:
+                            self._end_primary_cloak(state, allow_missing_state=True)
+                            return {
+                                'ok': False, 'cloaked': False, 'error': 'uia_helper_unsafe',
+                                'message': str(exc), 'watchdog_started': False,
+                            }
+                        except Exception as exc:
+                            begin = {**begin, 'watchdog_started': False, 'watchdog_error': str(exc)}
+                        else:
+                            if wd_started is False:
+                                begin = {**begin, 'watchdog_started': False, 'watchdog_error': 'helper_unavailable'}
+                            else:
+                                begin = {**begin, 'watchdog_started': True}
+                    return begin
+        except BaseException:
+            self._end_primary_cloak(state, allow_missing_state=True)
+            raise
+        if cloaked or begin.get('error') in ('uia_timeout', 'uia_empty_output', 'uia_invalid_json'):
+            self._end_primary_cloak(state, allow_missing_state=True)
+        else:
+            self._clear_cloak_state(token, lock_timeout=max(1.0, _remaining(5.0, deadline)))
+        if begin.get('error') == 'uia_timeout' and _deadline_expired(deadline):
+            return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
+        return begin
+
     @contextmanager
     def temporary_primary_cloak(self, *, lease_seconds: float | None = None, deadline: float | None = None):
         """Keep a background primary window renderable for the duration of a UI operation."""
@@ -900,7 +1004,7 @@ class GeminiDockDriver:
                 else:
                     self._cloak_cond.wait()
             if (self._cloak_transitioning or (self._primary_cloak_depth > 0 and self._cloak_owner_tid != tid)
-                    or (deadline is not None and time.monotonic() >= deadline
+                    or (_deadline_expired(deadline)
                         and not (self._primary_cloak_depth > 0 and self._cloak_owner_tid == tid))):
                 timed_out_waiting = True
             else:
@@ -924,126 +1028,27 @@ class GeminiDockDriver:
                     self._cloak_cond.notify_all()
             return
 
-        def end_cloak(*, allow_missing_state: bool = False) -> None:
-            try:
-                with self._cloak_file_lock(timeout=20.0):
-                    current = self._read_cloak_state()
-                    if current is not None:
-                        if (current.get('token') or '') != token:
-                            return
-                    elif not allow_missing_state or os.path.lexists(self._cloak_state_path()):
-                        return
-                    res = self._uncloak_with_retry_and_fallback(
-                        orig_ex=state['orig_ex_style'], prev_fg=state['prev_fg'], hwnd=state['hwnd'],
-                        was_iconic=state['was_iconic'], was_visible=state['was_visible'], fallback_pids=pids,
-                        was_topmost=state['was_topmost'], restore_maximized=state['restore_maximized'],
-                        orig_prev_hwnd=state['orig_prev_hwnd'], allowed_pids=set(pids) or None,
-                    )
-                    if res.get('confirmed'):
-                        with suppress(OSError, ValueError):
-                            self._clear_cloak_state_locked(token)
-            except (BusBusy, OSError, ValueError):
-                return
-
-        def begin_cloak() -> dict:
-            if os.path.lexists(self._cloak_state_path()):
-                rec_kwargs = {'deadline': deadline} if deadline is not None else {}
-                rec = self.emergency_uncloak_primary(force=False, _ignore_transitioning=True, **rec_kwargs)
-                if deadline is not None and (rec.get('error') == 'timed_out' or time.monotonic() >= deadline):
-                    return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
-            if deadline is not None and time.monotonic() >= deadline:
-                return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
-            try:
-                write_kwargs = {'lock_timeout': _remaining(5.0, deadline)} if deadline is not None else {}
-                cloak_path = self._write_cloak_state(state, **write_kwargs)
-            except (FileExistsError, BusBusy) as exc:
-                if isinstance(exc, BusBusy) and deadline is not None and time.monotonic() >= deadline:
-                    return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
-                return {'ok': False, 'cloaked': False, 'error': 'cloak_recovery_pending'}
-
-            try:
-                begin_timeout = _remaining(15.0, deadline)
-                if deadline is not None and begin_timeout <= 0:
-                    self._clear_cloak_state(token, lock_timeout=_remaining(5.0, deadline))
-                    return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
-                begin = self._run_helper('primary_cloak', 'begin', *map(str, pids), timeout=begin_timeout)
-                cloaked = bool(begin.get('cloaked'))
-                if cloaked:
-                    hwnd = begin.get('hwnd')
-                    state.update(
-                        hwnd=hwnd if type(hwnd) is int and hwnd > 0 else 0,
-                        orig_ex_style=int(begin.get('orig_ex_style', -1)), prev_fg=int(begin.get('prev_fg') or 0),
-                        was_iconic=bool(begin.get('was_iconic', False)), was_visible=begin.get('was_visible') is not False,
-                        was_topmost=bool(begin.get('was_topmost')), restore_maximized=bool(begin.get('restore_maximized')),
-                        orig_prev_hwnd=max(0, int(begin.get('orig_prev_hwnd') or 0)),
-                    )
-                    if begin.get('ok'):
-                        if deadline is not None and time.monotonic() >= deadline:
-                            end_cloak(allow_missing_state=True)
-                            return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
-                        state.update(state='active', updated_at=utc_now())
-                        try:
-                            write_kwargs = {'lock_timeout': _remaining(5.0, deadline)} if deadline is not None else {}
-                            self._write_cloak_state(state, **write_kwargs)
-                        except (FileExistsError, BusBusy) as exc:
-                            end_cloak(allow_missing_state=True)
-                            if isinstance(exc, BusBusy) and deadline is not None and time.monotonic() >= deadline:
-                                return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
-                            return {'ok': False, 'cloaked': False, 'error': 'cloak_recovery_pending'}
-                        if state['hwnd'] > 0:
-                            try:
-                                wd_kwargs = {'deadline': deadline} if deadline is not None else {}
-                                wd_started = self._spawn_cloak_watchdog(
-                                    owner_pid=state['owner_pid'], cloak_path=cloak_path,
-                                    max_lease_sec=lease, token=token, **wd_kwargs,
-                                )
-                            except (_UiaHelperUnsafeError, ValueError) as exc:
-                                end_cloak(allow_missing_state=True)
-                                return {
-                                    'ok': False, 'cloaked': False, 'error': 'uia_helper_unsafe',
-                                    'message': str(exc), 'watchdog_started': False,
-                                }
-                            except Exception as exc:
-                                begin = {**begin, 'watchdog_started': False, 'watchdog_error': str(exc)}
-                            else:
-                                if wd_started is False:
-                                    begin = {**begin, 'watchdog_started': False, 'watchdog_error': 'helper_unavailable'}
-                                else:
-                                    begin = {**begin, 'watchdog_started': True}
-                        return begin
-            except BaseException:
-                end_cloak(allow_missing_state=True)
-                raise
-            if cloaked or begin.get('error') in ('uia_timeout', 'uia_empty_output', 'uia_invalid_json'):
-                end_cloak(allow_missing_state=True)
-            else:
-                self._clear_cloak_state(token, lock_timeout=_remaining(5.0, deadline))
-            if begin.get('error') == 'uia_timeout' and deadline is not None and time.monotonic() >= deadline:
-                return {'ok': False, 'cloaked': False, 'error': 'timed_out'}
-            return begin
-
         entered = False
         cloaked = False
         try:
-            if deadline is not None and time.monotonic() >= deadline:
+            if _deadline_expired(deadline):
                 root_pid, pids = None, []
                 begin = {'ok': False, 'cloaked': False, 'error': 'timed_out'}
             else:
-                root_pid, pids = self._find_pids_before(deadline) if deadline is not None else self._find_primary_pids()
-                if deadline is not None and time.monotonic() >= deadline:
+                root_pid, pids = self._find_pids_before(deadline)
+                if _deadline_expired(deadline):
                     begin = {'ok': False, 'cloaked': False, 'error': 'timed_out'}
                 elif pids:
-                    token = secrets.token_hex(16)
                     lease = (self._PRIMARY_CLOAK_WATCHDOG_LEASE_SEC if lease_seconds is None
                              else max(1, min(3700, math.ceil(lease_seconds))))
                     state = {
-                        'state': 'pending', 'token': token, 'owner_pid': os.getpid(), 'pids': list(pids),
+                        'state': 'pending', 'token': secrets.token_hex(16), 'owner_pid': os.getpid(), 'pids': list(pids),
                         'owner_token': _process_token_win32(os.getpid()) or '',
                         'hwnd': 0, 'orig_ex_style': -1, 'prev_fg': 0, 'was_iconic': False, 'was_visible': True,
                         'was_topmost': False, 'restore_maximized': False, 'orig_prev_hwnd': 0, 'lease_seconds': lease,
                         'created_at': utc_now(), 'updated_at': utc_now(),
                     }
-                    begin = begin_cloak()
+                    begin = self._begin_primary_cloak(state, deadline)
                 else:
                     begin = {'cloaked': False, **self._pid_error()}
             entered = bool(begin.get('ok'))
@@ -1072,7 +1077,7 @@ class GeminiDockDriver:
             with self._cloak_cond:
                 self._cloak_transitioning = True
             try:
-                end_cloak()
+                self._end_primary_cloak(state)
             finally:
                 with self._cloak_cond:
                     self._primary_cloak_depth -= 1
