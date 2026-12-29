@@ -269,6 +269,7 @@ class MCPServer:
     MAX_HEADER_LINE_BYTES = MAX_HEADER_LINE_BYTES
     MAX_HEADERS = MAX_HEADERS
     MAX_CONCURRENT_WORKERS = 32
+    MAX_CANCEL_WORKERS = 16
     _EOF_DRAIN_TIMEOUT = 2.0
     _SHUTDOWN_CANCEL_TIMEOUT = 15.0
     _CLOAK_UNWIND_TIMEOUT = 5.0
@@ -285,12 +286,12 @@ class MCPServer:
         self.stdin: BinaryIO = stdin if stdin is not None else sys.stdin.buffer
         self.stdout: BinaryIO = stdout if stdout is not None else sys.stdout.buffer
         self.stderr = stderr if stderr is not None else sys.stderr
-        self.initialized = False
         self.protocol_version = DEFAULT_PROTOCOL_VERSION
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._inflight: dict = {}
         self._workers: dict[threading.Thread, str] = {}
+        self._active_cancel_task_ids: set[str] = set()
         self._pipe_closed = False
         self._cleanup_started = False
         self._shutting_down = threading.Event()
@@ -505,7 +506,7 @@ class MCPServer:
             else:
                 if not isinstance(raw_task_id, str) or not raw_task_id.strip():
                     raise _RPCError(-32602, 'Invalid params: "task_id" must be a non-empty string when provided.')
-                result = self.service.cancel_task(raw_task_id)
+                result = self.service.cancel_task(raw_task_id.strip())
             is_error = not bool(result.get('ok'))
         else:
             raise _RPCError(-32602, f'Unknown tool: {name}')
@@ -520,7 +521,7 @@ class MCPServer:
             'isError': is_error,
         }
 
-    def _cancel_server_tasks(self, cancel_event: threading.Event | None) -> dict:
+    def _signal_server_tasks(self, cancel_event: threading.Event | None) -> tuple[int, list[tuple[str, dict]]]:
         pre_task_inflight = 0
         extra_entries: list[tuple[str, dict]] = []
         with self._state_lock:
@@ -534,7 +535,24 @@ class MCPServer:
                         extra_entries.append((entry['task_id'], entry))
                 else:
                     pre_task_inflight += 1
+        return pre_task_inflight, extra_entries
 
+    @staticmethod
+    def _already_finished(result: dict) -> bool:
+        return result.get('cancelled') is False and result.get('ok') is True and result.get('stop_confirmed') is not False
+
+    @staticmethod
+    def _merge_cancel_result(result: dict, extra: dict) -> dict:
+        if result.get('status') == 'cancel_unconfirmed':
+            return result
+        if extra.get('status') == 'cancel_unconfirmed' or (
+            result.get('ok') and (not extra.get('ok') or (not result.get('cancelled') and extra.get('cancelled')))
+        ):
+            return dict(extra)
+        return result
+
+    def _cancel_server_tasks(self, cancel_event: threading.Event | None) -> dict:
+        pre_task_inflight, extra_entries = self._signal_server_tasks(cancel_event)
         try:
             result = dict(self.service.cancel_task(''))
         except Exception:
@@ -542,14 +560,20 @@ class MCPServer:
                 for _, entry in extra_entries:
                     entry['cancel_dispatched'] = False
             raise
+        finalized = set(result.pop('finalized_task_ids', ()))
         if not pre_task_inflight and not extra_entries:
             return result
         # A queued request may already have an ID but not yet be active in the service.
         task_ids = list(result.get('task_ids') or [])
-        if result.get('task_id') and result['task_id'] not in task_ids:
-            task_ids.append(result['task_id'])
+        if tid := result.get('task_id'):
+            if self._already_finished(result):
+                finalized.add(tid)
+            elif tid not in task_ids:
+                task_ids.append(tid)
         base_unconfirmed = not result.get('ok') or result.get('stop_confirmed') is False
         for idx, (tid, entry) in enumerate(extra_entries):
+            if tid in finalized:
+                continue
             if tid in task_ids:
                 if base_unconfirmed:
                     with self._state_lock:
@@ -560,21 +584,17 @@ class MCPServer:
             except Exception:
                 with self._state_lock:
                     for rem_tid, rem_entry in extra_entries[idx:]:
-                        if base_unconfirmed or rem_tid not in task_ids:
+                        if rem_tid not in finalized and (base_unconfirmed or rem_tid not in task_ids):
                             rem_entry['cancel_dispatched'] = False
                 raise
-            if isinstance(extra, dict) and (not extra.get('ok') or extra.get('stop_confirmed') is False):
+            if self._already_finished(extra):
+                finalized.add(tid)
+                continue
+            if not extra.get('ok') or extra.get('stop_confirmed') is False:
                 with self._state_lock:
                     entry['cancel_dispatched'] = False
             task_ids.append(tid)
-            if result.get('status') == 'cancel_unconfirmed':
-                continue
-            if extra.get('status') == 'cancel_unconfirmed' or (
-                result.get('ok') and (
-                    not extra.get('ok') or (not result.get('cancelled') and extra.get('cancelled'))
-                )
-            ):
-                result = dict(extra)
+            result = self._merge_cancel_result(result, extra)
         if len(task_ids) > 1:
             result['task_ids'] = task_ids
         if pre_task_inflight and not result.get('cancelled') and result.get('status') == 'idle':
@@ -583,17 +603,28 @@ class MCPServer:
                           cancelled_inflight_requests=pre_task_inflight)
         return result
 
-    def _start_worker(self, t: threading.Thread, *, tool_name: str) -> None:
+    def _start_worker(self, t: threading.Thread, *, tool_name: str, cancel_task_id: str = '') -> None:
         with self._state_lock:
             self._workers = {worker: name for worker, name in self._workers.items() if worker.is_alive()}
-            if tool_name != 'gemini_cancel_task':
-                active = sum(name != 'gemini_cancel_task' for name in self._workers.values())
-                if active >= self.MAX_CONCURRENT_WORKERS:
-                    raise RuntimeError('Concurrent request limit reached.')
+            cancelling = sum(name == 'gemini_cancel_task' for name in self._workers.values())
+            if tool_name == 'gemini_cancel_task':
+                if cancel_task_id in self._active_cancel_task_ids:
+                    raise RuntimeError('Cancellation already in progress for this task.')
+                if cancelling >= self.MAX_CANCEL_WORKERS:
+                    raise RuntimeError('Concurrent cancellation limit reached.')
+            elif len(self._workers) - cancelling >= self.MAX_CONCURRENT_WORKERS:
+                raise RuntimeError('Concurrent request limit reached.')
             t.start()
             self._workers[t] = tool_name
+            # The worker releases its ID under the same lock, even if it finishes immediately.
+            if cancel_task_id:
+                self._active_cancel_task_ids.add(cancel_task_id)
 
     def _spawn_cancel_worker(self, task_id: str, *, req_id=None) -> None:
+        task_id = task_id.strip()
+        if not task_id:
+            return
+
         def reset_dispatched() -> None:
             with self._state_lock:
                 if _is_valid_req_id(req_id):
@@ -605,7 +636,7 @@ class MCPServer:
                     if entry.get('task_id') == task_id:
                         entry['cancel_dispatched'] = False
 
-        def cancel() -> None:
+        def try_cancel() -> None:
             try:
                 res = self.service.cancel_task(task_id)
                 for delay in (0.1, 0.2):
@@ -629,10 +660,17 @@ class MCPServer:
                     f'status={res.get("status")!r} {detail}'
                 )
 
+        def cancel() -> None:
+            try:
+                try_cancel()
+            finally:
+                with self._state_lock:
+                    self._active_cancel_task_ids.discard(task_id)
+
         try:
             self._start_worker(
                 threading.Thread(target=cancel, name='gemini-subagent-cancel', daemon=True),
-                tool_name='gemini_cancel_task',
+                tool_name='gemini_cancel_task', cancel_task_id=task_id,
             )
         except RuntimeError as exc:
             reset_dispatched()
@@ -761,9 +799,7 @@ class MCPServer:
         params = params or {}
 
         if is_notification:
-            if method == 'notifications/initialized':
-                self.initialized = True
-            elif method == 'notifications/cancelled':
+            if method == 'notifications/cancelled':
                 self._handle_cancelled_notification(params)
             return None
 
@@ -879,6 +915,8 @@ class MCPServer:
                 with self._state_lock:
                     if self._inflight.get(req_key) is entry:
                         self._inflight.pop(req_key, None)
+                    if entry and entry.get('cancel_task_id'):
+                        self._active_cancel_task_ids.discard(entry['cancel_task_id'])
 
     def _dispatch_message(self, msg, framing: str) -> None:
         raw_tool_name = (
@@ -902,6 +940,12 @@ class MCPServer:
             return
 
         req_key = _req_key(msg['id'])
+        cancel_task_id = ''
+        if tool_name == 'gemini_cancel_task':
+            arguments = msg['params'].get('arguments')
+            if isinstance(arguments, dict) and isinstance(arguments.get('task_id'), str):
+                cancel_task_id = arguments['task_id'].strip()
+                entry['cancel_task_id'] = cancel_task_id
         t = threading.Thread(
             target=self._run_threaded_request,
             args=(msg, framing, req_key, entry),
@@ -909,7 +953,7 @@ class MCPServer:
             daemon=True,
         )
         try:
-            self._start_worker(t, tool_name=tool_name)
+            self._start_worker(t, tool_name=tool_name, cancel_task_id=cancel_task_id)
         except Exception as exc:
             with self._state_lock:
                 if self._inflight.get(req_key) is entry:

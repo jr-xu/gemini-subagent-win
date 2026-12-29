@@ -581,6 +581,29 @@ class TestMCPServer(MCPCase):
             self.assertEqual(status['id'], 1)
             self.assertEqual(json.loads(status['result']['content'][0]['text'])['status'], 'cancelled')
 
+    def test_cancel_all_skips_finalized_local_entries_and_excludes_finished_extras(self):
+        for mixed in (True, False):
+            with self.subTest(mixed=mixed):
+                server = mcp_mod.MCPServer(service=self.svc)
+                self.svc._active_tasks.clear()
+                ids = [f'{name}-{mixed}' for name in ('done', 'queued', 'draining')]
+                for i, tid in enumerate(ids):
+                    status = 'queued' if i == 1 else 'completed'
+                    self.db.create_dock_task(dict(task_id=tid, status=status,
+                                                  finished_at='' if i == 1 else cfg_mod.utc_now()))
+                    entry = server._register_request(i, 'gemini_run_task', 'jsonl', threaded=True)
+                    entry['task_id'] = tid
+                    if i == 0 or (mixed and i == 1):
+                        self.svc._active_tasks[tid] = dict(task_id=tid, status=status, cancel_event=entry['cancel_event'])
+                with mock.patch.object(self.svc, 'cancel_task', wraps=self.svc.cancel_task) as cancel:
+                    result = server._cancel_server_tasks(None)
+                expected = [mock.call('')] + ([] if mixed else [mock.call(ids[1])]) + [mock.call(ids[2])]
+                self.assertEqual(cancel.call_args_list, expected)
+                self.assertTrue(result['cancelled'])
+                self.assertEqual(result['task_id'], ids[1])
+                self.assertNotIn('task_ids', result)
+                self.assertNotIn('finalized_task_ids', result)
+
     def test_mcp_nonblocking_cancel_and_protocol_hardening(self):
         # 1. Real pipe-backed concurrent MCP test: ping & notifications/cancelled work while gemini_run_task is in flight!
         self.driver.on_fast_submit = None

@@ -433,6 +433,59 @@ class TestMCP(MCPCase):
                 self.assertIs(entry['cancel_dispatched'], not warn)
                 self.assertEqual('stop_lock_timeout' in log.getvalue(), warn)
 
+    def test_cancel_workers_share_id_dedup_and_have_a_separate_cap(self):
+        release = threading.Event()
+        entered = {tid: threading.Event() for tid in ('a', 'b')}
+
+        def cancel(task_id):
+            entered[task_id].set()
+            release.wait(5)
+            return dict(ok=True, cancelled=True, stop_confirmed=True, task_id=task_id)
+
+        self.service.cancel_task.side_effect = cancel
+        with self._mcp_pipe(self.service, release) as (server, send, receive, _, _):
+            self.assertEqual(server.MAX_CANCEL_WORKERS, 16)
+            server.MAX_CANCEL_WORKERS = 2
+            server.MAX_CONCURRENT_WORKERS = 1
+            send(call(1, 'gemini_cancel_task', task_id=' a '))
+            self.assertTrue(entered['a'].wait(3))
+            server._spawn_cancel_worker('a')
+            send(call(2, 'gemini_cancel_task', task_id='a'))
+            self.assertIn('already in progress', receive()['error']['message'])
+            server._spawn_cancel_worker(' b ')
+            self.assertTrue(entered['b'].wait(3))
+            server._spawn_cancel_worker('b')
+            send(call(3, 'gemini_cancel_task', task_id=' b'))
+            self.assertIn('already in progress', receive()['error']['message'])
+            send(call(4, 'gemini_cancel_task', task_id='c'))
+            rejected = receive()
+            self.assertEqual((rejected['id'], rejected['error']['code']), (4, -32603))
+            self.assertIn('limit', rejected['error']['message'])
+            server._spawn_cancel_worker('c')
+            self.assertEqual(server._active_cancel_task_ids, {'a', 'b'})
+            self.assertEqual(self.service.cancel_task.call_args_list, [mock.call('a'), mock.call('b')])
+            release.set()
+            self.assertEqual(receive()['id'], 1)
+            self.assertFalse(server._join_workers(time.monotonic() + 3))
+            self.assertFalse(server._active_cancel_task_ids)
+            send(call(5, 'gemini_cancel_task', task_id='a'))
+            self.assertFalse(receive()['result']['isError'])
+        self.assertFalse(server._inflight)
+        self.assertFalse(server._active_cancel_task_ids)
+
+    def test_cancel_worker_start_failure_releases_id_for_retry(self):
+        server = mcp.MCPServer(service=self.service, stdout=io.BytesIO(), stderr=io.StringIO())
+        with mock.patch.object(threading.Thread, 'start', side_effect=RuntimeError('no threads')):
+            server._spawn_cancel_worker('a')
+            server._dispatch_message(call(1, 'gemini_cancel_task', task_id='b'), 'jsonl')
+        self.assertFalse(server._active_cancel_task_ids)
+        self.assertFalse(server._inflight)
+        self.service.cancel_task.assert_not_called()
+        server._spawn_cancel_worker('a')
+        server._dispatch_message(call(1, 'gemini_cancel_task', task_id='b'), 'jsonl')
+        self.assertFalse(server._join_workers(time.monotonic() + 3))
+        self.assertCountEqual(self.service.cancel_task.call_args_list, [mock.call('a'), mock.call('b')])
+
     def test_worker_limit_rejects_only_excess_requests_and_allows_cancellation(self):
         entered, release = threading.Event(), threading.Event()
 
@@ -1125,6 +1178,12 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         info = self.service.dock_info()
         self.assertIn('t16_live', info['active_task_ids'])
         self.assertIn('t16_live', info['db_active_task_ids'])
+        old = '2000-01-01T00:00:00+00:00'
+        self.assertTrue(self.db.touch_dock_task_heartbeat('t16_live', timestamp=old))
+        live = self.service.get_task_status('t16_live')
+        self.assertEqual((live['status'], live['heartbeat_at'], live['finished_at']), ('cancelled', old, ''))
+        self.assertIs(live['stop_confirmed'], False)
+        self.assertEqual(self.service.followup('s16', 'busy')['error_code'], 'session_busy')
 
         self.db.create_dock_task(dict(
             task_id='t16_dead', session_id='s16', status='cancelled', finished_at='',
@@ -1133,6 +1192,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         status = self.service.get_task_status('t16_dead')
         self.assertEqual((status['status'], status['error_code']), ('interrupted', 'owner_exited'))
         self.assertTrue(status['finished_at'])
+        self.assertIs(status['stop_confirmed'], False)
 
     def test_f29_periodic_lock_contention_near_deadline_still_runs_final_inspection(self):
         now = [100.0]
@@ -1336,6 +1396,25 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertTrue(res_xproc['alive'])
         self.assertTrue(res_xproc.get('borrow_in_progress'))
         diag_xproc.assert_not_called()
+
+    def test_smoke_cloak_watchdog_failure_only_fails_a_cloaked_window(self):
+        for cloaked, started in ((True, False), (True, True), (False, False)):
+            opened = dict(ok=True, cloaked=cloaked, already_foreground=not cloaked, watchdog_started=started)
+            if not started:
+                opened['watchdog_error'] = 'watchdog unavailable'
+            with (
+                self.subTest(cloaked=cloaked, started=started),
+                mock.patch.object(self.driver, 'temporary_primary_cloak', return_value=nullcontext(opened)),
+            ):
+                res = self.service.smoke_check(test_cloak=True)
+                check = res['checks']['cloak_roundtrip']
+                self.assertIs(check['watchdog_started'], started)
+                self.assertEqual(check.get('watchdog_error'), opened.get('watchdog_error'))
+                self.assertIs(check['ok'], not cloaked or started)
+                self.assertIs(res['ok'], check['ok'])
+                if not check['ok']:
+                    self.assertEqual(res['error_code'], 'cloak_watchdog_failed')
+                    self.assertIn(opened['watchdog_error'], res['error_message'])
 
     def test_smoke_check_non_destructive_all_branches(self):
         diag_ok = {
@@ -1894,19 +1973,35 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
     def test_a3_03_cancel_interrupted_task_stops_unless_superseded_or_missing_conv(self):
         # 1. Cross-process cancel on interrupted task with known conv_id and no takeover stops Gemini.
         self.db.create_dock_session(dict(session_id='s_int1', cwd=str(self.project), conversation_id='conv_int1'))
-        self.db.create_dock_task(dict(
+        path = self.project / 'result.md'
+        reaped = self.db.create_dock_task(dict(
             task_id='t_int1', session_id='s_int1', status='interrupted', finished_at=cfg.utc_now(),
-            error_code='owner_exited',
+            error_code='owner_exited', cwd=str(self.project), result_path=str(path),
         ))
+        self.assertFalse(self.service.get_task_status('t_int1')['stop_confirmed'])
         res1 = self.service.cancel_task('t_int1')
         self.assertTrue(res1['ok'], res1)
         self.assertTrue(res1['stop_confirmed'])
         self.assertEqual(res1['status'], 'interrupted')
         self.assertEqual(self.driver.stop_conv_calls, ['conv_int1'])
+        stored = self.service.get_task_status('t_int1')
+        self.assertEqual(stored['error_code'], 'interrupted_stopped')
+        self.assertEqual(stored['finished_at'], reaped['finished_at'])
+        self.assertIs(stored['stop_confirmed'], True)
+        again = self.service.cancel_task('t_int1')
+        self.assertEqual((again['cancelled'], again['stop_confirmed'], again['status']), (False, True, 'interrupted'))
+        self.assertEqual(self.driver.stop_conv_calls, ['conv_int1'])
+        path.write_bytes(b'late reply')
+        self.service._reconcile_result(reaped)  # A poll already in flight before the stop.
+        with mock.patch.object(self.service, '_reconcile_result') as reconcile:
+            self.assertEqual(self.service.get_task_status('t_int1'), stored)
+            reconcile.assert_not_called()
 
         # If driver stop fails on interrupted task, stop_confirmed must be False (never lied as True).
+        self.db.create_dock_task(dict(task_id='t_fail', session_id='s_int1', status='interrupted',
+                                      finished_at=cfg.utc_now(), error_code='stale_lease_expired'))
         with mock.patch.object(self.driver, 'stop_conversation', return_value={'ok': False, 'error': 'stop_failed'}):
-            res_fail = self.service.cancel_task('t_int1')
+            res_fail = self.service.cancel_task('t_fail')
         self.assertFalse(res_fail['ok'])
         self.assertIs(res_fail['stop_confirmed'], False)
 
@@ -1916,7 +2011,9 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
             task_id='t_int1_new', session_id='s_int1', status='running',
             owner_pid=os.getpid(), owner_token=self.service._owner_token,
         ))
-        res_sup = self.service.cancel_task('t_int1')
+        self.db.create_dock_task(dict(task_id='t_sup', session_id='s_int1', status='interrupted',
+                                      finished_at=cfg.utc_now(), error_code='owner_exited'))
+        res_sup = self.service.cancel_task('t_sup')
         self.assertFalse(res_sup['ok'])
         self.assertIs(res_sup['stop_confirmed'], False)
         self.assertEqual(res_sup['error_code'], 'superseded_by_new_task')
@@ -1946,6 +2043,8 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         res_in = self.service.cancel_task('t_int2')
         self.assertTrue(res_in['ok'], res_in)
         self.assertTrue(res_in['stop_confirmed'])
+        self.assertEqual(self.db.get_dock_task('t_int2')['error_code'], 'interrupted_stopped')
+        self.assertFalse(self.service.cancel_task('t_int2')['cancelled'])
         self.assertEqual(self.driver.stop_conv_calls, ['conv_int2'])
 
     def test_a3_04_late_cancel_preserves_completed_and_stops_submitted_blocked_outside_lock(self):
