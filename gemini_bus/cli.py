@@ -1380,7 +1380,12 @@ def _print_dock_task_result(out_res: dict, as_json: bool) -> int:
         print(f"url={out_res['conversation_url']}")
     if out_res.get('blocked_url'):
         print(f"blocked_url={out_res['blocked_url']}")
-    if out_res.get('result_bytes') is not None:
+    if out_res.get('file_truncated'):
+        line = 'file_truncated=True'
+        if 'result_has_done' in out_res:
+            line += f" has_done={bool(out_res['result_has_done'])}"
+        print(line)
+    elif out_res.get('result_bytes') is not None:
         line = f"result_bytes={out_res['result_bytes']}"
         if 'result_has_done' in out_res:
             line += f" has_done={bool(out_res['result_has_done'])}"

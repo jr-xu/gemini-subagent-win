@@ -2861,15 +2861,57 @@ class TestDockService(IsolatedBusTestCase):
         )
         orig_lstat = Path.lstat
         with mock.patch.object(Path, 'lstat', lambda p: wof_stat if p == path else orig_lstat(p)):
-            size, has_done = dock_mod._inspect_result_tail(path, root_dir=self.proj)
-        self.assertEqual((size, has_done), (real_stat.st_size, True))
+            size, capped, has_done = dock_mod._inspect_result_tail(path, root_dir=self.proj)
+        self.assertEqual((size, capped, has_done), (real_stat.st_size, False, True))
 
         # 2. Real name-surrogate reparse point (directory junction) is rejected.
         target = self.tmp / 'f24_junc_target'
         target.mkdir()
         junc = self.proj / 'junc_result.md'
         self._mk_junction(junc, target)
-        self.assertEqual(dock_mod._inspect_result_tail(junc, root_dir=self.proj), (0, False))
+        self.assertEqual(dock_mod._inspect_result_tail(junc, root_dir=self.proj), (0, False, False))
+
+    def test_oversized_result_surfaces_file_truncated_and_false_has_done(self):
+        oversized = self.proj / 'big_result.md'
+        oversized.write_bytes(b'x' * dock_mod.MAX_RESULT_BYTES + b'\nDONE\n')
+        size, capped, has_done = dock_mod._inspect_result_tail(oversized, root_dir=self.proj, check_done=True)
+        self.assertEqual((size, capped, has_done), (oversized.stat().st_size, True, False))
+
+        # Active running task with oversized result.md -> file_truncated=True, omits result_bytes & result_has_done.
+        self.db.create_dock_session({'session_id': 's_big', 'cwd': str(self.proj)})
+        self.db.create_dock_task({
+            'task_id': 't_big_run', 'session_id': 's_big', 'status': 'running',
+            'cwd': str(self.proj), 'result_path': str(oversized),
+            'owner_pid': os.getpid(), 'owner_token': self.svc._owner_token, 'heartbeat_at': cfg_mod.utc_now(),
+        })
+        st_run = self.svc.get_task_status('t_big_run')
+        self.assertEqual(st_run['status'], 'running')
+        self.assertIs(st_run.get('file_truncated'), True)
+        self.assertNotIn('result_bytes', st_run)
+        self.assertNotIn('result_has_done', st_run)
+
+        # Non-completed terminal task with oversized result.md (even ending in DONE) ->
+        # file_truncated=True, result_has_done=False, no result_bytes, never reconciles to completed.
+        for status, err_code in (('timed_out', 'timed_out'), ('failed', 'result_too_large'), ('cancelled', 'cancelled')):
+            tid = f't_big_{status}'
+            self.db.create_dock_task({
+                'task_id': tid, 'session_id': 's_big', 'status': status, 'error_code': err_code,
+                'cwd': str(self.proj), 'result_path': str(oversized), 'finished_at': cfg_mod.utc_now(),
+            })
+            st = self.svc.get_task_status(tid)
+            self.assertEqual(st['status'], status)
+            self.assertIs(st.get('file_truncated'), True)
+            self.assertIs(st.get('result_has_done'), False)
+            self.assertNotIn('result_bytes', st)
+
+        # Completed task never attaches file_truncated / result_bytes / result_has_done.
+        self.db.create_dock_task({
+            'task_id': 't_big_done', 'session_id': 's_big', 'status': 'completed',
+            'cwd': str(self.proj), 'result_path': str(oversized), 'finished_at': cfg_mod.utc_now(),
+        })
+        st_done = self.svc.get_task_status('t_big_done')
+        for key in ('file_truncated', 'result_bytes', 'result_has_done'):
+            self.assertNotIn(key, st_done)
 
     def test_host_commands_false_skips_worker_watch_and_command_instructions(self):
         svc = dock_mod.GeminiDockService(driver=self.driver, db=self.db, cfg=None)

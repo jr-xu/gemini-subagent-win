@@ -2398,3 +2398,20 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertEqual(self.driver.stop_conv_calls, [conv_id])
         self.assertEqual(len(created_tids), 1)
         self.assertEqual(self.db.get_dock_task(created_tids[0])['status'], 'interrupted')
+
+    def test_mcp_task_status_surfaces_file_truncated_for_oversized_result(self):
+        oversized = self.project / 'oversized_mcp_result.md'
+        oversized.write_bytes(b'y' * dock.MAX_RESULT_BYTES + b'\nDONE\n')
+        self.db.create_dock_session({'session_id': 's_mcp_big', 'cwd': str(self.project)})
+        self.db.create_dock_task({
+            'task_id': 't_mcp_big', 'session_id': 's_mcp_big', 'status': 'timed_out', 'error_code': 'timed_out',
+            'cwd': str(self.project), 'result_path': str(oversized), 'finished_at': cfg.utc_now(),
+        })
+        srv = mcp.MCPServer(service=self.service)
+        resp = srv._dispatch_tool('gemini_task_status', {'task_id': 't_mcp_big'})
+        self.assertFalse(resp['isError'])
+        payload = json.loads(resp['content'][0]['text'])
+        self.assertEqual(payload['status'], 'timed_out')
+        self.assertIs(payload.get('file_truncated'), True)
+        self.assertIs(payload.get('result_has_done'), False)
+        self.assertNotIn('result_bytes', payload)

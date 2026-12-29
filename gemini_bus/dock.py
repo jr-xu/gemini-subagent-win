@@ -708,8 +708,8 @@ def _read_result_file_checked(
     return raw.decode('utf-8-sig', errors='replace').replace('\r\n', '\n').replace('\r', '\n').strip(), '', '', True
 
 
-def _inspect_result_tail(path: Path, *, root_dir: Path | None = None, check_done: bool = True) -> tuple[int, bool]:
-    """O(1) inspection of result.md returning (size_bytes, has_done_marker).
+def _inspect_result_tail(path: Path, *, root_dir: Path | None = None, check_done: bool = True) -> tuple[int, bool, bool]:
+    """O(1) inspection of result.md returning (size_bytes, capped, has_done_marker).
 
     When check_done is False, performs a safe stat-only probe without reading file bytes.
     """
@@ -717,21 +717,23 @@ def _inspect_result_tail(path: Path, *, root_dir: Path | None = None, check_done
         with ExitStack() as stack:
             _pin_handoff_path(root_dir, path, stack)
             st = path.lstat()
-            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_RESULT_BYTES:
-                return 0, False
+            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                return 0, False, False
             with _open_regular_readonly(path) as f:
                 fs = os.fstat(f.fileno())
-                if not os.path.samestat(st, fs) or not 0 < fs.st_size <= MAX_RESULT_BYTES:
-                    return 0, False
+                if not os.path.samestat(st, fs) or fs.st_size <= 0:
+                    return 0, False, False
+                if fs.st_size > MAX_RESULT_BYTES:
+                    return int(fs.st_size), True, False
                 if not check_done:
-                    return int(fs.st_size), False
+                    return int(fs.st_size), False, False
                 start = max(0, fs.st_size - _DONE_TAIL_BYTES)
                 f.seek(start)
                 tail = f.read(_DONE_TAIL_BYTES)
             text = tail.decode('utf-8-sig' if start == 0 else 'utf-8', errors='replace')
-            return int(fs.st_size), _has_done_marker(text, truncated_prefix=start > 0)
+            return int(fs.st_size), False, _has_done_marker(text, truncated_prefix=start > 0)
     except (OSError, ValueError):
-        return 0, False
+        return 0, False, False
 
 
 def _attach_result_progress(out: dict) -> None:
@@ -743,8 +745,12 @@ def _attach_result_progress(out: dict) -> None:
         return
     root = Path(str(out['cwd']).strip()) if str(out.get('cwd') or '').strip() else None
     active = status in ('queued', 'running')
-    size, has_done = _inspect_result_tail(Path(raw_result), root_dir=root, check_done=not active)
-    if size > 0:
+    size, capped, has_done = _inspect_result_tail(Path(raw_result), root_dir=root, check_done=not active)
+    if capped:
+        out['file_truncated'] = True
+        if not active:
+            out['result_has_done'] = False
+    elif size > 0:
         out['result_bytes'] = size
         if not active:
             out['result_has_done'] = has_done

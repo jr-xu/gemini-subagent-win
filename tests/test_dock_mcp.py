@@ -125,6 +125,44 @@ class TestRepoHygiene(IsolatedBusTestCase):
         self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
         self.assertEqual(raw.decode('utf-8'), shims_mod.render_instructions(False))
 
+    def test_skill_contracts(self):
+        import gemini_bus.mcp_server as mcp_mod
+
+        skill_path = REPO_ROOT / 'skills' / 'gemini-subagent' / 'SKILL.md'
+        self.assertTrue(skill_path.is_file(), 'Missing skills/gemini-subagent/SKILL.md')
+        raw = skill_path.read_bytes()
+        self.assertFalse(raw.startswith(b'\xef\xbb\xbf'))
+        self.assertNotIn(b'\r\n', raw)
+        text = raw.decode('utf-8')
+        lines = text.splitlines()
+        self.assertLessEqual(len(lines), 90, f'SKILL.md exceeded 90-line budget: {len(lines)} lines')
+
+        # All MCP tool names registered in TOOL_DEFINITIONS must be documented in SKILL.md.
+        for tool in mcp_mod.TOOL_DEFINITIONS:
+            self.assertIn(tool['name'], text, f"Missing MCP tool {tool['name']} in SKILL.md")
+
+        # Core gemini_dock_info health fields, zero-token CLI wait, handoff contract, and CLI fallback flags.
+        for token in (
+            'default_model', 'bus_worker_alive', 'mounted_folders', 'has_doc', 'has_input',
+            'iconic', 'busy', 'active_task_ids',
+            'dock wait', '--any', 'result_path', 'result.md', 'DONE', 'wait_seconds', '165s',
+            'host_commands', 'request_id', '--detach', '--omit-reply', '--prompt-file',
+        ):
+            self.assertIn(token, text, f'Missing contract token {token!r} in SKILL.md')
+
+        # Key Windows primary-desktop error codes must remain in the recovery reference.
+        for code in (
+            'needs_login', 'needs_approval', 'window_blocked_by_approval', 'user_draft_present',
+            'dock_busy', 'startup_timeout', 'timed_out', 'interrupted', 'missing_done_marker',
+            'ambiguous', 'recursion_blocked', 'cancel_unconfirmed', 'session_busy',
+            'request_id_conflict', 'worker_not_running', 'config_error', 'result_too_large',
+        ):
+            self.assertIn(code, text, f'Missing error code {code!r} in SKILL.md')
+
+        # Guard against regression back to hardcoded models or removed UIA chat fallback.
+        for forbidden in ('model: "neon"', '"helium"', '"carbon"', 'reply_source: "uia"', 'result_file_missing'):
+            self.assertNotIn(forbidden, text, f'Forbidden stale token {forbidden!r} in SKILL.md')
+
 
 if __name__ == '__main__':
     unittest.main()
