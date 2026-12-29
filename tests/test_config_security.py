@@ -95,6 +95,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
         with (
             mock.patch.dict(os.environ, USERNAME='Users', USERDOMAIN='BUILTIN', COMPUTERNAME='SPOOF'),
             mock.patch.object(cfg_mod, '_win32_user_identity', return_value=('REAL\\Alice', 'S-1-5-21-1')),
+            mock.patch.object(cfg_mod, '_file_owner_sid_win32', return_value=('S-1-5-21-1', '')),
             mock.patch.object(cfg_mod, '_localized_privileged_names', return_value={'builtin\\administratoren'}),
             mock.patch.object(cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, acl)),
         ):
@@ -107,6 +108,9 @@ class TestConfigSecurity(IsolatedBusTestCase):
         sid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
         pyw = self.proj_a / 'pythonw.exe'
         pyw.touch()
+        pkg = self.app / 'gemini_bus'
+        pkg.mkdir()
+        (pkg / 'run.py').touch()
         names = [r'NT SERVICE\TrustedInstaller', sid, r'Dienst\Installateur']
 
         def lookup(system, ptr, name, size, domain, domain_size, use):
@@ -124,6 +128,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
             mock.patch.object(cfg_mod, '_win_dll', return_value=api),
             mock.patch.object(cfg_mod, '_system32_exe', return_value=Path('icacls.exe')),
             mock.patch.object(cfg_mod, '_win32_user_identity', return_value=('DOMAIN\\Me', 'S-1-5-21-1')),
+            mock.patch.object(cfg_mod, '_file_owner_sid_win32', return_value=(sid, '')),
             mock.patch.object(subprocess, 'run', side_effect=inspect),
         ):
             self.assertTrue(self.real_check_startup_pythonw_acl(pyw)['ok'])
@@ -132,6 +137,35 @@ class TestConfigSecurity(IsolatedBusTestCase):
                 self.assertEqual(cfg_mod._inspect_dir_acl(directory)[1], names)
             names.append('Everyone')
             self.assertFalse(self.real_check_startup_pythonw_acl(pyw)['ok'])
+
+    def test_owner_sid_required_even_with_clean_dacl(self):
+        pyw = self.proj_a / 'pythonw.exe'
+        pyw.touch()
+        current = 'S-1-5-21-1'
+        self.enterContext(mock.patch.object(cfg_mod, '_win32_user_identity', return_value=('DOMAIN\\Me', current)))
+        self.enterContext(mock.patch.object(cfg_mod, '_inspect_path_dacl', return_value=([], {})))
+        owner = self.enterContext(mock.patch.object(cfg_mod, '_file_owner_sid_win32'))
+        for sid in (current, 'S-1-5-18', 'S-1-5-32-544', cfg_mod._TRUSTED_INSTALLER_SID):
+            with self.subTest(sid=sid):
+                owner.return_value = (sid, '')
+                private = sid != cfg_mod._TRUSTED_INSTALLER_SID
+                self.assertEqual(cfg_mod.check_dir_acl(self.state)['ok'], private)
+                self.assertEqual(cfg_mod.check_file_acl_private(pyw)['ok'], private)
+                self.assertTrue(self.real_check_startup_pythonw_acl(pyw)['ok'])
+
+        for result in (('S-1-5-21-2', ''), ('', ''), ('', 'access denied')):
+            with self.subTest(result=result):
+                owner.return_value = result
+                for report in (cfg_mod.check_dir_acl(self.state), cfg_mod.check_dir_acl(self.app, check_read=False),
+                               cfg_mod._check_file_write_acl(pyw)):
+                    self.assertFalse(report['ok'], report)
+                    self.assertIn(result[0] or result[1] or 'SID', '\n'.join(report['warnings']))
+        owner.return_value = ('S-1-5-21-2', '')
+        with mock.patch.object(cfg_mod, '_tighten_dir_acl', return_value='') as tighten:
+            report = cfg_mod.ensure_private_dir_acl(self.state)
+        tighten.assert_called_once()
+        self.assertFalse(report['ok'], report)
+        self.assertFalse(report['tightened'])
 
     def test_version_dll_initialized_once_across_threads(self):
         barrier = threading.Barrier(8)
@@ -943,6 +977,24 @@ class TestConfigSecurity(IsolatedBusTestCase):
                 expected.unlink()
             self.assertEqual(cfg_mod.discover_pythonw(), py)
 
+    def test_discover_pythonw_passively_checks_python_fallback_before_startup_acl(self):
+        entry = self.app / 'gemini_bus/run.py'
+        entry.parent.mkdir()
+        entry.touch()
+        py = Path(shutil.copyfile(sys.executable, self.proj_a / 'python.exe'))
+        pyw = Path(shutil.copyfile(Path(sys.executable).with_name('pythonw.exe'), self.proj_a / 'pythonw.exe'))
+        spoof = Path(shutil.copyfile(pyw, self.proj_b / 'python.exe'))
+        with (
+            mock.patch.object(sys, 'executable', str(self.tmp / '.venv/Scripts/python.exe')),
+            mock.patch.object(cfg_mod, '_installed_python_candidates', return_value=[spoof, py]),
+            mock.patch.object(subprocess, 'run', side_effect=AssertionError('unexpected executable probe')),
+            mock.patch.object(startup_mod, 'check_startup_app_root_acl', return_value={'ok': False}),
+        ):
+            self.assertEqual(cfg_mod.discover_python(execute_probe=False), py)
+            self.assertEqual(cfg_mod.discover_pythonw(), pyw)
+            with self.assertRaises(PermissionError):
+                startup_mod.install_startup()
+
     def test_f23_discover_python_semver_reparse_probe_and_versioned_exe(self):
         # 1. Versioned current python3.14.exe reused when sys.version_info >= (3, 11)
         ver_dir = self.tmp / 'ver_py'
@@ -1187,8 +1239,8 @@ class TestConfigSecurity(IsolatedBusTestCase):
         real_dir.mkdir()
         real_py = real_dir / 'python.exe'
         real_pyw = real_dir / 'pythonw.exe'
-        real_py.write_bytes(b'py')
-        real_pyw.write_bytes(b'pyw')
+        shutil.copyfile(sys.executable, real_py)
+        shutil.copyfile(Path(sys.executable).with_name('pythonw.exe'), real_pyw)
         junc_dir = self.tmp / 'cpython-3.14-junc'
         self._mk_junction(junc_dir, real_dir)
 

@@ -1146,8 +1146,8 @@ class _VS_FIXEDFILEINFO(ctypes.Structure):
     )]
 
 
-def _is_pythonw_pe_311_plus(path: Path) -> bool:
-    """Passively verify CPython 3.11+ pythonw PE version resources without executing the binary."""
+def _is_python_pe_311_plus(path: Path, exe_re: re.Pattern[str]) -> bool:
+    """Passively verify CPython 3.11+ PE version resources without executing the binary."""
     if os.name != 'nt':
         return False
     dll = _win_dll('version')
@@ -1197,9 +1197,13 @@ def _is_pythonw_pe_311_plus(path: Path) -> bool:
         product = query_str(lang, cp, 'ProductName')
         orig_name = query_str(lang, cp, 'OriginalFilename')
         if 'python' in product.casefold():
-            if not orig_name or _PYTHONW_EXE_RE.fullmatch(orig_name):
+            if not orig_name or exe_re.fullmatch(orig_name):
                 return True
     return False
+
+
+def _is_pythonw_pe_311_plus(path: Path) -> bool:
+    return _is_python_pe_311_plus(path, _PYTHONW_EXE_RE)
 
 
 def _is_real_regular_file(path: Path) -> bool:
@@ -1332,7 +1336,7 @@ def _installed_python_candidates(exe_name: str) -> Iterable[Path]:
             yield entry / exe_name
 
 
-def discover_python() -> Path | None:
+def discover_python(*, execute_probe: bool = True) -> Path | None:
     """Dynamically find real Python 3.11+ (avoiding Windows Store stubs and reparse ancestors)."""
     cur = Path(sys.executable)
     if _PYTHONW_EXE_RE.fullmatch(cur.name):
@@ -1347,13 +1351,17 @@ def discover_python() -> Path | None:
             return resolved_cur
     for path in _installed_python_candidates('python.exe'):
         cand = _resolve_trusted_python_exe(path)
-        if cand is not None and _PYTHON_EXE_RE.fullmatch(cand.name) and _is_python_311_plus(cand):
+        if cand is None or not _PYTHON_EXE_RE.fullmatch(cand.name):
+            continue
+        valid = _is_python_311_plus(cand) if execute_probe else _is_python_pe_311_plus(cand, _PYTHON_EXE_RE)
+        if valid:
             return cand
     return None
 
 
 def discover_pythonw() -> Path | None:
-    py = discover_python()
+    # Discovery runs before startup ACL checks. Never execute either interpreter here.
+    py = discover_python(execute_probe=False)
     if py:
         names = ['pythonw.exe']
         versioned = re.sub(r'^python', 'pythonw', py.name, flags=re.I)
@@ -1363,7 +1371,6 @@ def discover_pythonw() -> Path | None:
             pw = _resolve_trusted_python_exe(py.with_name(name))
             if pw is not None and _PYTHONW_EXE_RE.fullmatch(pw.name):
                 return pw
-    # Discovery can run before startup ACL checks. Never execute a pythonw candidate here.
     for path in _installed_python_candidates('pythonw.exe'):
         pw = _resolve_trusted_python_exe(path)
         if pw is not None and _PYTHONW_EXE_RE.fullmatch(pw.name) and _is_pythonw_pe_311_plus(pw):
@@ -1553,6 +1560,8 @@ def _decode_icacls(output: str | bytes) -> str:
         return output.decode(locale.getencoding(), errors='replace')
 
 
+_SYSTEM_SID = 'S-1-5-18'
+_ADMIN_SID = 'S-1-5-32-544'
 _TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 
 
@@ -1719,17 +1728,18 @@ def _inspect_dir_acl(target_dir: Path, *, check_read: bool | None = None) -> tup
         }
         return acl, explicit_list
 
-    if not os.path.lexists(target):
-        return report()
     try:
         st = target.lstat()
         if is_name_surrogate_reparse(st) or not stat.S_ISDIR(st.st_mode):
             warnings.append(f'目标目录不能是符号链接、联接点或非目录: {target}')
             return report()
+    except FileNotFoundError:
+        return report()
     except OSError as exc:
         warnings.append(f'{target}: 检查目录失败: {exc}')
         return report()
 
+    _check_owner_sid(target, warnings, check_read=check_read)
     dacl_warnings, dacl_explicit = _inspect_path_dacl(target, check_read=check_read)
     warnings.extend(dacl_warnings)
     explicit.update(dacl_explicit)
@@ -1763,6 +1773,26 @@ def _file_owner_sid_win32(path: Path) -> tuple[str, str]:
     finally:
         if p_sd.value:
             kernel.LocalFree(p_sd)
+
+
+def _check_owner_sid(target: Path, warnings: list[str], *, check_read: bool) -> str:
+    """An untrusted owner can rewrite even a restrictive DACL."""
+    if os.name != 'nt':
+        return ''
+    try:
+        owner_sid, error = _file_owner_sid_win32(target)
+    except OSError as exc:
+        owner_sid, error = '', str(exc)
+    if error or not owner_sid:
+        warnings.append(f'{target}: 无法验证所有者 SID: {error or "unknown"}')
+        return owner_sid
+    _, current_sid = _win32_user_identity()
+    trusted = {current_sid.upper(), _SYSTEM_SID, _ADMIN_SID}
+    if not check_read:
+        trusted.add(_TRUSTED_INSTALLER_SID)
+    if owner_sid.upper() not in trusted:
+        warnings.append(f'{target}: 所有者 SID 未受信任: {owner_sid}')
+    return owner_sid
 
 
 def check_file_acl_private(path: Path) -> dict:
@@ -1805,17 +1835,7 @@ def check_file_acl_private(path: Path) -> dict:
                 warnings.append(f'目标文件在校验期间发生变化或类型不合法: {target}')
                 return report()
 
-            owner_sid, owner_err = _file_owner_sid_win32(target)
-            if owner_err:
-                warnings.append(f'{target}: {owner_err}')
-            else:
-                _, current_sid = _win32_user_identity()
-                allowed_owners = {'s-1-5-18', 's-1-5-32-544'}
-                if current_sid:
-                    allowed_owners.add(current_sid.casefold())
-                if not owner_sid or owner_sid.casefold() not in allowed_owners:
-                    warnings.append(f'{target}: 文件所有者 SID 未受信任: {owner_sid or "unknown"}')
-
+            owner_sid = _check_owner_sid(target, warnings, check_read=True)
             dacl_warnings, _ = _inspect_path_dacl(target, check_read=True)
             warnings.extend(dacl_warnings)
 
@@ -1894,6 +1914,7 @@ def _check_file_write_acl(target_file: Path) -> dict:
     except OSError as exc:
         warnings_list.append(f'{target}: 检查文件失败: {exc}')
         return report()
+    _check_owner_sid(target, warnings_list, check_read=False)
     dacl_warnings, dacl_explicit = _inspect_path_dacl(target, check_read=False)
     warnings_list.extend(dacl_warnings)
     explicit.update(dacl_explicit)
@@ -1904,13 +1925,43 @@ def check_app_root_acl(app_root: Path | None = None) -> dict:
     root = Path(app_root) if app_root is not None else APP_ROOT
     acl = check_dir_acl(root, check_read=False)
     pkg = root / 'gemini_bus'
-    if not _is_real_dir(root) or not os.path.lexists(pkg):
+    if not _is_real_dir(root):
+        if acl['ok']:
+            acl['warnings'].append(f'{root}: 无法验证安装目录')
+            acl['ok'] = False
         return acl
-    pkg_acl, _ = _inspect_dir_acl(pkg, check_read=False)
-    checks = [pkg_acl]
-    entry = pkg / 'run.py'
-    if _is_real_dir(pkg) and os.path.lexists(entry):
-        checks.append(_check_file_write_acl(entry))
+    # -B prevents writes but Python still imports existing bytecode.
+    cache = pkg / '__pycache__'
+    cache_seen = False
+    checks = []
+    for directory, suffix in ((pkg, '.py'), (cache, '.pyc')):
+        if directory == cache and not cache_seen and not os.path.lexists(cache):
+            break
+        directory_acl, _ = _inspect_dir_acl(directory, check_read=False)
+        checks.append(directory_acl)
+        if not _is_real_dir(directory):
+            if directory_acl['ok']:
+                directory_acl['warnings'].append(f'{directory}: 无法验证启动目录')
+                directory_acl['ok'] = False
+            break
+        if directory == pkg:
+            checks.append(_check_file_write_acl(pkg / 'run.py'))
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name = entry.name.casefold()
+                    if directory == pkg and name == cache.name:
+                        cache_seen = True
+                    elif name.endswith(suffix) and entry.name != 'run.py':
+                        checks.append(_check_file_write_acl(Path(entry.path)))
+                    elif directory == cache:
+                        st = entry.stat(follow_symlinks=False)
+                        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                            directory_acl['warnings'].append(f'缓存条目不是普通文件: {entry.path}')
+                            directory_acl['ok'] = False
+        except OSError as exc:
+            directory_acl['warnings'].append(f'{directory}: 扫描启动文件失败: {exc}')
+            directory_acl['ok'] = False
     for check in checks:
         if not check['ok']:
             acl['warnings'].extend(check['warnings'])
