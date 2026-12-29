@@ -43,7 +43,7 @@ class TestMCPServer(MCPCase):
         self.db._conn.execute('PRAGMA synchronous = OFF')
         self.addCleanup(self.db.close)
         self.driver = FakeFastSubmitDriver()
-        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('FILE_REPLY_OK', encoding='utf-8')
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('FILE_REPLY_OK\nDONE\n', encoding='utf-8')
         self.cfg = cfg_mod.normalize_config()
         self.svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver, cfg=self.cfg)
         orig_sync = dock_mod.sync_channel
@@ -491,9 +491,9 @@ class TestMCPServer(MCPCase):
             self._wait_until(lambda: not server._inflight, 'submit RPC did not finish')
             send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=1)))
             self.assertFalse(call(2, 'gemini_task_status', task_id=first['task_id'])['stop_confirmed'])
-            Path(first['result_path']).write_bytes(b'complete')
+            Path(first['result_path']).write_bytes(b'complete\nDONE\n')
             done = call(3, 'gemini_task_status', task_id=first['task_id'], include_reply=True)
-            self.assertEqual((done['reply_text'], done['turns'], done['stop_confirmed']), ('complete', 1, True))
+            self.assertEqual((done['reply_text'], done['turns'], done['stop_confirmed']), ('complete\nDONE', 1, True))
             self.assertFalse(self.driver.stop_conv_calls)
             follow = call(4, 'gemini_followup', prompt='next', session_id=first['session_id'])
             self.assertEqual((follow['status'], follow['turns']), ('running', 1))
@@ -556,7 +556,7 @@ class TestMCPServer(MCPCase):
 
     def test_lightweight_status_reconciles_disk_and_keeps_full_reply_available(self):
         server = mcp_mod.MCPServer(service=self.svc)
-        text = '第一行\nsecond line'
+        text = '第一行\nsecond line\nDONE'
         path = self.proj / 'result.md'
         path.write_bytes(text.encode('utf-8'))
         self.db.create_dock_session(dict(session_id='session', cwd=str(self.proj)))
@@ -576,7 +576,7 @@ class TestMCPServer(MCPCase):
         self.assertIs(light['reply_omitted'], True)
         self.assertEqual(light['reply_chars'], len(text))
         self.assertEqual((light['status'], light['ok'], light['turns']), ('completed', True, 1))
-        self.assertEqual((light['summary'], light['reply_source']), ('第一行 second line', 'result_file'))
+        self.assertEqual((light['summary'], light['reply_source']), ('第一行 second line DONE', 'result_file'))
         self.assertEqual(status(include_reply=False), light)
         self.assertFalse(self.svc._find_busy_session_task('session'))
         path.unlink()
@@ -586,7 +586,7 @@ class TestMCPServer(MCPCase):
 
     def test_status_reconciliation_does_not_block_ping_or_cancel(self):
         path = self.proj / 'result.md'
-        path.write_bytes(b'pending reply')
+        path.write_bytes(b'pending reply\nDONE\n')
         self.db.create_dock_task(dict(task_id='pending', status='queued', cwd=str(self.proj), result_path=str(path)))
         entered, release = threading.Event(), threading.Event()
         read = dock_mod._read_result_file_checked
@@ -738,7 +738,7 @@ class TestMCPServer(MCPCase):
         def gated_submit(rec):
             a_entered_wait.set()
             if gate_a.wait(8):
-                rec['result_path'].write_text('finished A', encoding='utf-8')
+                rec['result_path'].write_text('finished A\nDONE\n', encoding='utf-8')
 
         self.driver.on_fast_submit = gated_submit
 
@@ -954,7 +954,7 @@ class TestMCPServer(MCPCase):
             )
             rec_a = next(r for r in submits_seen if 'RPC A' in r['text'])
             rec_b = next(r for r in submits_seen if 'RPC B' in r['text'])
-            rec_b['result_path'].write_text('MCP_CONC_B', encoding='utf-8')
+            rec_b['result_path'].write_text('MCP_CONC_B\nDONE\n', encoding='utf-8')
             first_resp = recv_rpc()
             self.assertEqual(first_resp['id'], 102)
             p_b = json.loads(first_resp['result']['content'][0]['text'])
@@ -962,9 +962,9 @@ class TestMCPServer(MCPCase):
             self.assertEqual(p_b['mode'], 'task')
             self.assertEqual(p_b['model'], 'neon')
             self.assertEqual(p_b['reply_source'], 'result_file')
-            self.assertEqual(p_b['reply_text'], 'MCP_CONC_B')
+            self.assertEqual(p_b['reply_text'], 'MCP_CONC_B\nDONE')
 
-            rec_a['result_path'].write_text('MCP_CONC_A', encoding='utf-8')
+            rec_a['result_path'].write_text('MCP_CONC_A\nDONE\n', encoding='utf-8')
             second_resp = recv_rpc()
             self.assertEqual(second_resp['id'], 101)
             p_a = json.loads(second_resp['result']['content'][0]['text'])
@@ -972,7 +972,7 @@ class TestMCPServer(MCPCase):
             self.assertEqual(p_a['mode'], 'task')
             self.assertEqual(p_a['model'], 'neon')
             self.assertEqual(p_a['reply_source'], 'result_file')
-            self.assertEqual(p_a['reply_text'], 'MCP_CONC_A')
+            self.assertEqual(p_a['reply_text'], 'MCP_CONC_A\nDONE')
             self.assertNotEqual(p_a['conversation_id'], p_b['conversation_id'])
 
     def test_mcp_cancel_and_notification_no_deadlock_during_submit(self):
@@ -988,7 +988,7 @@ class TestMCPServer(MCPCase):
             if len(submits) == 3:
                 entered.set()
                 if release.wait(8):
-                    rec['result_path'].write_text('done', encoding='utf-8')
+                    rec['result_path'].write_text('done\nDONE\n', encoding='utf-8')
 
         drv.on_fast_submit = on_submit
         with self._mcp_pipe(svc, release) as (srv, send_rpc, recv_rpc_timeout, _, _):

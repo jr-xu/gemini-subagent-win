@@ -15,7 +15,7 @@ description: >-
 
 # Gemini Subagent
 
-Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server. Each task briefly borrows the window (~5s) to submit in Task Mode (default `model: "neon"`), restores the view, and detects completion once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is written and stable (with UIA chat fallback).
+Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server. Each task briefly borrows the window (~5s) to submit in Task Mode (default `model: "neon"`), restores the view, and detects completion once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2x and UIA chat fallback when no file is created).
 
 **Token-offloading first**: Keep the host an ultra-thin control plane and final gate. Move heavy reading, adversarial verification, and synthesis to `gemini.app`. Never pre-read large files, ingest bulky intermediate reports, or spawn host LLM agents for polling, slice verification, synthesis, or automatic local fallback. Skip delegation only for trivial 1-step lookups, exact tiny edits, or local-only tools/credentials/pushes.
 
@@ -32,9 +32,9 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
    - **Host commands (`"host_commands": true`, default)**: Auto-starts `BusWorker` and syncs `<cwd>\.gemini-bus\`. Instruct Gemini to write UTF-8 JSON to `<cwd>\.gemini-bus\in\<unique_id>.json`, wait ~1–2s, and read `out\<unique_id>.json` / `logs\<unique_id>.log`.
    - For parallel write/command tasks in one worktree, use distinct `.gemini-bus/in/` ID prefixes and run cross-file builds/tests centrally (or separate `git worktree` clones). After finishing, remove/`gemini-bus.cmd detach <cwd>` **only** temporary snapshots/worktrees created by this run.
 
-3. **Brief in English, distinct title & `draft.md` -> `result.md`**:
+3. **Brief in English, distinct title & incremental `result.md` + `DONE`**:
    - New chats (`new_chat: true`) start cold. **Write briefs and follow-ups in English**, starting with a distinct short title (`<= 60` chars, used as `Task: <title>` to name the Gemini conversation). State goal, exact core files (or upstream `result_path`s), editable files, exclusions, intentional behavior, invariants, acceptance checks, failure modes, and output format (2–4 KB brief; avoid pseudocode). **Never include secrets.**
-   - Instruct Gemini to write incremental notes/evidence on long tasks to sibling `draft.md` (surfaced as `draft_path` / `draft_bytes` on timeout) and write `result.md` **once when completely finished** (never write drafts to `result.md`). Require a top digest (< 8 KB) and a standalone trailing `DONE` line on long reports.
+   - Instruct Gemini to create `result.md` early, append progress/evidence incrementally (surfaced as `result_bytes` / `result_has_done` while running or on timeout), put a top digest (< 8 KB) on long outputs, and append a **standalone `DONE` on the final line only when completely finished**.
 
 4. **Dispatch, idempotency, zero-token wait & circuit-breaking**:
    - **Fast-return dispatch**: `gemini_run_task` and `gemini_followup` always return immediately once submitted (~5s) with `task_id` (`status: "running"`). Pass a unique `"request_id"` (1–128 chars) and realistic `"timeout"` (600–1500s). Keep the MCP server running while watchers are active.
@@ -44,7 +44,7 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
      ```
      Use `--any` for streaming handoff as each track finishes. **Without shell access**, long-poll `gemini_task_status(task_id, wait_seconds=...)` (bounded up to **165s**, `include_reply: false` by default; cancelling a status call only stops waiting and never stops the running task).
    - **Idempotency & retries**: Reusing `request_id` with identical params replays the existing task (`idempotent_replay: true`); always use a **fresh `request_id`** when narrowing slices, raising timeout, or sending follow-ups. Never spin up LLM polling loops, duplicate `new_chat: true` retries on RPC timeouts, or parallel cancel storms (cancel once and wait for terminal status).
-   - **Circuit-breaking**: Stop sibling dispatches on `dock_busy`. On task timeout/failure, check `draft_path` and retry narrowed/longer slices on `gemini.app` first. After **2 consecutive identical infra/UIA failures**, stop dispatching, run `gemini_dock_info` plus `<install-dir>\gemini-bus.cmd dock smoke --json` / `doctor --strict --json`, and report blockers without auto-falling back to heavy local analysis.
+   - **Circuit-breaking**: Stop sibling dispatches on `dock_busy`. On task timeout/failure, check `result_path` (`result_bytes` / `result_has_done`) to salvage or follow up if complete except a missing `DONE`, else retry narrowed/longer slices on `gemini.app` first. After **2 consecutive identical infra/UIA failures**, stop dispatching, run `gemini_dock_info` plus `<install-dir>\gemini-bus.cmd dock smoke --json` / `doctor --strict --json`, and report blockers without auto-falling back to heavy local analysis.
 
 5. **Multi-stage pipelines (checkpoint, zero-copy & tree-reduce)**:
    - Run Stage-2 adversarial cross-verification (checking `tests/` contracts and re-reading core source) and Stage-3 synthesis in fresh chats (`new_chat: true`, `"host_commands": false` for read-only stages).
@@ -68,7 +68,7 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
 | `window_blocked_by_approval` / `user_draft_present` | Ask user to resolve pending approval at `blocked_url` or clear/send their unsent composer draft. |
 | `dock_busy` | Foreground or target chat is busy; stop sibling dispatches and wait until idle. |
 | `startup_timeout` | Check `gemini_dock_info` (`iconic`, `has_input`, `url`, `controls_summary`): ask user to restore minimized window, dismiss modal, or switch to `/app`. |
-| `timed_out` / `interrupted` (`owner_exited`, `stale_lease_expired`) | Call `gemini_task_status(task_id)` to reconcile late `result.md` and check `draft_path` / `event_log_path`; else inspect `conversation_url` or retry narrowed/longer slice with a fresh `request_id`. |
+| `timed_out` / `interrupted` / `missing_done_marker` | Call `gemini_task_status(task_id)` to reconcile late `DONE` and check `result_bytes` / `result_has_done` / `event_log_path`; inspect `result_path` (salvage or follow up if only `DONE` is missing), else retry narrowed/longer slice with a fresh `request_id`. |
 | `ambiguous: true` (`send_not_confirmed`, `uia_timeout`, `response_start_timeout`) | Prompt may already have been sent (`send_invoked_at` set). **Do not blindly resend**: inspect `conversation_url` / `event_log_path` and reconcile via `gemini_task_status(task_id)` first (ambiguous failures also auto-reconcile late `result.md`). |
 | `recursion_blocked` | Disallowed recursive call (inside host command, `.gemini-bus/`, or `Gemini.exe` child). Stop delegating and report directly. |
 | `cancel_unconfirmed` (`stop_confirmed: false`, `stop_unconfirmed`, `stop_lock_timeout`) | If `finished_at: ""`, Gemini may still be finishing — wait and re-check via `gemini_task_status(task_id)` or retry `gemini_cancel_task` serially once. |

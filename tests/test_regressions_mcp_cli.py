@@ -1102,7 +1102,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
     def test_f04_followup_empty_baseline_rejects_old_bubble_and_expired_enforces_action_growth(self):
         PollClock(self)
         self.service._DISK_POLL_INTERVAL = 0.5
-        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('FULL_REPORT_IN_FILE', encoding='utf-8')
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('FULL_REPORT_IN_FILE\nDONE\n', encoding='utf-8')
         first = self.service.run_task('turn 1', cwd=str(self.project), cancel_event=threading.Event())
         self.assertTrue(first['ok'], first)
         conv = first['conversation_id']
@@ -1306,7 +1306,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertFalse(self.driver.calls)
 
     def test_f60_explicit_cfg_does_not_requarantine_live_requests_on_second_run(self):
-        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('ok', encoding='utf-8')
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('ok\nDONE\n', encoding='utf-8')
         first = self.service.run_task('first', cwd=str(self.project), new_chat=True)
         self.assertTrue(first['ok'], first)
         live_req = self.project / '.gemini-bus' / 'in' / 'live1.json'
@@ -1753,7 +1753,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.service._DISK_POLL_INTERVAL = 0.5
         self.service._MOUNTED_HEALTH_CHECK_AFTER = 0.0
         self.service._MOUNTED_HEALTH_RECHECK_INTERVAL = 0.0
-        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('Done.', encoding='utf-8')
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('Done.\nDONE\n', encoding='utf-8')
         first = self.service.run_task('turn 1', cwd=str(self.project), cancel_event=threading.Event())
         self.assertTrue(first['ok'], first)
         conv = first['conversation_id']
@@ -1993,10 +1993,14 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         again = self.service.cancel_task('t_int1')
         self.assertEqual((again['cancelled'], again['stop_confirmed'], again['status']), (False, True, 'interrupted'))
         self.assertEqual(self.driver.stop_conv_calls, ['conv_int1'])
-        path.write_bytes(b'late reply')
+        path.write_bytes(b'late reply\nDONE\n')
         self.service._reconcile_result(reaped)  # A poll already in flight before the stop.
         with mock.patch.object(self.service, '_reconcile_result') as reconcile:
-            self.assertEqual(self.service.get_task_status('t_int1'), stored)
+            after = self.service.get_task_status('t_int1')
+            self.assertEqual(
+                (after['status'], after['error_code'], after['finished_at'], after['stop_confirmed']),
+                (stored['status'], stored['error_code'], stored['finished_at'], stored['stop_confirmed']),
+            )
             reconcile.assert_not_called()
 
         # If driver stop fails on interrupted task, stop_confirmed must be False (never lied as True).
@@ -2279,7 +2283,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         }])
 
     def test_a3_03_wait_for_result_completed_stops_and_refreshes_on_concurrent_cancel(self):
-        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('DONE_ON_DISK', encoding='utf-8')
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('DONE_ON_DISK\nDONE\n', encoding='utf-8')
         orig_commit = self.service._commit_reply
         other_db = self.enterContext(db.BusDB(self.db.path))
         raced = [False]
@@ -2380,7 +2384,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
                 self.assertFalse(self.driver.stop_conv_calls)
 
     def test_a3_07_followup_base_exception_during_submit_still_stops_generation(self):
-        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('TURN1_OK', encoding='utf-8')
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('TURN1_OK\nDONE\n', encoding='utf-8')
         first = self.service.run_task('turn 1', cwd=str(self.project), new_chat=True)
         self.assertTrue(first['ok'], first)
         conv_id = first['conversation_id']

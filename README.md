@@ -26,7 +26,7 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 
 ## Task Mode 与会话
 
-提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。若 Gemini 漏写 `result.md`，程序会在连续 2 次（动作栏计数增长或无整型计数）或 3 次（虚拟化动作栏计数不变）稳定空闲检查后返回界面回复（`reply_source: "uia"`）。
+提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。`result.md` 支持增量追加，仅在连续两次轮询内容稳定且末行为独立 `DONE` 时判定完成；若已写入非空内容但尚未写 `DONE` 且界面空闲，程序会自动在同一会话中催促续写（最多 2 次，仍缺失则标记 `missing_done_marker` 并支持后续迟到 `DONE` 自动对账）。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执及 `result.md` 活跃增长做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。仅在未落盘 `result.md` 时，程序会在连续 2 次（动作栏计数增长或无整型计数）或 3 次（虚拟化动作栏计数不变）稳定空闲检查后返回界面回复（`reply_source: "uia"`）。
 
 ```powershell
 .\gemini-bus.cmd dock run "检查构建失败的原因" --cwd "<project-dir>" --timeout 300 --json
@@ -70,17 +70,17 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 如需固定解释器版本，可将 `command` 改为本机 `python.exe` 的绝对路径，`args` 改为 `["-I", "-B", "-u", "-X", "utf8", "<install-dir>/gemini_bus/run.py", "mcp"]`，并按实际位置调整入口路径。
 
-调用 `gemini_run_task` 时，`prompt` 和 `cwd` 都是必填字段。长任务或并发扇出可传 `"wait": false`（提交后立即返回 `status: "running"`、`task_id`、`session_id`、`conversation_url`、`result_path`，由当前 MCP 服务后台监听，轮询期间需保持 MCP 服务运行）。示例参数如下。
+调用 `gemini_run_task` 与 `gemini_followup` 均为快速返回（提交后立即返回 `status: "running"`、`task_id`、`session_id`、`conversation_url`、`result_path`，由当前 MCP 服务后台监听，轮询期间需保持 MCP 服务运行）。需要等待时通过 `gemini_task_status` 传入 `wait_seconds`（0–165 秒）长轮询，或使用 CLI `dock wait` 零 token 等待。示例参数如下。
 
 ```json
-{"prompt":"检查构建失败的原因","cwd":"<project-dir>","timeout":300,"model":"neon","wait":true}
+{"prompt":"检查构建失败的原因","cwd":"<project-dir>","timeout":300,"model":"neon"}
 ```
 
 | 工具 | 用途 |
 | --- | --- |
-| `gemini_run_task` | 在指定项目提交任务，模型可选 `neon`、`carbon`、`helium` 或 `auto`，支持 `wait: false` 异步返回 |
-| `gemini_followup` | 给出 `session_id` 和 `prompt`，在同一会话中追问，同样支持 `wait: false` 异步返回 |
-| `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、回复与会话信息，并自动对账 `queued`/`running`/`needs_approval`/`timed_out`、未确认 `cancelled` 及被回收的 `interrupted` 任务的 `result.md`。默认返回全文，设 `include_reply: false` 可省略 `reply_text`，保留摘要和字符数 `reply_chars`，适合批量对账 |
+| `gemini_run_task` | 在指定项目提交任务并快速返回，模型可选 `neon`、`carbon`、`helium` 或 `auto`，支持 `host_commands` 与 `request_id` 幂等重放 |
+| `gemini_followup` | 给出 `session_id` 和 `prompt`，在同一会话中追问并快速返回 |
+| `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、进度（`result_bytes`、`result_has_done`）与会话信息，支持 `wait_seconds`（0–165 秒）单次有界长轮询，并自动对账 `queued`/`running`/`needs_approval`/`timed_out`、未确认 `cancelled`、疑似发送失败/`missing_done_marker` 及被回收的 `interrupted` 任务的 `result.md`。默认省略 `reply_text`（保留摘要和字符数 `reply_chars`），仅需读界面兜底回复时传 `include_reply: true` |
 | `gemini_list_sessions` | 列出会话、对话 ID 和 URL |
 | `gemini_dock_info` | 检查主实例、登录、目录授权、后台和活动任务 |
 | `gemini_cancel_task` | 按 `task_id` 取消任务。省略时会取消**当前 MCP 服务中的全部活动任务**。CLI 的 `dock cancel` 省略 ID 时只列出活动任务 |

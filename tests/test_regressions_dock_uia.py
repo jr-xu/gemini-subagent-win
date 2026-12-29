@@ -2953,7 +2953,7 @@ class TestDockIntegration(IsolatedBusTestCase):
             if self.on_send:
                 return self.on_send()
             row, = self.database.list_dock_tasks(status='running')
-            Path(row['result_path']).write_bytes(b'file answer')
+            Path(row['result_path']).write_bytes(b'file answer\nDONE\n')
             return self.doc()
         if command == 'poll':
             return self.doc(busy=self.sent, last_reply=self.reply, response_action_count=1)
@@ -2979,7 +2979,7 @@ class TestDockIntegration(IsolatedBusTestCase):
         self.on_inspect = lambda: self.doc(iconic=True)
         result = self.submit()
         self.assertTrue(result['ok'], result)
-        self.assertEqual(result['reply_text'], 'file answer')
+        self.assertEqual(result['reply_text'], 'file answer\nDONE')
         self.assertEqual(self.cloak, ['begin', 'end'])
         self.assertFalse(self.driver.is_primary_cloaked)
 
@@ -3229,7 +3229,7 @@ class TestDockBoundaries(IsolatedBusTestCase):
     def test_virtualized_actions_require_changed_reply_and_completion(self):
         PollClock(self)
         self.service._DISK_POLL_INTERVAL = 10
-        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_bytes(b'old')
+        self.driver.on_fast_submit = lambda rec: rec['result_path'].write_bytes(b'old\nDONE\n')
         first = self.service.run_task('task', cwd=str(self.project), cancel_event=threading.Event())
         self.driver.on_fast_submit = None
         conv = first['conversation_id']

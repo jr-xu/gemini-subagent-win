@@ -1473,8 +1473,11 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
                 print(f"url={out_res['conversation_url']}")
             if out_res.get('blocked_url'):
                 print(f"blocked_url={out_res['blocked_url']}")
-            if out_res.get('draft_path'):
-                print(f"draft={out_res['draft_path']} ({out_res.get('draft_bytes', 0)} B)")
+            if out_res.get('result_bytes') is not None:
+                print(
+                    f"result_bytes={out_res['result_bytes']} "
+                    f"has_done={bool(out_res.get('result_has_done'))}"
+                )
             if out_res.get('reply_text'):
                 print(out_res['reply_text'])
             elif action == 'task-status' and out_res.get('reply_omitted'):
@@ -1519,7 +1522,9 @@ def _dock_snapshot_final(res: dict) -> bool:
     if not _is_dock_task_terminal(res):
         return False
     status = res.get('status')
-    if status in ('needs_approval', 'timed_out') or (status == 'failed' and res.get('ambiguous')):
+    if status in ('needs_approval', 'timed_out') or (
+        status == 'failed' and (res.get('ambiguous') or res.get('error_code') == 'missing_done_marker')
+    ):
         return False
     if status == 'interrupted':
         return bool(res.get('stop_confirmed')) and res.get('error_code') not in ('owner_exited', 'stale_lease_expired')

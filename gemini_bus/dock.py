@@ -54,6 +54,9 @@ MAX_RESULT_BYTES = 2 * 1024 * 1024
 _MAX_DOCK_EVENT_LOG_BYTES = 1024 * 1024
 _INLINE_PROMPT_MAX_CHARS = 6000
 _MAX_REQUEST_ID_LEN = 128
+_DONE_TRIM = '`*_ \t\r'
+_DONE_TAIL_BYTES = 4096
+_MAX_CONTINUE_NUDGES = 2
 DEFAULT_STATUS_WAIT_CAP = 165.0
 DEFAULT_DOCK_MODEL = 'neon'
 SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
@@ -370,12 +373,11 @@ def _compute_request_sha(
 
 
 def _bus_instructions(cwd: Path, result_path: Path, *, host_commands: bool = True) -> str:
-    draft_path = result_path.with_name('draft.md')
     final_step = (
-        f'For long tasks, you may write incremental progress notes to `{draft_path}` '
-        f'(never write partial drafts to `{result_path}`).\n'
-        f'**REQUIRED FINAL STEP** When completely finished, use `write_to_file` to write your complete '
-        f'final report or answer once to `{result_path}`. The orchestrator detects completion from this file.'
+        f'**REQUIRED OUTPUT CONTRACT**: Create `{result_path}` early and append progress incrementally '
+        f'as you work (using `write_to_file` / file edits). Only when completely finished, append a '
+        f'standalone `DONE` on the final line of `{result_path}`. The orchestrator detects completion '
+        f'only after `{result_path}` is stable and ends with a standalone `DONE` line.'
     )
     header = (
         f'You are running in Gemini Desktop **Task Mode** with workspace `{cwd}`. '
@@ -418,14 +420,12 @@ def _render_handoff_prompt(
     user_prompt: str,
     host_commands: bool = True,
 ) -> str:
-    draft_path = result_path.with_name('draft.md')
     return (
         f'# Gemini Subagent Task ({task_id})\n\n'
         f'- Session: `{session_id}`\n'
         f'- Project CWD: `{cwd}`\n'
         f'- Host commands: `{"enabled" if host_commands else "disabled"}`\n'
         f'- Prompt file: `{prompt_path}`\n'
-        f'- Draft file: `{draft_path}`\n'
         f'- Result file: `{result_path}`\n\n'
         f'## Execution Notes\n'
         f'{_bus_instructions(cwd, result_path, host_commands=host_commands)}\n\n'
@@ -565,9 +565,25 @@ def _can_reconcile_result_row(row: dict) -> bool:
     return bool(row.get('result_path')) and (
         row['status'] in ('queued', 'running', 'needs_approval', 'timed_out')
         or (row['status'] == 'cancelled' and not row.get('finished_at'))
-        or (row['status'] == 'failed' and bool(row.get('ambiguous')))
+        or (row['status'] == 'failed' and (bool(row.get('ambiguous')) or row.get('error_code') == 'missing_done_marker'))
         or (row['status'] == 'interrupted' and row.get('error_code') in ('owner_exited', 'stale_lease_expired'))
     )
+
+
+def _done_start(text: str) -> int | None:
+    stripped = text.rstrip()
+    if not stripped:
+        return None
+    start = max(stripped.rfind('\n'), stripped.rfind('\r')) + 1
+    return start if stripped[start:].strip(_DONE_TRIM) == 'DONE' else None
+
+
+def _has_done_marker(text: str, *, truncated_prefix: bool = False) -> bool:
+    marker = _done_start(text)
+    if marker is None:
+        return False
+    # A truncated tail slice starting mid-line could end in "DONE" without a visible line boundary.
+    return not (truncated_prefix and marker == 0)
 
 
 def _dock_event_log_path(db_dir: Path, task_id: str) -> Path | None:
@@ -617,6 +633,33 @@ def _attach_event_log_path(out: dict, db_dir: Path) -> None:
             out['event_log_path'] = str(log_path)
 
 
+def _open_regular_readonly(path: Path):
+    if os.name != 'nt':
+        return path.open('rb')
+    import ctypes
+    import msvcrt
+
+    k32 = _config_mod._win_dll('kernel32')
+    # OPEN_REPARSE_POINT keeps a swapped leaf from redirecting the open.
+    handle = k32.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000 | 0x80, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        info = _config_mod._FILE_ATTRIBUTE_TAG_INFO()
+        if not k32.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.FileAttributes & stat.FILE_ATTRIBUTE_DIRECTORY or (
+            info.FileAttributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            and _config_mod.is_name_surrogate_reparse_tag(info.ReparseTag)
+        ):
+            raise ValueError('拒绝读取链接或非普通文件')
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+    except BaseException:
+        k32.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, 'rb')
+
+
 def _read_result_file_checked(
     path: Path, *, root_dir: Path | None = None, expected_signature: tuple[int, int] | None = None,
 ) -> tuple[str, str, str, bool]:
@@ -635,28 +678,7 @@ def _read_result_file_checked(
             if expected_signature is not None and signature != expected_signature:
                 return '', '', '', False
             if os.name == 'nt':
-                import ctypes
-                import msvcrt
-
-                k32 = _config_mod._win_dll('kernel32')
-                # OPEN_REPARSE_POINT keeps a swapped leaf from redirecting the open.
-                handle = k32.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000 | 0x80, None)
-                if handle == ctypes.c_void_p(-1).value:
-                    raise ctypes.WinError(ctypes.get_last_error())
-                try:
-                    info = _config_mod._FILE_ATTRIBUTE_TAG_INFO()
-                    if not k32.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-                        raise ctypes.WinError(ctypes.get_last_error())
-                    if info.FileAttributes & stat.FILE_ATTRIBUTE_DIRECTORY or (
-                        info.FileAttributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                        and _config_mod.is_name_surrogate_reparse_tag(info.ReparseTag)
-                    ):
-                        raise ValueError('拒绝读取链接或非普通文件')
-                    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
-                except BaseException:
-                    k32.CloseHandle(handle)
-                    raise
-                with os.fdopen(fd, 'rb') as f:
+                with _open_regular_readonly(path) as f:
                     fs1 = os.fstat(f.fileno())
                     if not os.path.samestat(st, fs1) or check_stat(fs1) != signature:
                         return '', '', '', False
@@ -682,7 +704,28 @@ def _read_result_file_checked(
         return '', 'invalid_result_file', f'{message}: {path}', False
     except OSError:
         return '', '', '', False
-    return raw.decode('utf-8-sig', errors='replace').strip(), '', '', True
+    return raw.decode('utf-8-sig', errors='replace').replace('\r\n', '\n').replace('\r', '\n').strip(), '', '', True
+
+
+def _inspect_result_tail(path: Path, *, root_dir: Path | None = None) -> tuple[int, bool]:
+    """O(1) tail inspection of result.md returning (size_bytes, has_done_marker)."""
+    try:
+        with ExitStack() as stack:
+            _pin_handoff_path(root_dir, path, stack)
+            st = path.lstat()
+            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_RESULT_BYTES:
+                return 0, False
+            with _open_regular_readonly(path) as f:
+                fs = os.fstat(f.fileno())
+                if not os.path.samestat(st, fs) or not 0 < fs.st_size <= MAX_RESULT_BYTES:
+                    return 0, False
+                start = max(0, fs.st_size - _DONE_TAIL_BYTES)
+                f.seek(start)
+                tail = f.read(_DONE_TAIL_BYTES)
+            text = tail.decode('utf-8-sig' if start == 0 else 'utf-8', errors='replace')
+            return int(fs.st_size), _has_done_marker(text, truncated_prefix=start > 0)
+    except (OSError, ValueError):
+        return 0, False
 
 
 def _flag_missing_uia_result(out: dict) -> None:
@@ -697,22 +740,17 @@ def _flag_missing_uia_result(out: dict) -> None:
     out['result_file_missing'] = True
 
 
-def _attach_draft_info(out: dict) -> None:
+def _attach_result_progress(out: dict) -> None:
+    if out.get('status') == 'completed':
+        return
     raw_result = str(out.get('result_path') or '').strip()
     if not raw_result:
         return
-    draft = Path(raw_result).with_name('draft.md')
-    raw_cwd = str(out.get('cwd') or '').strip()
-    try:
-        if raw_cwd:
-            _validate_handoff_ancestors(Path(raw_cwd), draft)
-        st = draft.lstat()
-    except (OSError, ValueError):
-        return
-    if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_RESULT_BYTES:
-        return
-    out['draft_path'] = str(draft)
-    out['draft_bytes'] = int(st.st_size)
+    root = Path(str(out['cwd']).strip()) if str(out.get('cwd') or '').strip() else None
+    size, has_done = _inspect_result_tail(Path(raw_result), root_dir=root)
+    if size > 0:
+        out['result_bytes'] = size
+        out['result_has_done'] = has_done
 
 
 def _redact_dock_url(raw_url: str) -> str:
@@ -1423,7 +1461,7 @@ class GeminiDockService:
             reply, error, _, read = _read_result_file_checked(path, root_dir=root, expected_signature=signature)
         except (OSError, ValueError):
             return
-        if error or not read or not reply:
+        if error or not read or not reply or not _has_done_marker(reply):
             return
         with self._state_lock:
             saved, _ = self._commit_reply(
@@ -1484,7 +1522,7 @@ class GeminiDockService:
         out['found'] = True
         out['stop_confirmed'] = _dock_stop_confirmed(row)
         _flag_missing_uia_result(out)
-        _attach_draft_info(out)
+        _attach_result_progress(out)
         _attach_event_log_path(out, self.db.path.parent)
         out['ok'] = row['status'] not in ('failed', 'timed_out', 'needs_login', 'needs_approval', 'cancelled', 'interrupted')
         sess = self.db.get_dock_session(row['session_id']) if row['session_id'] else None
@@ -2177,6 +2215,13 @@ class GeminiDockService:
         return finish('cancelled', error_code='cancelled', error_message='任务已取消。',
                       stop_confirmed=self._stop_once(entry))
 
+    def _resolve_wait_mounted(self, is_followup: bool, folder_bound: bool | None, resolved_cwd: Path) -> bool:
+        if not is_followup and folder_bound is not None:
+            return folder_bound
+        with suppress(Exception):
+            return bool(getattr(self.driver, 'is_folder_mounted', lambda _: True)(resolved_cwd))
+        return True
+
     def _wait_for_result(
         self, *, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
         timeout: float, deadline: float, heartbeat: Callable[[], bool], is_followup: bool,
@@ -2185,20 +2230,23 @@ class GeminiDockService:
         finish: Callable[..., dict], folder_bound: bool | None = None,
     ) -> dict:
         """Wait for the submitted conversation without keeping the UI reserved."""
-        mounted = True
-        if not is_followup and folder_bound is not None:
-            mounted = folder_bound
-        else:
-            with suppress(Exception):
-                mounted = bool(getattr(self.driver, 'is_folder_mounted', lambda _: True)(resolved_cwd))
+        mounted = self._resolve_wait_mounted(is_followup, folder_bound, resolved_cwd)
         channel = resolved_cwd / CHANNEL_SUBDIR
         last_receipt = _latest_receipt_mtime(channel) if mounted else None
         deferred_checks = 0
+        watch_state = {'has_partial': False, 'last_growth': time.monotonic()}
+        stable_candidate = ''
+        stable_hits = 0
+        continue_nudges = 0
+        norm_base = ' '.join(baseline_reply.split())
 
         def defer_check() -> bool:
             nonlocal last_receipt, deferred_checks
             if not mounted or stable_candidate or deferred_checks >= 1:
                 return False
+            if watch_state['has_partial'] and 0.0 <= time.monotonic() - watch_state['last_growth'] <= 30.0:
+                deferred_checks += 1
+                return True
             receipt = _latest_receipt_mtime(channel)
             if receipt is None:
                 return False
@@ -2212,13 +2260,10 @@ class GeminiDockService:
             nonlocal last_receipt, deferred_checks
             inspected = self._inspect_result(active_entry, combined_cancel, heartbeat, cancelled, visit_deadline)
             deferred_checks = 0
-            if mounted and visit_deadline is not None:
-                receipt = _latest_receipt_mtime(channel)
-                if receipt is not None:
-                    last_receipt = receipt
+            if mounted and visit_deadline is not None and (receipt := _latest_receipt_mtime(channel)) is not None:
+                last_receipt = receipt
             if inspected.get('cancelled') or inspected.get('error') == 'cancelled' or cancelled():
                 return {}, None, self._end_wait(active_entry, finish)
-            # Another tab can block inspection while our task is still writing its result.
             if inspected.get('error') == 'window_blocked_by_approval':
                 return {}, inspected, None
             blocked = self._finish_if_blocked(
@@ -2231,36 +2276,9 @@ class GeminiDockService:
                          response_truncated=response_truncated)
             return self._ensure_cancelled_stopped(active_entry, out)
 
-        check_file = self._watch_result_file(active_entry, resolved_cwd, result_path, combined_cancel, finish, completed)
-        stable_candidate = ''
-        stable_hits = 0
-        norm_base = ' '.join(baseline_reply.split())
-
-        def check_reply(state: dict, file_missing: bool, expired: bool) -> dict | None:
-            nonlocal stable_candidate, stable_hits
-            reply, action_grew, has_int_counts, count_grew = self._uia_reply(
-                state, is_followup, norm_base, baseline_resp_count, baseline_response_action_count,
-            )
-            candidate = reply if file_missing else ''
-            stable_hits = stable_hits + 1 if candidate and candidate == stable_candidate else int(bool(candidate))
-            stable_candidate = candidate
-            if expired:
-                followup_action_ok = (
-                    not is_followup or action_grew or (not has_int_counts and bool(norm_base or count_grew))
-                    or stable_hits >= 3
-                )
-                if reply and followup_action_ok:
-                    return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated')))
-                stopped = self._stop_once(active_entry)
-                if state.get('url'):
-                    self._sync_session_identity(session, conv_id=active_entry['conversation_id'], conv_url=str(state['url']))
-                return finish('timed_out', error_code='timed_out', stop_confirmed=stopped,
-                              error_message=_format_timeout_message(timeout, session.get('conversation_url', '')))
-
-            if stable_hits >= (2 if action_grew or not has_int_counts else 3):
-                return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated')))
-            return None
-
+        check_file = self._watch_result_file(
+            active_entry, resolved_cwd, result_path, combined_cancel, finish, completed, watch_state,
+        )
         first_check = self._MOUNTED_HEALTH_CHECK_AFTER if mounted else self._UNMOUNTED_APPROVAL_CHECK_AFTER
         recheck = self._MOUNTED_HEALTH_RECHECK_INTERVAL if mounted else self._UNMOUNTED_APPROVAL_RECHECK_INTERVAL
         next_check = time.monotonic() + first_check
@@ -2286,14 +2304,126 @@ class GeminiDockService:
                 if expired and other_tab:
                     if cancelled():
                         return self._end_wait(active_entry, finish)
-                    blocked = self._finish_if_blocked(session, other_tab, finish)
-                    return self._ensure_cancelled_stopped(active_entry, blocked)
-
-                if result := check_reply(state, file_missing, expired):
+                    return self._ensure_cancelled_stopped(active_entry, self._finish_if_blocked(session, other_tab, finish))
+                if not expired and watch_state['has_partial']:
+                    nudge_out, continue_nudges = self._maybe_nudge_incomplete_result(
+                        state=state, active_entry=active_entry, resolved_cwd=resolved_cwd, result_path=result_path,
+                        session=session, continue_nudges=continue_nudges, combined_cancel=combined_cancel,
+                        heartbeat=heartbeat, cancelled=cancelled, deadline=deadline, finish=finish,
+                    )
+                    if nudge_out:
+                        return nudge_out
+                result, stable_candidate, stable_hits = self._check_uia_reply(
+                    state=state, file_missing=file_missing, expired=expired, has_partial=watch_state['has_partial'],
+                    is_followup=is_followup, norm_base=norm_base, baseline_resp_count=baseline_resp_count,
+                    baseline_response_action_count=baseline_response_action_count, stable_candidate=stable_candidate,
+                    stable_hits=stable_hits, active_entry=active_entry, session=session, timeout=timeout,
+                    completed=completed, finish=finish,
+                )
+                if result:
                     return result
                 next_check = time.monotonic() + (min(recheck, 10.0) if stable_candidate else recheck)
-
             combined_cancel.wait(max(0.0, min(self._DISK_POLL_INTERVAL, deadline - time.monotonic())))
+
+    def _check_uia_reply(
+        self, *, state: dict, file_missing: bool, expired: bool, has_partial: bool, is_followup: bool, norm_base: str,
+        baseline_resp_count: int | None, baseline_response_action_count: int | None, stable_candidate: str,
+        stable_hits: int, active_entry: dict, session: dict, timeout: float, completed: Callable, finish: Callable,
+    ) -> tuple[dict | None, str, int]:
+        reply, action_grew, has_int_counts, count_grew = self._uia_reply(
+            state, is_followup, norm_base, baseline_resp_count, baseline_response_action_count,
+        )
+        candidate = reply if file_missing else ''
+        stable_hits = stable_hits + 1 if candidate and candidate == stable_candidate else int(bool(candidate))
+        stable_candidate = candidate
+        if expired:
+            followup_action_ok = (
+                not is_followup or action_grew or (not has_int_counts and bool(norm_base or count_grew))
+                or stable_hits >= 3
+            )
+            if reply and not has_partial and followup_action_ok:
+                return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated'))), stable_candidate, stable_hits
+            stopped = self._stop_once(active_entry)
+            if state.get('url'):
+                self._sync_session_identity(session, conv_id=active_entry['conversation_id'], conv_url=str(state['url']))
+            return finish(
+                'timed_out', error_code='timed_out', stop_confirmed=stopped,
+                error_message=_format_timeout_message(timeout, session.get('conversation_url', '')),
+            ), stable_candidate, stable_hits
+        if stable_hits >= (2 if action_grew or not has_int_counts else 3):
+            return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated'))), stable_candidate, stable_hits
+        return None, stable_candidate, stable_hits
+
+    def _maybe_nudge_incomplete_result(
+        self, *, state: dict, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
+        continue_nudges: int, combined_cancel: threading.Event | _CombinedCancelEvent,
+        heartbeat: Callable[[], bool], cancelled: Callable[[], bool], deadline: float, finish: Callable[..., dict],
+    ) -> tuple[dict | None, int]:
+        idle = state.get('ok') is not False and not state.get('error') and state.get('busy') is False
+        action_count = state.get('response_action_count')
+        has_actions = bool(state.get('has_response_actions')) or (type(action_count) is int and action_count > 0)
+        if not (idle and has_actions):
+            return None, continue_nudges
+        if continue_nudges >= _MAX_CONTINUE_NUDGES:
+            return finish(
+                'failed', error_code='missing_done_marker', stop_confirmed=True,
+                error_message=(
+                    f'任务已停止生成且经 {continue_nudges} 次续推后仍未在 result.md 末尾写入独立 DONE，'
+                    f'请检查 {result_path}。'
+                ),
+            ), continue_nudges
+        nudge_res = self._send_continue_nudge(
+            active_entry, resolved_cwd, result_path, session, combined_cancel, heartbeat, cancelled, deadline,
+        )
+        if nudge_res.get('cancelled') or nudge_res.get('error') == 'cancelled' or cancelled():
+            return self._end_wait(active_entry, finish), continue_nudges
+        if _is_blocked_state(nudge_res):
+            blocked = self._finish_if_blocked(session, nudge_res, finish)
+            return self._ensure_cancelled_stopped(active_entry, blocked), continue_nudges
+        if nudge_res.get('ok'):
+            continue_nudges += 1
+            self._log_event(active_entry['task_id'], 'continue_nudge', nudge=continue_nudges)
+        return None, continue_nudges
+
+    def _send_continue_nudge(
+        self, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
+        combined_cancel: threading.Event | _CombinedCancelEvent, heartbeat: Callable[[], bool],
+        cancelled: Callable[[], bool], deadline: float,
+    ) -> dict:
+        conv_id = active_entry.get('conversation_id') or ''
+        submit_fn = getattr(self.driver, 'fast_submit_task', None)
+        if not conv_id or not callable(submit_fn):
+            return {}
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            return {}
+        nudge_text = (
+            f'[Continue] Continue completing any remaining items, preserve existing progress in `{result_path}`, '
+            'and append a standalone `DONE` on the final line only when completely finished.'
+        )
+        lock_timeout = min(25.0, remaining)
+        lock_args = {'task_id': active_entry['task_id'], 'cancel_event': combined_cancel, 'heartbeat': heartbeat}
+        with suppress(Exception):
+            lock_deadline = time.monotonic() + lock_timeout
+            with (
+                self._acquire_dispatch_lock(timeout=lock_timeout, **lock_args),
+                self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic()), **lock_args),
+            ):
+                if cancelled() or time.monotonic() >= deadline:
+                    return {'cancelled': cancelled()}
+                kwargs: dict = {}
+                if _fn_accepts_kwarg(submit_fn, 'cwd'):
+                    kwargs['cwd'] = str(resolved_cwd)
+                if _fn_accepts_kwarg(submit_fn, 'cancel_event'):
+                    kwargs['cancel_event'] = combined_cancel
+                if _fn_accepts_kwarg(submit_fn, 'deadline'):
+                    kwargs['deadline'] = deadline
+                res = submit_fn(
+                    nudge_text, new_conversation=False, conversation_id=conv_id,
+                    model=str(session.get('model') or DEFAULT_DOCK_MODEL), return_to_original=True, **kwargs,
+                )
+                return res if isinstance(res, dict) else {}
+        return {}
 
     def _inspect_result(
         self, active_entry: dict, combined_cancel: threading.Event | _CombinedCancelEvent,
@@ -2373,18 +2503,18 @@ class GeminiDockService:
 
     def _watch_result_file(
         self, active_entry: dict, resolved_cwd: Path, result_path: Path, combined_cancel: threading.Event | _CombinedCancelEvent,
-        finish: Callable, completed: Callable,
+        finish: Callable, completed: Callable, watch_state: dict | None = None,
     ) -> Callable[[bool], tuple[dict | None, bool, bool]]:
         def file_error(code: str, message: str) -> dict:
             return finish('failed', error_code=code, error_message=message, stop_confirmed=self._stop_once(active_entry))
 
-        blank_signature: tuple[int, int] | None = None
+        incomplete_signature: tuple[int, int] | None = None
         last_signature: tuple[int, int] | None = None
         unchanged = 0
         file_missing = False
 
         def result_signature() -> tuple[tuple[int, int] | None, dict | None]:
-            nonlocal blank_signature, file_missing
+            nonlocal incomplete_signature, file_missing
             file_missing = False
             try:
                 _validate_handoff_ancestors(resolved_cwd, result_path)
@@ -2406,18 +2536,20 @@ class GeminiDockService:
                 if st.st_size > MAX_RESULT_BYTES:
                     return None, file_error('result_too_large', f'文件超过体积上限 ({MAX_RESULT_BYTES} B): {result_path}')
             signature = (st.st_size, st.st_mtime_ns) if st and st.st_size > 0 else None
-            if signature != blank_signature:
-                blank_signature = None
+            if signature != incomplete_signature:
+                incomplete_signature = None
             return signature, None
 
         def check_result(*, expired: bool) -> dict | None:
-            nonlocal blank_signature, last_signature, unchanged
+            nonlocal incomplete_signature, last_signature, unchanged
             signature, error = result_signature()
             if error:
                 return error
+            if signature is not None and signature != last_signature and watch_state is not None:
+                watch_state['last_growth'] = time.monotonic()
             unchanged = unchanged + 1 if signature is not None and signature == last_signature else 0
             last_signature = signature
-            if signature is None or signature == blank_signature:
+            if signature is None or signature == incomplete_signature:
                 return None
             if unchanged < 2:
                 if not expired:
@@ -2433,15 +2565,17 @@ class GeminiDockService:
             )
             if err_code:
                 return file_error(err_code, err_msg)
-            if reply:
+            if reply and _has_done_marker(reply):
                 return completed(reply, 'result_file')
             if was_read:
-                blank_signature = signature
+                incomplete_signature = signature
             return None
 
         def check(expired: bool) -> tuple[dict | None, bool, bool]:
             result = check_result(expired=expired)
-            no_usable_file = last_signature is None or last_signature == blank_signature
+            if watch_state is not None:
+                watch_state['has_partial'] = (not file_missing) and (last_signature is not None)
+            no_usable_file = last_signature is None or last_signature == incomplete_signature
             return result, no_usable_file, file_missing
 
         return check
@@ -2675,7 +2809,7 @@ class GeminiDockService:
         if status in DOCK_STOP_STATUSES:
             out['stop_confirmed'] = _dock_stop_confirmed(out)
         _flag_missing_uia_result(out)
-        _attach_draft_info(out)
+        _attach_result_progress(out)
         self._log_event(
             task_id, 'task_finished', status=status, error_code=error_code, reply_source=reply_source,
             reply_chars=len(reply_text) if reply_text else None, ambiguous=ambiguous or None,

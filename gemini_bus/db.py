@@ -882,7 +882,7 @@ class BusDB:
                        WHERE task_id=? AND (status IN ('running', 'queued') OR (? AND (
                            status IN ('needs_approval', 'timed_out')
                            OR (status='cancelled' AND finished_at='')
-                           OR (status='failed' AND ambiguous=1)
+                           OR (status='failed' AND (ambiguous=1 OR error_code='missing_done_marker'))
                            OR (status='interrupted' AND error_code IN ('owner_exited', 'stale_lease_expired'))
                        )))
                        RETURNING session_id""",
