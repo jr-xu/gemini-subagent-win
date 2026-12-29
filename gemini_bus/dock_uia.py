@@ -21,6 +21,7 @@ from . import dock_uia_win32
 from .config import (
     STATE_DIR,
     BusBusy,
+    _RESERVED_APP_SEGMENTS,
     _extract_conversation_id,
     _is_pid_alive_win32,
     _process_token_win32,
@@ -51,6 +52,7 @@ from .dock_uia_win32 import (
 )
 
 _BARE_APP_URL_RE = re.compile(r'^https://gemini\.google\.com(?:/u/\d+)?/app/?(?:[?#]|$)', re.IGNORECASE)
+_SHELL_APP_SEGMENTS = _RESERVED_APP_SEGMENTS - {'signin', 'login', 'logout', 'auth', 'mini'}
 _APP_VER_RE = re.compile(r'^app-(\d+(?:\.\d+)*)$', re.IGNORECASE)
 _GEMINI_NOT_FOUND = (
     '未在 %LOCALAPPDATA%\\Google\\Gemini 下找到 Gemini.exe。'
@@ -161,7 +163,9 @@ def _gemini_shell_path(url: str) -> str:
     except ValueError:
         return ''
     if re.match(r'^(?:/u/\d+)?/(?:app|signin|login|mini)(?:/|$)', parts.path, re.IGNORECASE):
-        return ''
+        route = re.fullmatch(r'(?:/u/\d+)?/app/([^/]+)(?:/.*)?', parts.path)
+        if not route or route[1].lower() not in _SHELL_APP_SEGMENTS:
+            return ''
     return parts.path.rstrip('/') or '/'
 
 
@@ -323,7 +327,7 @@ def _inspect_error(state: dict) -> dict:
             'message': str(state.get('message') or state.get('uia_error') or _default_error_message(code))}
 
 
-def _composer_error(state: dict, missing: str = 'no_main_doc') -> dict:
+def _composer_error(state: dict, missing: str = 'no_main_doc', *, allow_busy: bool = False) -> dict:
     """Check the composer before changing its mode or sending a prompt."""
     if error := _inspect_error(state):
         return error
@@ -331,7 +335,7 @@ def _composer_error(state: dict, missing: str = 'no_main_doc') -> dict:
         code, message = 'needs_login', '请在 Gemini Desktop 中登录 Google 账号。'
     elif state.get('needs_approval'):
         code, message = 'needs_approval', '请在 Gemini Desktop 中处理授权请求。'
-    elif state.get('busy'):
+    elif state.get('busy') and not allow_busy:
         code, message = 'dock_busy', 'Gemini Desktop 正在生成回复。'
     elif not state.get('ok') or state.get('has_doc') is False:
         code = str(state.get('error') or missing)
@@ -1748,14 +1752,24 @@ class GeminiDockDriver:
                     known_state = self._open_conversation(pid_args, orig_conv_id, cancel_event=cancel_event, **budget)
                 else:
                     known_state = self._new_chat(pid_args, cancel_event=cancel_event, **budget)
-                if not known_state.get('ok') or known_state.get('uia_error') or known_state.get('input_has_draft'):
+                if any(known_state.get(k) for k in ('input_has_draft', 'needs_approval', 'needs_login')):
                     return
-                if orig_conv_id and not _same_conv_id(_state_conversation_id(known_state), orig_conv_id):
+                if (not known_state.get('ok') or known_state.get('uia_error')
+                        or (orig_conv_id and not _same_conv_id(_state_conversation_id(known_state), orig_conv_id))):
+                    if (not orig_conv_id or observed_needs_approval or _is_cancelled(cancel_event)
+                            or known_state.get('error') in ('user_draft_present', 'needs_approval', 'needs_login')):
+                        return
+                    # The original chat may have fallen out of the sidebar. Leave a blank composer instead.
+                    remaining = _remaining(3.0, deadline)
+                    if remaining >= 3.0:
+                        self._new_chat(pid_args, cancel_event=cancel_event, **budget)
+                    elif remaining > 0:
+                        self._run_helper('new_chat', *pid_args, timeout=remaining)
                     return
             elif observed_needs_approval:
                 return
 
-            if _is_cancelled(cancel_event) or any(known_state.get(key) for key in ('needs_approval', 'needs_login')):
+            if _is_cancelled(cancel_event):
                 return
             if deadline is not None:
                 budget['deadline'] = max(deadline, time.monotonic() + 4.0)
@@ -1855,7 +1869,10 @@ class GeminiDockDriver:
                 if cloak and cloak.get('ok') is False:
                     return fail('cloak_failed', cloak)
                 initial = self._inspect_before_borrow(pid_args, **budget)
-                if error := self._check_submit_origin(initial, target_conv_id, cancel_event, result, fail):
+                if error := self._check_submit_origin(
+                    initial, target_conv_id, cancel_event, result, fail,
+                    already_foreground=bool(cloak and cloak.get('already_foreground')),
+                ):
                     return error
                 return self._submit_from_composer(
                     pid_args, initial, target_conv_id, result, fail, text, pointer_text, cwd,
@@ -1887,7 +1904,9 @@ class GeminiDockDriver:
         return True
 
     @staticmethod
-    def _check_submit_origin(initial: dict, target_conv_id: str, cancel_event, result: dict, fail: Callable) -> dict | None:
+    def _check_submit_origin(
+        initial: dict, target_conv_id: str, cancel_event, result: dict, fail: Callable, *, already_foreground: bool,
+    ) -> dict | None:
         if _is_cancelled(cancel_event):
             return fail('cancelled')
         if error := _inspect_error(initial):
@@ -1895,12 +1914,11 @@ class GeminiDockDriver:
         if initial.get('input_has_draft'):
             result['input_draft_len'] = int(initial.get('input_draft_len') or 0)
             return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
-        if initial.get('needs_approval') and (
-            not target_conv_id or not _same_conv_id(target_conv_id, _state_conversation_id(initial))
-        ):
+        switching_away = not target_conv_id or not _same_conv_id(_state_conversation_id(initial), target_conv_id)
+        if initial.get('needs_approval') and switching_away:
             result.update(_other_tab_approval(initial, submitting=True))
             return result
-        error = _composer_error(initial)
+        error = _composer_error(initial, allow_busy=not already_foreground and switching_away)
         if error:
             return fail(error['error'], error)
         if not initial.get('has_doc'):

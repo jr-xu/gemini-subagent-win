@@ -1164,6 +1164,7 @@ $out.send_blocked_by_stop = Invoke-Helper IsSendButton @('Arrêter', 'send-butto
 $out.stop_ctrl_aid = Invoke-Helper IsStopControl @('Arrêter', '', 'stop-generating-btn')
 $appArgs = [object[]]@('Autoriser', 'tool-approve-btn', '', $false)
 $out.app_marker = Invoke-Helper IsApprovalButton $appArgs
+$out.app_high_conf = $appArgs[3]
 $denyArgs = [object[]]@('Refuser', '', 'tool-deny-btn', $false)
 $out.deny_marker = Invoke-Helper IsDenyButton $denyArgs
 $out.deny_strong = $denyArgs[3]
@@ -1260,6 +1261,7 @@ ConvertTo-Json -InputObject $out -Depth 5 -Compress
         self.assertIs(r['send_blocked_by_stop'], False)
         self.assertIs(r['stop_ctrl_aid'], True)
         self.assertIs(r['app_marker'], True)
+        self.assertIs(r['app_high_conf'], True)
         self.assertIs(r['deny_marker'], True)
         self.assertIs(r['deny_strong'], True)
         self.assertIs(r['set_ex_style_exists'], False)
@@ -1531,6 +1533,119 @@ ConvertTo-Json -InputObject $out -Compress
         self.assertIs(r['collect_ok'], True)
         self.assertEqual(r['collect_err'], '')
         self.assertIn('Hello from local UIA [clicked]', r['collected_text'])
+
+    def test_compiled_navigation_when_invoke_throws_after_dispatch(self):
+        content = r"""
+Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
+Add-Type -ReferencedAssemblies @(
+    [Windows.Window].Assembly.Location, [Windows.UIElement].Assembly.Location,
+    [Windows.Point].Assembly.Location, [Windows.Automation.Provider.IInvokeProvider].Assembly.Location,
+    [Windows.Automation.ElementNotAvailableException].Assembly.Location, 'System.Xaml.dll'
+) -TypeDefinition @'
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
+using System.Windows.Controls;
+public class Route : GroupBox {
+    public string Url;
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : GroupBoxAutomationPeer, IInvokeProvider, IValueProvider {
+        readonly Route route;
+        public Peer(Route owner) : base(owner) { route = owner; }
+        protected override bool IsOffscreenCore() { return false; }
+        protected override AutomationControlType GetAutomationControlTypeCore() {
+            return route.Parent is Route ? AutomationControlType.Hyperlink : AutomationControlType.Document;
+        }
+        public override object GetPattern(PatternInterface pattern) {
+            return pattern == PatternInterface.Invoke || pattern == PatternInterface.Value ? this : base.GetPattern(pattern);
+        }
+        public bool IsReadOnly { get { return true; } }
+        public string Value { get { return route.Url; } }
+        public void SetValue(string value) { throw new System.NotSupportedException(); }
+        public void Invoke() {
+            ((Route)route.Parent).Url = route.Url;
+            throw new System.Windows.Automation.ElementNotAvailableException();
+        }
+    }
+}
+'@
+$doc = [Route]::new()
+$doc.Url = 'https://gemini.google.com/app/origin01'
+$link = [Route]::new()
+$link.Url = 'https://gemini.google.com/app/target01'
+[Windows.Automation.AutomationProperties]::SetName($link, 'New chat')
+$doc.Content = $link
+$null = $panel.Children.Add($doc)
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Score = 100
+$cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Document))
+$out.open = Invoke-H CmdOpenConv @($cand, 'target01')
+$out.new = Invoke-H CmdNewChat @($cand)
+$t.GetField('_cmdBudgetMs', $flags).SetValue($null, [long]1200)
+$t.GetField('_cmdSw', $flags).SetValue($null, [Diagnostics.Stopwatch]::StartNew())
+$out.timeout = Invoke-H CmdNewChat @($cand)
+ConvertTo-Json -InputObject $out -Depth 4 -Compress
+"""
+        result = self._run_wpf_probe(content, probe)
+        self.assertTrue(result['open']['ok'], result)
+        self.assertEqual(result['open']['conversation_id'], 'target01')
+        self.assertEqual(result['new']['error'], 'new_chat_not_navigated')
+        self.assertTrue(result['new']['clicked'])
+        self.assertEqual(result['timeout']['error'], 'uia_timeout')
+        self.assertTrue(result['timeout']['clicked'])
+
+    def test_compiled_offscreen_approval_cards_and_unpaired_labels(self):
+        content = r"""
+foreach ($id in @('pair', 'edge', 'marker', 'deny-marker', 'unpaired')) {
+    $doc = [Windows.Controls.GroupBox]::new()
+    [Windows.Automation.AutomationProperties]::SetAutomationId($doc, $id)
+    $card = [Windows.Controls.GroupBox]::new()
+    $card.Content = [Windows.Controls.StackPanel]::new()
+    $doc.Content = $card
+    $null = $panel.Children.Add($doc)
+    $allow = [Windows.Controls.Button]::new()
+    $allow.Content = '允许'
+    [Windows.Automation.AutomationProperties]::SetIsOffscreenBehavior($allow, 'Offscreen')
+    $null = $card.Content.Children.Add($allow)
+    if ($id -eq 'marker') {
+        [Windows.Automation.AutomationProperties]::SetAutomationId($allow, 'permission-allow')
+        continue
+    }
+    $deny = [Windows.Controls.Button]::new()
+    $deny.Content = 'Cancel'
+    [Windows.Automation.AutomationProperties]::SetIsOffscreenBehavior($deny, 'Offscreen')
+    if ($id -eq 'pair') { $deny.Content = '跳过' }
+    if ($id -eq 'edge') { $deny.Content = '拒绝' }
+    if ($id -in @('edge', 'unpaired')) {
+        [Windows.Automation.AutomationProperties]::SetIsOffscreenBehavior($allow, 'Onscreen')
+    }
+    if ($id -eq 'deny-marker') { [Windows.Automation.AutomationProperties]::SetAutomationId($deny, 'tool-deny') }
+    $null = $card.Content.Children.Add($deny)
+}
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Score = 100
+$cand.Url = 'https://gemini.google.com/app/abc123'
+foreach ($id in @('pair', 'edge', 'marker', 'deny-marker', 'unpaired')) {
+    $cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $id))
+    $inspect = Invoke-H InspectDoc @($cand, $false, $hwnd)
+    $diag = Invoke-H CmdDiagnoseUia @($cand, $null, $hwnd)
+    $out[$id] = @($inspect['needs_approval'], $diag['needs_approval'],
+        $inspect['approval_buttons'], $inspect['controls_summary']['approval_buttons'])
+}
+ConvertTo-Json -InputObject $out -Depth 4 -Compress
+"""
+        result = self._run_wpf_probe(content, probe)
+        for card in ('pair', 'edge', 'marker', 'deny-marker'):
+            self.assertEqual(result[card], [True, True, ['允许'], ['允许']], card)
+        self.assertEqual(result['unpaired'], [False, False, [], []])
 
     def test_compiled_shell_login_and_send_confirmation_with_text_only_draft(self):
         content = r"""

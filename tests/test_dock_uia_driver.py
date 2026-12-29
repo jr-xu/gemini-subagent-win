@@ -165,13 +165,14 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertFalse(result['ok'])
         self.assertEqual(result['error'], 'startup_timeout')
 
-    def test_shell_readiness_requires_gemini_login_and_new_chat_outside_app(self):
+    def test_shell_readiness_requires_gemini_login_and_new_chat_on_non_composer_routes(self):
         base = 'https://gemini.google.com'
         shell = self._doc(has_quill=False, logged_in=True, controls_summary={'has_new_chat': True})
         ready = self._doc(logged_in=True, controls_summary={'has_new_chat': True})
         self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
         self.enterContext(mock.patch.object(uia_mod, '_wait_or_cancel', return_value=False))
-        for path in ('/usage', '/u/2/settings', '/gems', '/mystuff', '/apparel'):
+        for path in ('/usage', '/u/2/settings', '/gems', '/mystuff', '/apparel',
+                     '/app/gems', '/u/2/app/Settings/profile', '/app/mystuff'):
             state = dict(shell, url=base + path + '?private=1#section')
             with self.subTest(path=path), mock.patch.object(self.drv, '_run_helper', side_effect=[state]):
                 result = self.drv.ensure_running()
@@ -179,6 +180,10 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 self.assertEqual(result['url'], base + path)
         for fields in (
             {'url': base + '/app'}, {'url': base + '/u/2/app/abc123'}, {'url': base + '/APP/settings'},
+            {'url': base + '/app/abc123/settings'}, {'url': base + '/app/mini'},
+            {'url': base + '/u/2/app/signin'}, {'url': base + '/app/login'},
+            {'url': base + '/app/logout'}, {'url': base + '/app/auth/session'},
+            {'url': base + '/login'}, {'url': base + '/mini'},
             {'url': base + '/u/2/signin'}, {'url': 'https://other.test/usage'},
             {'url': 'https://user@gemini.google.com/usage'}, {'url': base + ':444/usage'},
             {'url': base + '/usage', 'logged_in': False}, {'url': base + '/usage', 'controls_summary': {}},
@@ -191,8 +196,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
 
     def test_failed_shell_navigation_preserves_same_route_only(self):
         base = 'https://gemini.google.com/u/1'
-        initial = self._doc(url=base + '/usage?before=1', has_quill=False, logged_in=True,
-                            controls_summary={'has_new_chat': True})
+        initial = self._doc(has_quill=False, logged_in=True, controls_summary={'has_new_chat': True})
         self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
         self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
         self.enterContext(mock.patch.object(self.drv, '_inspect_before_borrow', return_value=initial))
@@ -200,10 +204,12 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             (lambda: self.drv.fast_submit_task('test'), '_new_chat', 'new_chat_not_found'),
             (lambda: self.drv.inspect_conversation('target01'), '_open_conversation', 'conversation_not_found'),
         ):
-            for path, clicked, restore_expected in (
-                ('/usage#after', False, False), ('/usage/', True, False),
-                ('/settings', False, True), ('/app/other01', True, True),
+            for origin, path, clicked, restore_expected in (
+                ('/usage', '/usage#after', False, False), ('/usage', '/usage/', True, False),
+                ('/usage', '/settings', False, True), ('/usage', '/app/other01', True, True),
+                ('/app/gems', '/app/gems#after', False, False), ('/app/gems', '/app/settings', False, True),
             ):
+                initial['url'] = base + origin + '?before=1'
                 failure = dict(ok=False, error=error, url=base + path, clicked=clicked)
                 with (
                     self.subTest(method=method, path=path),
@@ -809,6 +815,29 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertFalse(r_busy['ok'])
         self.assertEqual(r_busy['error'], 'dock_busy')
 
+    def test_fast_submit_can_leave_a_busy_background_chat_but_cannot_send_to_one(self):
+        origin = self._doc('origin01', busy=True)
+        target = self._doc('target01')
+        generating = dict(target, busy=True)
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak',
+                                            return_value=nullcontext({'ok': True, 'cloaked': True})))
+        for conv_id, replies, commands, error in (
+            ('', [self._doc(), generating, origin], ['new_chat', 'send', 'open_conv'], ''),
+            ('target01', [target, target, target, generating, origin],
+             ['open_conv', 'poll', 'send', 'poll', 'open_conv'], ''),
+            ('ORIGIN01', [], [], 'dock_busy'),
+            ('target01', [target, generating, origin], ['open_conv', 'poll', 'open_conv'], 'dock_busy'),
+        ):
+            with (
+                self.subTest(conv_id=conv_id, error=error),
+                mock.patch.object(self.drv, '_run_helper', side_effect=[origin, *replies]) as helper,
+            ):
+                result = self.drv.fast_submit_task('test', new_conversation=not conv_id, conversation_id=conv_id)
+                self.assertEqual(result['error'], error, result)
+                self.assertEqual(result['submitted'], not error)
+                self.assertEqual([c.args[0] for c in helper.call_args_list], ['inspect', *commands])
+
     def test_is_folder_mounted_v1_v2_and_prefix_safety(self):
         self.enterContext(mock.patch.object(uia_mod.GeminiDockDriver, 'is_folder_mounted', self.real_is_folder_mounted))
         fake_appdata = self.tmp / 'roaming_app'
@@ -1067,6 +1096,52 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 self.drv._restore_after_borrow(['42'], '', 'chat', orig_model='auto',
                                                restore_navigation=False, observed_needs_approval=True)
                 helper.assert_not_called()
+
+    def test_restore_falls_back_to_blank_only_after_an_unblocked_failed_reopen(self):
+        cancel = threading.Event()
+        deadline = time.monotonic() + 30.0
+        missing = {'ok': False, 'error': 'conversation_not_found'}
+        for state, fallback in (
+            (missing, True), (self._doc('saved123', uia_error='unreadable'), True),
+            (self._doc('other123', busy=True), True), (self._doc('saved123'), False),
+            (dict(missing, input_has_draft=True), False), (dict(missing, error='user_draft_present'), False),
+            (dict(missing, needs_login=True), False), (dict(missing, needs_approval=True), False),
+        ):
+            with (
+                self.subTest(state=state),
+                mock.patch.object(self.drv, '_open_conversation', return_value=state),
+                mock.patch.object(self.drv, '_new_chat', return_value=self._doc()) as blank,
+            ):
+                self.drv._restore_after_borrow(['42'], 'saved123', '', cancel_event=cancel, deadline=deadline)
+                if fallback:
+                    blank.assert_called_once_with(['42'], cancel_event=cancel, deadline=deadline)
+                else:
+                    blank.assert_not_called()
+
+    def test_restore_rechecks_cancellation_and_remaining_time_after_failed_reopen(self):
+        for cancelled, remaining in ((True, 5.0), (False, 0.0), (False, 1.0)):
+            cancel = threading.Event()
+
+            def reopen(*args, **kwargs):
+                if cancelled:
+                    cancel.set()
+                clock.return_value = 10.0 - remaining
+                return {'ok': False, 'error': 'conversation_not_found'}
+
+            with (
+                self.subTest(cancelled=cancelled, remaining=remaining),
+                mock.patch.object(uia_mod.time, 'monotonic', return_value=0.0) as clock,
+                mock.patch.object(self.drv, '_open_conversation', side_effect=reopen) as opened,
+                mock.patch.object(self.drv, '_new_chat') as blank,
+                mock.patch.object(self.drv, '_run_helper') as helper,
+            ):
+                self.drv._restore_after_borrow(['42'], 'saved123', '', cancel_event=cancel, deadline=10.0)
+                opened.assert_called_once()
+                blank.assert_not_called()
+                if remaining and not cancelled:
+                    helper.assert_called_once_with('new_chat', '42', timeout=remaining)
+                else:
+                    helper.assert_not_called()
 
     def test_mounted_folders_iconic_inspection_and_missing_desktop(self):
         # Missing/corrupt grants and v1/v2 display casing and deduplication.
