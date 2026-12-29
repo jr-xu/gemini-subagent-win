@@ -34,11 +34,13 @@ jobs:
           Write-Host "$pyver | desktop=$desktop"
           "### $pyver | Desktop: **$desktop**" >> $env:GITHUB_STEP_SUMMARY
           if ($desktop -eq 'headless') {
-            "- Session 0 has no interactive input desktop. Only GUI/HWND tests requiring that desktop may skip. Run locally on an interactive desktop for full coverage." >> $env:GITHUB_STEP_SUMMARY
+            "- Session 0 has no interactive input desktop. Only GUI/HWND tests requiring that desktop may skip (maximum 12). Run locally on an interactive desktop for full coverage." >> $env:GITHUB_STEP_SUMMARY
             Write-Host "::warning::Headless Session 0 desktop detected; interactive GUI tests will skip"
             $env:GEMINI_VERIFY_ALLOW_SKIPS = '1'
+            $env:GEMINI_VERIFY_MAX_SKIPS = '12'
           } else {
             Remove-Item Env:GEMINI_VERIFY_ALLOW_SKIPS -ErrorAction SilentlyContinue
+            Remove-Item Env:GEMINI_VERIFY_MAX_SKIPS -ErrorAction SilentlyContinue
           }
           python -B -X utf8 scripts/verify.py
 
@@ -106,18 +108,52 @@ jobs:
           for section, field in (
               ('docs', 'check_links'), ('docs', 'check_local_paths'),
               ('disk', 'check_git_garbage'), ('main_gate', 'enabled'),
+              ('main_gate', 'require_checklist'), ('main_gate', 'protected_files_require_tty'),
           ):
               if base_cfg.get(section, {}).get(field) is True and cur_cfg.get(section, {}).get(field) is not True:
                   raise SystemExit(f'maxwell.toml weakened [{section}].{field}')
+          base_gate = base_cfg.get('main_gate', {})
+          cur_gate = cur_cfg.get('main_gate', {})
+          cval = cur_gate.get('allow_agent_ack')
+          if type(cval) is not bool or cval != base_gate.get('allow_agent_ack'):
+              raise SystemExit('maxwell.toml changed [main_gate].allow_agent_ack')
+          cval = cur_gate.get('ack_env_var')
+          if type(cval) is not str or not cval or cval != base_gate.get('ack_env_var'):
+              raise SystemExit('maxwell.toml changed [main_gate].ack_env_var')
+
+          base_dag = base_cfg.get('code', {}).get('dag', {})
+          cur_dag = cur_cfg.get('code', {}).get('dag')
+          if not isinstance(cur_dag, dict) or base_dag.keys() - cur_dag.keys():
+              raise SystemExit('maxwell.toml invalid [code.dag] or missing modules')
+          for mod, base_edges in base_dag.items():
+              edges = cur_dag[mod]
+              if (not isinstance(edges, list) or not all(isinstance(edge, str) for edge in edges)
+                      or set(edges) != set(base_edges)):
+                  raise SystemExit(f'maxwell.toml changed [code.dag] edges for {mod}')
+          for mod in cur_dag.keys() - base_dag.keys():
+              if not isinstance(cur_dag[mod], list) or cur_dag[mod]:
+                  raise SystemExit(f'maxwell.toml new [code.dag] module {mod} must have an empty edge list')
+
+          def current_entries(section, field):
+              entries = cur_cfg.get(section, {}).get(field)
+              if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+                  raise SystemExit(f'maxwell.toml expected a string list for [{section}].{field}')
+              return set(entries)
+
           for section, field in (
               ('code', 'forbidden_tokens'), ('disk', 'pycache_roots'),
               ('main_gate', 'protected_files'), ('docs', 'path_scan_extra'),
+              ('code', 'source_roots'), ('code', 'extra_reference_roots'),
+              ('disk', 'ephemeral_root_dirs'), ('main_gate', 'branches'),
           ):
-              removed = set(base_cfg.get(section, {}).get(field, [])) - set(cur_cfg.get(section, {}).get(field, []))
+              removed = set(base_cfg.get(section, {}).get(field, [])) - current_entries(section, field)
               if removed:
                   raise SystemExit(f'maxwell.toml removed from [{section}].{field}: {sorted(removed)}')
-          for section, field in (('code', 'skip_dirs'), ('docs', 'skip_dirs'), ('docs', 'allowed_md')):
-              added = set(cur_cfg.get(section, {}).get(field, [])) - set(base_cfg.get(section, {}).get(field, []))
+          for section, field in (
+              ('code', 'skip_dirs'), ('docs', 'skip_dirs'), ('docs', 'allowed_md'),
+              ('disk', 'allowed_build_entries'),
+          ):
+              added = current_entries(section, field) - set(base_cfg.get(section, {}).get(field, []))
               if added:
                   raise SystemExit(f'maxwell.toml added to [{section}].{field}: {sorted(added)}')
           '@ | python -B -X utf8 -
