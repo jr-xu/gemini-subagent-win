@@ -336,6 +336,9 @@ def cmd_worker(args) -> int:
 def cmd_attach(args) -> int:
     target_dir = getattr(args, 'dir', '')
     if getattr(args, 'from_env', False):
+        if str(target_dir or '').strip():
+            print('请勿同时指定目录和 --from-env。', file=sys.stderr)
+            return 1
         target_dir = os.environ.get('GEMINI_BUS_ATTACH_DIR', '')
     if not target_dir:
         print('挂载失败：请指定项目目录，或使用 --from-env 并设置 GEMINI_BUS_ATTACH_DIR。', file=sys.stderr)

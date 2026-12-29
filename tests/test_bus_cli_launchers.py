@@ -428,6 +428,15 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                 if link != channel:
                     self.assertEqual((channel / 'first.txt').read_bytes(), b'first')
 
+    def test_f28_attach_rejects_dir_with_from_env(self):
+        with mock.patch.dict(os.environ, {'GEMINI_BUS_ATTACH_DIR': str(self.proj_b)}):
+            rc, _, err = self._cli('attach', str(self.proj_a), '--from-env')
+        self.assertEqual(rc, 1)
+        self.assertIn('请勿同时指定目录和 --from-env', err)
+        self.assertEqual(cfg_mod.load_config()['attached_projects'], [])
+        for project in (self.proj_a, self.proj_b):
+            self.assertFalse((project / cli.CHANNEL_SUBDIR).exists())
+
     def test_f48_launchers_and_attach_from_env(self):
         for name in ('一键启用.cmd', '一键停用.cmd'):
             raw = (REPO_ROOT / name).read_bytes()
