@@ -1553,6 +1553,11 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool TryActivateOptionPattern(AutomationElement opt, string patternName) {
+        bool attempted = false;
+        return TryActivateOptionPatternDetailed(opt, patternName, ref attempted);
+    }
+
+    static bool TryActivateOptionPatternDetailed(AutomationElement opt, string patternName, ref bool attempted) {
         if (opt == null) return false;
         object pat = null;
         try {
@@ -1569,14 +1574,20 @@ partial class GeminiDockUiaHelper {
             return true;
         } catch { return false; }
         finally {
-            if (pat != null) ReleaseCloakFocusNow();
+            if (pat != null) {
+                // A provider can throw after dispatching the action.
+                attempted = true;
+                ReleaseCloakFocusNow();
+            }
         }
     }
 
-    static void ActivateUiMode(AutomationElement btn) {
-        if (TryActivateOptionPattern(btn, "TogglePattern.Toggle")) return;
-        if (TryActivateOptionPattern(btn, "SelectionItemPattern.Select")) return;
-        TryActivateOptionPattern(btn, "InvokePattern.Invoke");
+    static bool ActivateUiMode(AutomationElement btn) {
+        bool attempted = false;
+        if (TryActivateOptionPatternDetailed(btn, "TogglePattern.Toggle", ref attempted)) return true;
+        if (TryActivateOptionPatternDetailed(btn, "SelectionItemPattern.Select", ref attempted)) return true;
+        TryActivateOptionPatternDetailed(btn, "InvokePattern.Invoke", ref attempted);
+        return attempted;
     }
 
     static bool TryParseFolderOption(string raw, out string label, out string normPath) {
@@ -1748,6 +1759,7 @@ partial class GeminiDockUiaHelper {
             try {
                 return chip.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat) ? (ExpandCollapsePattern)pat : null;
             } catch (ElementNotAvailableException) {}
+            catch (InvalidOperationException) {}
             catch (COMException) {}
         }
         string name, cls;
