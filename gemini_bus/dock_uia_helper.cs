@@ -993,13 +993,26 @@ partial class GeminiDockUiaHelper {
         } catch {}
     }
 
+    static bool TryReadInputText(AutomationElement edit, int maxChars, out string text) {
+        bool hasValue = TryReadValue(edit, out text);
+        if (text == "" && !IsQuillBlankEditor(edit)) {
+            string textError;
+            // TryReadText also returns an empty string when TextPattern is unavailable.
+            return TryReadText(edit, maxChars, out text, out textError) && (hasValue || text != "");
+        }
+        return hasValue;
+    }
+
     static void NudgeInput(IntPtr mainHwnd, AutomationElement doc, AutomationElement edit, string expectedText) {
         if (doc == null || edit == null) return;
         try {
             object pat;
             if (!edit.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) return;
             var value = (ValuePattern)pat;
-            if (CleanInputText(TryValue(edit)) != CleanInputText(expectedText)) {
+            int maxChars = Math.Max(256, expectedText.Length + 64);
+            string cleanExpected = CleanInputText(expectedText);
+            string current;
+            if (!TryReadInputText(edit, maxChars, out current) || CleanInputText(current) != cleanExpected) {
                 value.SetValue(expectedText);
                 SleepGuardingCloak(100);
             }
@@ -1030,20 +1043,23 @@ partial class GeminiDockUiaHelper {
                         return false;
                     }, IntPtr.Zero);
                     if (renderer != IntPtr.Zero) {
-                        string before = TryValue(edit);
-                        if (CleanInputText(before) == CleanInputText(expectedText) && edit.Current.HasKeyboardFocus
+                        string before;
+                        if (TryReadInputText(edit, maxChars, out before) && CleanInputText(before) == cleanExpected
+                                && edit.Current.HasKeyboardFocus
                                 && CanNudgeRenderer(mainHwnd, renderer)) {
                             PostMessage(renderer, WM_KEYDOWN, new IntPtr(0x23), MakeKeyLParam(0x23, false));
                             PostMessage(renderer, WM_KEYUP, new IntPtr(0x23), MakeKeyLParam(0x23, true));
                             PostMessage(renderer, WM_CHAR, new IntPtr(0x20), MakeKeyLParam(0x20, false));
                             SleepGuardingCloak(60);
-                            string after = TryValue(edit);
-                            if (HasSingleInsertedSpace(before, after) && edit.Current.HasKeyboardFocus && CanNudgeRenderer(mainHwnd, renderer)) {
+                            string after;
+                            if (TryReadInputText(edit, maxChars, out after) && HasSingleInsertedSpace(before, after)
+                                    && edit.Current.HasKeyboardFocus && CanNudgeRenderer(mainHwnd, renderer)) {
                                 PostMessage(renderer, WM_KEYDOWN, new IntPtr(0x08), MakeKeyLParam(0x08, false));
                                 PostMessage(renderer, WM_KEYUP, new IntPtr(0x08), MakeKeyLParam(0x08, true));
                                 SleepGuardingCloak(60);
                             }
-                            if (CleanInputText(TryValue(edit)) != CleanInputText(expectedText)) value.SetValue(expectedText);
+                            if (!TryReadInputText(edit, maxChars, out current) || CleanInputText(current) != cleanExpected)
+                                value.SetValue(expectedText);
                             nudgedByKey = true;
                         }
                     }
@@ -1133,8 +1149,31 @@ partial class GeminiDockUiaHelper {
         throw new InvalidOperationException("Gemini 输入框不支持通过 UIA 写入文本。");
     }
 
-    static void ClearUnsentPrompt(AutomationElement doc, AutomationElement edit) {
-        try { FreshInputValuePattern(doc, edit).SetValue(""); } catch {}
+    static bool ClearUnsentPrompt(AutomationElement doc, AutomationElement edit) {
+        long savedBudget = _cmdBudgetMs;
+        try {
+            // Quill may have replaced the edit. Allow a bounded lookup after the soft timeout.
+            if (savedBudget > 0 && _cmdSw != null)
+                _cmdBudgetMs = Math.Max(savedBudget, _cmdSw.ElapsedMilliseconds + 500);
+            try {
+                var value = FreshInputValuePattern(doc, edit);
+                if (IsCommandTimedOut()) return false;
+                value.SetValue("");
+            } catch {} // The provider can throw after applying the change.
+            // Only the current editor can confirm that the draft is gone.
+            var current = FindInputEdit(doc);
+            string remaining;
+            return current != null && !IsCommandTimedOut() && TryReadInputText(current, 256, out remaining)
+                && CleanInputText(remaining) == "";
+        } catch {
+            return false;
+        } finally {
+            _cmdBudgetMs = savedBudget;
+        }
+    }
+
+    static string ClearUnsentPromptStatus(AutomationElement doc, AutomationElement edit) {
+        return ClearUnsentPrompt(doc, edit) ? "已清空未发送草稿。" : "未确认清空未发送草稿。";
     }
 
     static Dictionary<string, object> CmdSend(DocCandidate cand, string text, string expectedId) {
@@ -1209,6 +1248,7 @@ partial class GeminiDockUiaHelper {
         }
         text = (text ?? "").Replace("\0", "").Replace("\r\n", "\n").Replace("\r", "\n");
         string cleanExpected = CleanInputText(text);
+        int maxChars = Math.Max(256, text.Length + 64);
         if (IsCommandTimedOut()) return CommandTimedOutResult("发送前超时。");
         int preRespCount = CountResponseGroups(cand.Doc);
         if (IsCommandTimedOut()) return CommandTimedOutResult("发送前统计回复超时。");
@@ -1219,27 +1259,23 @@ partial class GeminiDockUiaHelper {
             wrotePrompt = true;
             SleepGuardingCloak(300);
             if (IsCommandTimedOut()) {
-                ClearUnsentPrompt(cand.Doc, edit);
-                return CommandTimedOutResult("写入输入框后超时，已清空未发送草稿。");
+                return CommandTimedOutResult("写入输入框后超时，" + ClearUnsentPromptStatus(cand.Doc, edit));
             }
-            if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written)
+            if (!TryReadInputText(FindInputEdit(cand.Doc) ?? edit, maxChars, out written)
                     || CleanInputText(written) == "" || CleanInputText(written) != cleanExpected) {
                 if (IsCommandTimedOut()) {
-                    ClearUnsentPrompt(cand.Doc, edit);
-                    return CommandTimedOutResult("重试写入输入框前超时，已清空未发送草稿。");
+                    return CommandTimedOutResult("重试写入输入框前超时，" + ClearUnsentPromptStatus(cand.Doc, edit));
                 }
                 FreshInputValuePattern(cand.Doc, edit).SetValue(text);
                 SleepGuardingCloak(200);
                 if (IsCommandTimedOut()) {
-                    ClearUnsentPrompt(cand.Doc, edit);
-                    return CommandTimedOutResult("重试写入输入框后超时，已清空未发送草稿。");
+                    return CommandTimedOutResult("重试写入输入框后超时，" + ClearUnsentPromptStatus(cand.Doc, edit));
                 }
-                if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written)
+                if (!TryReadInputText(FindInputEdit(cand.Doc) ?? edit, maxChars, out written)
                         || CleanInputText(written) == "" || CleanInputText(written) != cleanExpected) {
-                    ClearUnsentPrompt(cand.Doc, edit);
                     res["ok"] = false;
                     res["error"] = "input_write_mismatch";
-                    res["message"] = "输入框中的文本与任务提示不一致，已取消发送。";
+                    res["message"] = "输入框中的文本与任务提示不一致，已取消发送。" + ClearUnsentPromptStatus(cand.Doc, edit);
                     return res;
                 }
             }
@@ -1256,19 +1292,18 @@ partial class GeminiDockUiaHelper {
             NudgeInput(cand.Hwnd, cand.Doc, FindInputEdit(cand.Doc) ?? edit, text);
             SleepGuardingCloak(350);
             if (!IsCommandTimedOut()) {
-                if (!TryReadValue(FindInputEdit(cand.Doc) ?? edit, out written) || CleanInputText(written) != cleanExpected) {
-                    ClearUnsentPrompt(cand.Doc, edit);
+                if (!TryReadInputText(FindInputEdit(cand.Doc) ?? edit, maxChars, out written)
+                        || CleanInputText(written) != cleanExpected) {
                     res["ok"] = false;
                     res["error"] = "input_write_mismatch";
-                    res["message"] = "输入框中的文本与任务提示不一致，已取消发送。";
+                    res["message"] = "输入框中的文本与任务提示不一致，已取消发送。" + ClearUnsentPromptStatus(cand.Doc, edit);
                     return res;
                 }
                 if (!IsCommandTimedOut()) sendBtn = FindEnabledSendButton(cand.Doc);
             }
         }
         if (IsCommandTimedOut()) {
-            ClearUnsentPrompt(cand.Doc, edit);
-            return CommandTimedOutResult("查找发送按钮超时，已清空未发送草稿。");
+            return CommandTimedOutResult("查找发送按钮超时，" + ClearUnsentPromptStatus(cand.Doc, edit));
         }
         if (sendBtn == null) {
             ClearUnsentPrompt(cand.Doc, edit);
@@ -1676,8 +1711,8 @@ partial class GeminiDockUiaHelper {
             res["conversation_id"] = ExtractConvId(preUrl);
             return res;
         }
-        bool invoked = InvokeEl(stopBtn);
-        if (invoked) ReleaseCloakFocusNow();
+        bool invokeAttempted;
+        bool invoked = InvokeElDetailed(stopBtn, out invokeAttempted);
         bool confirmedStopped = false;
         bool retried = false;
         var sw = Stopwatch.StartNew();
@@ -1730,8 +1765,9 @@ partial class GeminiDockUiaHelper {
                         res["conversation_id"] = ExtractConvId(checkUrl);
                         return res;
                     }
-                    invoked = InvokeEl(retryBtn) || invoked;
-                    if (invoked) ReleaseCloakFocusNow();
+                    bool attempt;
+                    invoked = InvokeElDetailed(retryBtn, out attempt) || invoked;
+                    invokeAttempted |= attempt;
                 }
             }
         }
@@ -1762,8 +1798,8 @@ partial class GeminiDockUiaHelper {
         res["ok"] = confirmedStopped;
         res["stopped"] = confirmedStopped;
         if (!confirmedStopped) {
-            res["error"] = invoked ? "stop_not_confirmed" : "stop_invoke_failed";
-            res["message"] = invoked ? "点击停止按钮后生成仍未停止。" : "无法点击停止按钮。";
+            res["error"] = (invoked || invokeAttempted) ? "stop_not_confirmed" : "stop_invoke_failed";
+            res["message"] = (invoked || invokeAttempted) ? "点击停止按钮后生成仍未停止。" : "无法点击停止按钮。";
         }
         res["url"] = url;
         res["conversation_id"] = ExtractConvId(url);

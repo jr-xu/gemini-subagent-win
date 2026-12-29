@@ -113,6 +113,31 @@ class TestCompiledHelper(CompiledHelperCase):
                 self.assertEqual(data['error'], error)
             empty_pid_fut.result(timeout=15)
 
+    def test_send_and_stop_guards_without_desktop(self):
+        # Keep the pre-send, keyboard and retry paths covered when WPF probes are skipped.
+        def method(signature):
+            start = uia._HELPER_CS.index('static ' + signature + '(')
+            return uia._HELPER_CS[start:uia._HELPER_CS.index('\n    }', start)]
+
+        read = method('bool TryReadInputText')
+        self.assertIn('TryReadValue(edit, out text)', read)
+        self.assertIn('text == "" && !IsQuillBlankEditor(edit)', read)
+        self.assertIn('TryReadText(edit, maxChars, out text', read)
+        send = method('Dictionary<string, object> CmdSend')
+        self.assertEqual(send.count('TryReadInputText('), 3)
+        self.assertEqual(method('void NudgeInput').count('TryReadInputText('), 4)
+        cleanup = method('bool ClearUnsentPrompt')
+        self.assertIn('_cmdSw.ElapsedMilliseconds + 500', cleanup)
+        self.assertRegex(cleanup, r'finally\s*\{\s*_cmdBudgetMs = savedBudget;')
+        self.assertIn('TryReadInputText(', cleanup)
+        self.assertNotIn('已清空未发送草稿', send)
+
+        stop = method('Dictionary<string, object> CmdStopGen')
+        self.assertEqual(stop.count('InvokeElDetailed('), 2)
+        self.assertIn('invokeAttempted |= attempt', stop)
+        self.assertIn('(invoked || invokeAttempted) ? "stop_not_confirmed"', stop)
+        self.assertNotIn('ReleaseCloakFocusNow()', stop)
+
     def test_commands_refuse_invalid_targets_without_a_document(self):
         cases = [
             ('open_conv', uia._b64('https://evil.com/app/abc123'), 'invalid_conversation_id'),
@@ -904,59 +929,57 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
             for fut in futs:
                 fut.result(timeout=60)
 
-    def test_watchdog_lease_expiry_and_lock_contention_gui(self):
-        # Branch 2 (A6-05, A6-06): maxLeaseSec=1 expiry + genuine LockFileEx contention across Python/C#.
+    def test_watchdog_lease_expiry_and_lock_contention(self):
+        owner_pid = os.getpid()
+        path = self.state / 'primary_cloak.json'
+        lock = self.state / 'primary_cloak.lock'
+        # Pin an exited PID so discovery cannot select a live Gemini window, even on WMI failure.
+        with subprocess.Popen(
+            [sys.executable, '-I', '-B', '-X', 'utf8', '-c', 'pass'], cwd=self.tmp,
+            stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+        ) as child, ThreadPoolExecutor(max_workers=1) as pool:
+            self.assertEqual(child.wait(timeout=5), 0)
+            state = dict(owner_pid=owner_pid, owner_token=cfg._process_token_win32(owner_pid),
+                         token='lease_exp', state='active', hwnd=0, pids=[child.pid])
+            # First check the live owner's 1s lease independently, so lock delay cannot mask early expiry.
+            for contended in (False, True):
+                with self.subTest(contended=contended):
+                    cfg.atomic_write(path, state)
+                    with cfg.single_instance_lock(lock, exclusive=True) if contended else nullcontext():
+                        started = time.monotonic()
+                        watchdog = pool.submit(self._helper_command, 'primary_cloak', 'watchdog',
+                                               owner_pid, path, 1, state['token'])
+                        if contended:
+                            # Hold the Python lock past expiry but inside the helper's 5s LockFileEx timeout.
+                            with self.assertRaises(TimeoutError):
+                                watchdog.result(timeout=2)
+                            self.assertEqual(cfg.load_json(path), state)
+                    result = watchdog.result(timeout=15)
+                    self.assertGreaterEqual(time.monotonic() - started, 1.0)
+                    self.assertEqual((result['recovered'], result['reason']), (False, 'gemini_not_running'))
+                    self.assertFalse(path.exists())
+
+    def test_watchdog_restores_cloaked_window_on_lease_expiry_gui(self):
         if not has_interactive_desktop():
             self.skipTest('No interactive input desktop')
-        b2_dir = self.state / 'wd_b2'
-        b2_dir.mkdir(parents=True, exist_ok=True)
-        dummy = shared_dummy_gemini_exe()
         owner_pid = os.getpid()
-        path2 = b2_dir / 'primary_cloak.json'
-        lock2 = b2_dir / 'primary_cloak.lock'
-        with self._dummy_window(dummy) as (child, query):
+        path = self.state / 'primary_cloak.json'
+        with self._dummy_window(shared_dummy_gemini_exe()) as (child, query):
             before = query()
             begin = self._helper_command('primary_cloak', 'begin', child.pid)
-            self.assertEqual(query()['alpha'], 0)
-            cfg.atomic_write(path2, dict(
-                begin, owner_pid=owner_pid, owner_token=cfg._process_token_win32(owner_pid) or '',
-                token='lease_exp', state='active', pids=[child.pid],
-            ))
-            wd2 = None
             try:
-                # Lock before launching so a delayed test thread cannot lose the race.
-                # Extend past the 1s lease but leave room in the helper's 5s lock timeout.
-                with cfg.single_instance_lock(lock2, exclusive=True):
-                    wd2 = subprocess.Popen(
-                        [str(self._shared_helper_exe), 'primary_cloak', 'watchdog',
-                         str(owner_pid), str(path2), '1', 'lease_exp'],
-                        cwd=b2_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        text=True, encoding='utf-8', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                    hold_until = time.monotonic() + 2.0
-                    while time.monotonic() < hold_until:
-                        self.assertIsNone(wd2.poll(), 'watchdog exited while primary_cloak.lock was held')
-                        self.assertTrue(path2.exists())
-                        time.sleep(0.05)
-                    self.assertEqual(query()['alpha'], 0)
-                # A stalled recovery must still fail, even on a busy CLR/WMI host.
-                out2, err2 = wd2.communicate(timeout=15)
-                self.assertEqual(wd2.returncode, 0, (out2, err2))
-                res2 = json.loads(out2)
-                self.assertTrue(res2['ok'] and res2['restored'] and res2['watchdog'], res2)
-                self.assertFalse(path2.exists())
-                self.assertEqual(query()['alpha'], 255)
+                self.assertEqual(begin['hwnd'], before['hwnd'])
+                self.assertEqual(query()['alpha'], 0)
+                cfg.atomic_write(path, dict(
+                    begin, owner_pid=owner_pid, owner_token=cfg._process_token_win32(owner_pid) or '',
+                    token='lease_exp', state='active', pids=[child.pid],
+                ))
+                result = self._helper_command('primary_cloak', 'watchdog', owner_pid, path, 1, 'lease_exp')
+                self.assertTrue(result['restored'] and result['watchdog'], result)
+                self.assertFalse(path.exists())
+                after = query()
+                self.assertEqual((after['alpha'], after['ex_style']), (255, before['ex_style']))
             finally:
-                if wd2 is not None:
-                    if wd2.poll() is None:
-                        with suppress(Exception):
-                            wd2.kill()
-                        with suppress(Exception):
-                            wd2.wait(timeout=3)
-                    for stream in (wd2.stdout, wd2.stderr):
-                        with suppress(OSError):
-                            if stream:
-                                stream.close()
                 if query()['alpha'] != 255:
                     with suppress(Exception):
                         self._helper_command('primary_cloak', 'end', before['ex_style'], 0,
@@ -1553,6 +1576,7 @@ public class Route : GroupBox {
         public Peer(Route owner) : base(owner) { route = owner; }
         protected override bool IsOffscreenCore() { return false; }
         protected override AutomationControlType GetAutomationControlTypeCore() {
+            if (route.Tag != null) return AutomationControlType.Button;
             return route.Parent is Route ? AutomationControlType.Hyperlink : AutomationControlType.Document;
         }
         public override object GetPattern(PatternInterface pattern) {
@@ -1575,6 +1599,15 @@ $link.Url = 'https://gemini.google.com/app/target01'
 [Windows.Automation.AutomationProperties]::SetName($link, 'New chat')
 $doc.Content = $link
 $null = $panel.Children.Add($doc)
+$stopDoc = [Route]::new()
+$stopDoc.Url = $doc.Url
+[Windows.Automation.AutomationProperties]::SetAutomationId($stopDoc, 'stop-doc')
+$stop = [Route]::new()
+$stop.Tag = 'button'
+$stop.Url = $stopDoc.Url
+[Windows.Automation.AutomationProperties]::SetName($stop, 'Stop')
+$stopDoc.Content = $stop
+$null = $panel.Children.Add($stopDoc)
 """
         probe = r"""
 $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
@@ -1588,6 +1621,10 @@ $out.new = Invoke-H CmdNewChat @($cand)
 $t.GetField('_cmdBudgetMs', $flags).SetValue($null, [long]1200)
 $t.GetField('_cmdSw', $flags).SetValue($null, [Diagnostics.Stopwatch]::StartNew())
 $out.timeout = Invoke-H CmdNewChat @($cand)
+$t.GetField('_cmdBudgetMs', $flags).SetValue($null, [long]0)
+$cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, 'stop-doc'))
+$out.stop = Invoke-H CmdStopGen @($cand, 'origin01')
 ConvertTo-Json -InputObject $out -Depth 4 -Compress
 """
         result = self._run_wpf_probe(content, probe)
@@ -1597,6 +1634,8 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
         self.assertTrue(result['new']['clicked'])
         self.assertEqual(result['timeout']['error'], 'uia_timeout')
         self.assertTrue(result['timeout']['clicked'])
+        self.assertFalse(result['stop']['stopped'])
+        self.assertEqual(result['stop']['error'], 'stop_not_confirmed', result)
 
     def test_compiled_offscreen_approval_cards_and_unpaired_labels(self):
         content = r"""
@@ -1664,8 +1703,12 @@ public class Draft : TextBox {
         public Peer(Draft edit) : base(edit) {}
         protected override string GetClassNameCore() { return "ql-editor"; }
         bool IValueProvider.IsReadOnly { get { return false; } }
-        void IValueProvider.SetValue(string text) { ((Draft)Owner).Text = text; }
-        string IValueProvider.Value { get { return ((Draft)Owner).Tag == null ? ((Draft)Owner).Text : ""; } }
+        void IValueProvider.SetValue(string text) {
+            var edit = (Draft)Owner;
+            if (text == "" && edit.Tag != null) { edit.Tag = null; return; }
+            edit.Text = text;
+        }
+        string IValueProvider.Value { get { return ""; } }
     }
 }
 public class ActionButton : Button {
@@ -1694,7 +1737,7 @@ foreach ($tag in @('button', 'link', 'account', 'login', 'send-button')) {
         $edit = [Draft]::new()
         $null = $group.Content.Children.Add($edit)
         $button.Content = 'Send'
-        $button.Add_Click({ $edit.Tag = 'hide value'; $edit.Text = 'still pending' })
+        $button.Add_Click({ $edit.Tag = 'ignore first clear'; $edit.Text = 'still pending' })
     }
     $null = $group.Content.Children.Add($button)
 }
@@ -1721,9 +1764,22 @@ foreach ($tag in @('button', 'link', 'account', 'signin', 'external', 'login')) 
 }
 $cand.Doc = Get-Group 'send-button'
 $cand.Url = 'https://gemini.google.com/app/abc123'
-$out.send = Invoke-H CmdSend @($cand, 'test draft', 'abc123')
+$out.send = Invoke-H CmdSend @($cand, ('test draft' * 40), 'abc123')
 $out.value = Invoke-H TryValue @((Invoke-H FindInputEdit @($cand.Doc)))
 $out.draft = (Invoke-H InspectDoc @($cand, $false, $hwnd))['input_has_draft']
+$out.uncleared = Invoke-H ClearUnsentPromptStatus @($cand.Doc, $null)
+# With no usable old edit, only a fresh search after the soft timeout can clear this draft.
+$budget = $t.GetField('_cmdBudgetMs', $flags)
+$budget.SetValue($null, [long]1)
+# Freeze elapsed time at the expired deadline. WPF SetValue can itself block for seconds.
+$expired = [Diagnostics.Stopwatch]::StartNew()
+Start-Sleep -Milliseconds 10
+$expired.Stop()
+$t.GetField('_cmdSw', $flags).SetValue($null, $expired)
+$out.cleared = Invoke-H ClearUnsentPrompt @($cand.Doc, $null)
+$out.budget = $budget.GetValue($null)
+$budget.SetValue($null, [long]0)
+$out.afterClear = (Invoke-H InspectDoc @($cand, $false, $hwnd))['input_has_draft']
 ConvertTo-Json -InputObject $out -Depth 4 -Compress
 """
         result = self._run_wpf_probe(content, probe)
@@ -1736,6 +1792,10 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
         self.assertTrue(result['draft'], result)
         self.assertTrue(result['send']['invoked'])
         self.assertEqual(result['send']['error'], 'send_not_confirmed')
+        self.assertEqual(result['uncleared'], '未确认清空未发送草稿。')
+        self.assertIs(result['cleared'], True)
+        self.assertEqual(result['budget'], 1)
+        self.assertIs(result['afterClear'], False)
 
     # Real WPF peers supply Chromium's UIA class names. The popup lives outside the document.
     _WPF_FOLDER_PS = r"""

@@ -367,6 +367,7 @@ partial class GeminiDockUiaHelper {
         return excluded;
     }
 
+    // gemini_bus/cli.py:_primary_gemini_running mirrors these process-tree rules. Keep both in sync.
     static Dictionary<string, object> SelectPrimaryProcs(List<Tuple<int, int, string>> all, string appDataGemini) {
         HashSet<int> explicitPrimary;
         var excluded = OtherProfilePids(all, appDataGemini, out explicitPrimary);
