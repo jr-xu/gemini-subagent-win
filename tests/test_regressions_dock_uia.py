@@ -206,6 +206,10 @@ $values = [object[]]@($cmd, $null)
 $out.found = Invoke-HelperMethod TryExtractUserDataDir $values
 $out.dir = $values[1]
 $out.norm = Invoke-HelperMethod NormPath @('\\?\UNC\Server\Share\')
+$out.paths = foreach ($path in @('\\?\C:\Work\\.\Old/../Repo\', 'C:/Work/../',
+        '\\?\UnC\Server\Share\.\Work\\Old/../', 'Work\..\Repo')) {
+    Invoke-HelperMethod NormPath @($path)
+}
 $procs = [Collections.Generic.List[Tuple[int,int,string]]]::new()
 $procs.Add([Tuple]::Create(100, 1, $cmd))
 $procs.Add([Tuple]::Create(101, 100, 'Gemini.exe --type=renderer'))
@@ -244,6 +248,7 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
         self.assertEqual(result['parts'], [r'C:\A B\Gemini.exe', r'--user-data-dir=E:\My Profile'])
         self.assertEqual(result['dir'], r'e:\my profile')
         self.assertEqual(result['norm'], r'\\server\share')
+        self.assertEqual(result['paths'], [r'c:\work\repo', 'c:\\', r'\\server\share\work', r'work\..\repo'])
         self.assertCountEqual(result['other'], [100, 101])
         self.assertEqual(result['main'], [200])
         self.assertEqual([result[k] for k in ('absent', 'ok', 'ReadWrite', 'None', 'invalid')],
@@ -347,6 +352,47 @@ Write-Output ($rect.Bottom - $rect.Top)
 """
             out = self._run_ps_reflection(script, env={'DUMMY_HWND': str(hwnd)})
             self.assertEqual(out.split(), ['820', '620'])
+
+    def test_hidden_maximized_and_minimized_primary_cloak(self):
+        if not has_interactive_desktop():
+            self.skipTest('No interactive input desktop')
+        user = ctypes.WinDLL('user32', use_last_error=True)
+        user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+        user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.IsZoomed.argtypes = [wintypes.HWND]
+        for iconic in (False, True):
+            with self.subTest(iconic=iconic), self._dummy_window() as (child, query):
+                if iconic:
+                    query('iconic')
+                hwnd = query('hidden')['hwnd']
+                if not iconic:
+                    # Set WS_MAXIMIZE while hidden so the dummy never takes foreground.
+                    style = user.GetWindowLongW(hwnd, -16)
+                    self.assertTrue(user.SetWindowLongW(hwnd, -16, style | 0x01000000))
+                    self.assertTrue(user.IsZoomed(hwnd))
+                begin = self._helper_command('primary_cloak', 'begin', child.pid)
+                self.assertTrue(begin['cloaked'], begin)
+                self.assertFalse(begin['was_visible'])
+                self.assertIs(begin['was_iconic'], iconic)
+                self.assertTrue(begin['restore_maximized'], begin)
+                self.assertFalse(query()['foreground'])
+                if not iconic:
+                    self.assertTrue(user.IsZoomed(hwnd))
+                    # Also exercise recovery if the app returns to normal during the cloak.
+                    user.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+                    self.assertFalse(user.IsZoomed(hwnd))
+                flags = ['--was-iconic'] if iconic else []
+                end = self._helper_command('primary_cloak', 'end', begin['orig_ex_style'], begin['prev_fg'],
+                                           '--was-hidden', '--restore-maximized', *flags, f'--hwnd={hwnd}', child.pid)
+                self.assertTrue(end['restored'], end)
+                after = query()
+                self.assertFalse(after['visible'])
+                self.assertIs(after['iconic'], iconic)
+                if iconic:
+                    self.assertTrue(after['placement_flags'] & 2)
+                else:
+                    self.assertTrue(user.IsZoomed(hwnd))
 
     def test_topmost_anchor_roundtrip(self):
         with self._dummy_windows(sys.executable, sys.executable) as ((_, anchor), (child, query)):
@@ -749,6 +795,25 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
         self.assertIs(r['ex_zero'], False)
         self.assertEqual((r['alpha_ok'], r['alpha'], r['alpha_error']), (False, -1, 1400))
         self.assertIs(r['lock_while_py_held'], False)
+
+    def test_process_token_rejects_exited_child_with_still_active_code(self):
+        script = r"""
+$flags = [Reflection.BindingFlags]'Static,NonPublic'
+$values = [object[]]@([uint32]$env:CHILD_PID, $null)
+$alive = $__type.GetMethod('TryGetProcessToken', $flags).Invoke($null, $values)
+ConvertTo-Json -InputObject @($alive, $values[1]) -Compress
+"""
+        with subprocess.Popen([sys.executable, '-I', '-B', '-X', 'utf8', '-c', 'raise SystemExit(259)'],
+                              cwd=self.tmp, creationflags=subprocess.CREATE_NO_WINDOW) as child:
+            self.assertEqual(child.wait(timeout=10), 259)
+            # Keep the exited process object addressable by PID during the reflection call.
+            handle = _open_process_query_handle(child.pid)
+            self.assertTrue(handle)
+            try:
+                result = self._run_ps_reflection(script, env={'CHILD_PID': str(child.pid)})
+                self.assertEqual(json.loads(result), [False, ''])
+            finally:
+                _close_win32_handle(handle)
 
     def _watchdog_owner_clear(self, directory):
         # Branch 1 (R3-07, A6-04): Wait past CLR startup & first 1s Ok poll tick before deleting path1
@@ -1557,6 +1622,53 @@ ConvertTo-Json -InputObject $out -Compress
         self.assertEqual(r['collect_err'], '')
         self.assertIn('Hello from local UIA [clicked]', r['collected_text'])
 
+    def test_compiled_response_fallback_uses_cached_text_and_shared_node_budget(self):
+        content = r"""
+$group = [Windows.Controls.GroupBox]::new()
+[Windows.Automation.AutomationProperties]::SetAutomationId($group, 'model-response-message-content-1')
+$group.Content = [Windows.Controls.StackPanel]::new()
+$null = $panel.Children.Add($group)
+foreach ($letter in @('a', 'b')) {
+    $part = [Windows.Controls.GroupBox]::new()
+    $part.Content = [Windows.Controls.StackPanel]::new()
+    $null = $group.Content.Children.Add($part)
+    for ($i = 0; $i -lt 2100; $i++) {
+        $text = [Windows.Controls.TextBlock]::new()
+        $text.Text = $letter
+        $null = $part.Content.Children.Add($text)
+    }
+}
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$read = [object[]]@($root, 0, $null, $false, $null)
+$out.ok = Invoke-H ReadResponses $read
+$out.count = $read[1]
+$out.reply = $read[2]
+$out.truncated = $read[3]
+$out.err = $read[4]
+# Current properties are unavailable on this element. Only Cached can supply the text.
+$scope = (Invoke-H MakeButtonCache @($true)).Activate()
+try {
+    $first = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [Windows.Automation.ControlType]::Text))
+    $sb = [Text.StringBuilder]::new()
+    $out.cached = Invoke-H CollectTextFallback @($first, $sb, 0, 12, 4096, $false, $null)
+    $out.text = $sb.ToString()
+} finally { $scope.Dispose() }
+ConvertTo-Json -InputObject $out -Compress
+"""
+        r = self._run_wpf_probe(content, probe)
+        self.assertTrue(r['ok'], r['err'])
+        self.assertEqual(r['count'], 1)
+        self.assertTrue(r['truncated'])
+        self.assertEqual(r['reply'].count('a'), 2100)
+        self.assertGreater(r['reply'].count('b'), 1900)
+        self.assertLessEqual(len(r['reply']), 4096)
+        self.assertTrue(r['cached'])
+        self.assertEqual(r['text'], 'a')
+
     def test_compiled_navigation_when_invoke_throws_after_dispatch(self):
         content = r"""
 Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
@@ -1686,8 +1798,7 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
             self.assertEqual(result[card], [True, True, ['允许'], ['允许']], card)
         self.assertEqual(result['unpaired'], [False, False, [], []])
 
-    def test_compiled_shell_login_and_send_confirmation_with_text_only_draft(self):
-        content = r"""
+    _WPF_DRAFT_PEERS_PS = r"""
 Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
 Add-Type -ReferencedAssemblies @(
     [Windows.Window].Assembly.Location, [Windows.UIElement].Assembly.Location,
@@ -1722,7 +1833,112 @@ public class ActionButton : Button {
         }
     }
 }
+public class Composer : GroupBox {
+    protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+    class Peer : GroupBoxAutomationPeer, IValueProvider {
+        public Peer(Composer doc) : base(doc) {}
+        public override object GetPattern(PatternInterface pattern) {
+            return pattern == PatternInterface.Value ? this : base.GetPattern(pattern);
+        }
+        public bool IsReadOnly { get { return true; } }
+        public string Value { get { return "https://gemini.google.com/app/abc123"; } }
+        public void SetValue(string value) { throw new System.NotSupportedException(); }
+    }
+}
 '@
+"""
+
+    def test_compiled_send_retries_dropped_invoke_with_long_quill_text(self):
+        content = self._WPF_DRAFT_PEERS_PS + r"""
+$doc = [Composer]::new()
+$doc.Content = [Windows.Controls.StackPanel]::new()
+$edit = [Draft]::new()
+$send = [ActionButton]::new()
+$send.Tag = 'send-button'
+$send.Content = 'Send'
+$send.Add_Click({
+    $lengths = [Windows.Automation.AutomationProperties]::GetHelpText($edit)
+    [Windows.Automation.AutomationProperties]::SetHelpText($edit, ($lengths + $edit.Text.Length + ','))
+    if ($lengths) { $edit.Clear() }
+})
+$null = $doc.Content.Children.Add($edit)
+$null = $doc.Content.Children.Add($send)
+$null = $panel.Children.Add($doc)
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Group))
+$cand.Score = 100
+$cand.Hwnd = $hwnd
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$out.send = Invoke-H CmdSend @($cand, ('test draft' * 40), 'abc123')
+$out.elapsed = $sw.ElapsedMilliseconds
+$edit = Invoke-H FindInputEdit @($cand.Doc)
+$out.lengths = $edit.Current.HelpText
+$out.value = Invoke-H TryValue @($edit)
+ConvertTo-Json -InputObject $out -Compress
+"""
+        result = self._run_wpf_probe(content, probe)
+        self.assertTrue(result['send']['ok'], result)
+        self.assertTrue(result['send']['invoked'])
+        self.assertEqual(result['send']['conversation_id'], 'abc123')
+        self.assertEqual(result['value'], '')
+        self.assertEqual(result['lengths'], '400,400,')
+        self.assertGreaterEqual(result['elapsed'], 1200)
+
+    def test_compiled_mode_and_model_timeouts_only_report_dispatched_clicks(self):
+        content = self._WPF_DRAFT_PEERS_PS + r"""
+# Both actions are available, but neither updates the displayed selection.
+$mode = [ActionButton]::new()
+$mode.Tag = 'gem-segmented-button-action'
+$mode.Content = 'Task'
+$picker = [ActionButton]::new()
+$picker.Tag = 'model-picker'
+$picker.Content = 'Neon'
+$list = [Windows.Controls.ListBox]::new()
+[Windows.Automation.AutomationProperties]::SetAutomationId($list, 'gds-mode-switch-menu')
+$option = [Windows.Controls.ListBoxItem]::new()
+$option.Content = 'Carbon'
+foreach ($el in @($list, $option)) {
+    [Windows.Automation.AutomationProperties]::SetIsOffscreenBehavior($el, 'Onscreen')
+}
+$null = $list.Items.Add($option)
+$null = $panel.Children.Add($mode)
+$null = $panel.Children.Add($picker)
+$null = $panel.Children.Add($list)
+"""
+        probe = r"""
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Doc = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand.Url = 'https://gemini.google.com/app/abc123'
+$cand.Score = 100
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$t.GetField('_cmdSw', $flags).SetValue($null, $clock)
+$budget = $t.GetField('_cmdBudgetMs', $flags)
+$budget.SetValue($null, [long]1)
+[Threading.Thread]::Sleep(10)
+$out.beforeMode = Invoke-H CmdSetMode @($cand, 'task')
+$out.beforeModel = Invoke-H CmdSetModel @($cand, 'carbon')
+$budget.SetValue($null, [long]1800)
+$clock.Restart()
+$out.afterMode = Invoke-H CmdSetMode @($cand, 'task')
+$clock.Restart()
+$out.afterModel = Invoke-H CmdSetModel @($cand, 'carbon')
+ConvertTo-Json -InputObject $out -Compress
+"""
+        r = self._run_wpf_probe(content, probe)
+        for name in ('Mode', 'Model'):
+            with self.subTest(name=name):
+                self.assertEqual(r['before' + name]['error'], 'uia_timeout', r)
+                self.assertNotIn('clicked', r['before' + name])
+                self.assertEqual(r['after' + name]['error'], 'uia_timeout', r)
+                self.assertIs(r['after' + name].get('clicked'), True, r)
+
+    def test_compiled_shell_login_and_send_confirmation_with_text_only_draft(self):
+        content = self._WPF_DRAFT_PEERS_PS + r"""
 foreach ($tag in @('button', 'link', 'account', 'login', 'send-button')) {
     $group = [Windows.Controls.GroupBox]::new()
     [Windows.Automation.AutomationProperties]::SetAutomationId($group, $tag)
@@ -1910,6 +2126,11 @@ $out.blank = @($before['has_quill'], $before['input_has_draft'], $before['input_
 $out.before = $before['has_folder_selection']
 $chipArgs = [object[]]@($doc, $null, $null)
 $chip = Invoke-H FindFolderChipButton $chipArgs
+# Cache-only elements throw InvalidOperationException when asked for a current pattern.
+$stale = $chip.GetUpdatedCache((Invoke-H MakeButtonCache @($true)))
+$patternArgs = [object[]]@($doc, $stale)
+$null = Invoke-H FolderChipPattern $patternArgs
+$out.refreshed_chip = $patternArgs[1].Current.Name
 function Wait-List([bool]$expected) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -1951,6 +2172,7 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
     def test_compiled_wpf_blank_action_card_and_folder_chip(self):
         r = self._run_wpf_probe(self._WPF_FOLDER_PS, self._WPF_FOLDER_PROBE_PS)
         self.assertEqual(r['blank'], [True, False, 0], r)
+        self.assertEqual(r['refreshed_chip'], 'Connect')
         self.assertEqual(r['approval'], [True, 1], r)
         self.assertIs(r['before'], False, r)
         for key in ('closed', 'expired_list', 'doc_only', 'after_collapse', 'closed_again', 'after_miss', 'after_rebind'):

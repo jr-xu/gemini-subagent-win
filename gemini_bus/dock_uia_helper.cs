@@ -50,19 +50,48 @@ partial class GeminiDockUiaHelper {
 
     static bool CollectTextFallback(AutomationElement el, StringBuilder sb, int d, int maxD, int maxChars,
             ref bool truncated, out string uiaError) {
+        var cache = new CacheRequest();
+        cache.Add(AutomationElement.ControlTypeProperty);
+        cache.Add(AutomationElement.NameProperty);
+        cache.TreeScope = TreeScope.Element | TreeScope.Children;
+        cache.TreeFilter = Automation.RawViewCondition;
+        int nodeBudget = 4096;
+        using (cache.Activate()) {
+            return CollectTextNodes(el, sb, d, maxD, maxChars, ref truncated, out uiaError, cache, ref nodeBudget);
+        }
+    }
+
+    static bool CollectTextNodes(AutomationElement el, StringBuilder sb, int d, int maxD, int maxChars,
+            ref bool truncated, out string uiaError, CacheRequest cache, ref int nodeBudget) {
         uiaError = "";
         if (el == null) return true;
         if (IsCommandTimedOut()) {
             uiaError = "uia_timeout";
             return false;
         }
-        if (d > maxD || sb.Length >= maxChars) {
+        if (d > maxD || sb.Length >= maxChars || nodeBudget <= 0) {
             truncated = true;
             return true;
         }
-        string ct;
+        nodeBudget--;
+        ControlType ct;
+        AutomationElementCollection children;
         try {
-            ct = el.Current.ControlType.ProgrammaticName;
+            // The initial element may come from the response-group cache.
+            try { ct = el.Cached.ControlType; }
+            catch (InvalidOperationException) { ct = el.Current.ControlType; }
+            if (ct == ControlType.Text) {
+                string n;
+                try { n = el.Cached.Name; }
+                catch (InvalidOperationException) { n = el.Current.Name; }
+                if (!string.IsNullOrEmpty(n)) {
+                    int remaining = maxChars - sb.Length;
+                    if (n.Length > remaining) truncated = true;
+                    sb.Append(n, 0, Math.Min(n.Length, remaining));
+                }
+                return true;
+            }
+            children = el.GetUpdatedCache(cache).CachedChildren;
         } catch (ElementNotAvailableException ex) {
             if (d == 0) { uiaError = ex.Message; return false; }
             return true;
@@ -73,60 +102,19 @@ partial class GeminiDockUiaHelper {
             if (d == 0) { uiaError = ex.Message; return false; }
             return true;
         }
-        if (ct == "ControlType.Text") {
-            string n = "";
-            try { n = el.Current.Name; }
-            catch (ElementNotAvailableException ex) {
-                if (d == 0) { uiaError = ex.Message; return false; }
-                return true;
-            } catch (InvalidOperationException ex) {
-                if (d == 0) { uiaError = ex.Message; return false; }
-                return true;
-            } catch (COMException ex) {
-                if (d == 0) { uiaError = ex.Message; return false; }
-                return true;
-            }
-            if (!string.IsNullOrEmpty(n)) {
-                int remaining = maxChars - sb.Length;
-                if (n.Length > remaining) truncated = true;
-                sb.Append(n, 0, Math.Min(n.Length, remaining));
-            }
-            return true;
-        }
-        bool isBlock = ct == "ControlType.Group" || ct == "ControlType.ListItem" || ct == "ControlType.Header" || ct == "ControlType.Document";
+        bool isBlock = ct == ControlType.Group || ct == ControlType.ListItem || ct == ControlType.Header || ct == ControlType.Document;
         int beforeLen = sb.Length;
-        AutomationElement child = null;
-        try { child = TreeWalker.RawViewWalker.GetFirstChild(el); }
-        catch (ElementNotAvailableException ex) {
-            if (d == 0) { uiaError = ex.Message; return false; }
-            return true;
-        } catch (InvalidOperationException ex) {
-            if (d == 0) { uiaError = ex.Message; return false; }
-            return true;
-        } catch (COMException ex) {
-            if (d == 0) { uiaError = ex.Message; return false; }
-            return true;
-        }
-        while (child != null) {
+        foreach (AutomationElement child in children) {
             if (IsCommandTimedOut()) {
                 uiaError = "uia_timeout";
                 return false;
             }
-            if (sb.Length >= maxChars) {
+            if (d >= maxD || sb.Length >= maxChars || nodeBudget <= 0) {
                 truncated = true;
                 break;
             }
-            AutomationElement next = null;
-            try { next = TreeWalker.RawViewWalker.GetNextSibling(child); }
-            catch (ElementNotAvailableException) { next = null; }
-            catch (InvalidOperationException) { next = null; }
-            catch (COMException) { next = null; }
-            string childErr;
-            if (!CollectTextFallback(child, sb, d + 1, maxD, maxChars, ref truncated, out childErr)) {
-                uiaError = childErr;
+            if (!CollectTextNodes(child, sb, d + 1, maxD, maxChars, ref truncated, out uiaError, cache, ref nodeBudget))
                 return false;
-            }
-            child = next;
         }
         if (isBlock && sb.Length > beforeLen && sb[sb.Length - 1] != '\n') {
             if (sb.Length < maxChars) sb.Append('\n');
@@ -1395,7 +1383,7 @@ partial class GeminiDockUiaHelper {
                                     draft = ((ValuePattern)pat).Cached.Value;
                                     if (inputQuill && draft == "") {
                                         string textErr;
-                                        hasDraft = TryReadText(input, 256, out draft, out textErr);
+                                        hasDraft = TryReadText(input, maxChars, out draft, out textErr);
                                     } else {
                                         hasDraft = draft != null;
                                     }
@@ -1838,7 +1826,7 @@ partial class GeminiDockUiaHelper {
         }
         res["already_selected"] = false;
         if (btnEnabled) {
-            ActivateUiMode(btn);
+            bool clicked = ActivateUiMode(btn);
             bool retriedToggle = false;
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < 2500 && !IsCommandTimedOut()) {
@@ -1852,10 +1840,14 @@ partial class GeminiDockUiaHelper {
                 }
                 if (!retriedToggle && btn != null && btnEnabled && sw.ElapsedMilliseconds >= 900) {
                     retriedToggle = true;
-                    ActivateUiMode(btn);
+                    clicked |= ActivateUiMode(btn);
                 }
             }
-            if (IsCommandTimedOut()) return CommandTimedOutResult("切换模式超时。");
+            if (IsCommandTimedOut()) {
+                res = CommandTimedOutResult("切换模式超时。");
+                if (clicked) res["clicked"] = true;
+                return res;
+            }
         }
         res["error"] = "mode_select_failed";
         return res;
@@ -2004,9 +1996,10 @@ partial class GeminiDockUiaHelper {
             string afterName = pickerName;
             string afterModel = curModel;
 
+            bool clicked = false;
             foreach (string patName in activationPatterns) {
                 if (IsCommandTimedOut()) break;
-                if (!TryActivateOptionPattern(option, patName)) continue;
+                if (!TryActivateOptionPatternDetailed(option, patName, ref clicked)) continue;
                 usedMethod = patName;
                 var patSw = Stopwatch.StartNew();
                 while (patSw.ElapsedMilliseconds < 1000 && !IsCommandTimedOut()) {
@@ -2039,7 +2032,11 @@ partial class GeminiDockUiaHelper {
                 }
             }
 
-            if (!switched && IsCommandTimedOut()) return CommandTimedOutResult("切换模型超时。");
+            if (!switched && IsCommandTimedOut()) {
+                res = CommandTimedOutResult("切换模型超时。");
+                if (clicked) res["clicked"] = true;
+                return res;
+            }
             res["ok"] = switched;
             res["already_selected"] = false;
             res["current_model"] = afterModel;
