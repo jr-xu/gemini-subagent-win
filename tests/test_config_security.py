@@ -213,6 +213,34 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertTrue(tightened['tightened'], tightened)
         self.assertTrue(cfg_mod.check_dir_acl(acl_dir)['ok'])
 
+    def test_state_file_explicit_read_grants_are_detected_and_removed(self):
+        self.assertTrue(cfg_mod.ensure_private_dir_acl(self.state)['ok'])
+        icacls = Path(CMD).with_name('icacls.exe')
+        files = [self.state / name for name in ('config.json', 'bus.db', 'bus.db-wal', 'worker.lock')]
+        for path in files:
+            path.touch()
+            subprocess.run([str(icacls), str(path), '/grant', '*S-1-1-0:R'], check=True,
+                           capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        for report in (cfg_mod.check_dir_acl(self.state), cfg_mod.check_dir_acl(self.state, check_read=True)):
+            self.assertFalse(report['ok'], report)
+            for path in files:
+                self.assertIn(str(path), '\n'.join(report['warnings']))
+                self.assertIn(str(path), report['remediation'])
+        self.assertTrue(cfg_mod.check_dir_acl(self.state, check_read=False)['ok'])
+        result = cfg_mod.ensure_private_dir_acl(self.state)
+        self.assertTrue(result['ok'] and result['tightened'], result)
+        self.assertTrue(cfg_mod.check_dir_acl(self.state)['ok'])
+        self.assertFalse(cfg_mod.ensure_private_dir_acl(self.state)['tightened'])
+
+    def test_state_file_junction_is_never_repaired(self):
+        self.assertTrue(cfg_mod.ensure_private_dir_acl(self.state)['ok'])
+        self._mk_junction(cfg_mod.CONFIG_FILE, self.proj_b)
+        with mock.patch.object(cfg_mod, '_set_private_dir_dacl_win32') as update:
+            for report in (cfg_mod.check_dir_acl(self.state), cfg_mod.ensure_private_dir_acl(self.state)):
+                self.assertFalse(report['ok'], report)
+                self.assertIn(str(cfg_mod.CONFIG_FILE), '\n'.join(report['warnings']))
+            update.assert_not_called()
+
     def test_f02_acl_tightens_and_rechecks(self):
         real = cfg_mod.check_dir_acl(self.state)
         self.assertEqual(real['path'], str(self.state))
@@ -343,7 +371,22 @@ class TestConfigSecurity(IsolatedBusTestCase):
         venv.rename(target)
         self._mk_junction(venv, target)
         argv, _ = exec_mod.build_argv(row, script, registry_path=[])
-        self.assertEqual(Path(argv[0]), Path(sys.executable))
+        self.assertEqual(Path(argv[0]), Path(cfg_mod.discover_python()))
+
+    def test_denied_program_roots_survive_missing_or_relative_environment(self):
+        drive = Path(cfg_mod._windows_dir().anchor)
+        defaults = [drive / name for name in ('Program Files', 'Program Files (x86)', 'ProgramData')]
+        keys = ('ProgramFiles', 'ProgramFiles(x86)', 'ProgramData')
+        with mock.patch.dict(os.environ):
+            for key in keys:
+                os.environ.pop(key, None)
+            self.assertTrue(set(defaults).issubset(cfg_mod._denied_roots()))
+            os.environ.update(dict.fromkeys(keys, 'relative'))
+            roots = cfg_mod._denied_roots()
+            self.assertTrue(set(defaults).issubset(roots))
+            self.assertNotIn(Path('relative').resolve(), roots)
+            os.environ.update(ProgramFiles='\\\\?\\' + str(self.proj_a), ProgramData=str(self.proj_a))
+            self.assertEqual(cfg_mod._denied_roots().count(self.proj_a), 1)
 
     def test_f07_validate_cwd_rejects_unsafe_paths_and_junction_to_state(self):
         link = self.proj_a / 'redirect'
@@ -1314,6 +1357,18 @@ class TestConfigSecurity(IsolatedBusTestCase):
             cfg_mod.save_config(cfg)
             self.assertEqual(pinned.call_count, 2)
             self.assertEqual(pinned.call_args.kwargs['pin_dirs'], (self.state,))
+
+    def test_missing_config_creation_errors_fail_closed_but_read_only_never_creates(self):
+        for operation, error in (('config_lock', cfg_mod.BusBusy), ('atomic_write_pinned', PermissionError)):
+            with self.subTest(operation=operation), mock.patch.object(cfg_mod, operation, side_effect=error) as fail:
+                self.assertEqual(cfg_mod.load_config(read_only=True), cfg_mod.normalize_config())
+                fail.assert_not_called()
+                failed = cfg_mod.load_config(read_only=False)
+                self.assertIn(error.__name__, failed['_config_error'])
+                self.assertIsNone(cfg_mod.validate_cwd(str(self.proj_a), failed)[0])
+                self.assertFalse(cfg_mod.CONFIG_FILE.exists())
+        self.assertNotIn('_config_error', cfg_mod.load_config())
+        self.assertTrue(cfg_mod.CONFIG_FILE.is_file())
 
     def test_a2_02_a2_04_a2_06_config_ancestor_guards_and_pythonw_order(self):
         # 1. assert_real_dir_ancestors is strictly read-only (never calls mkdir)

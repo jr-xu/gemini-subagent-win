@@ -293,7 +293,8 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         cache = pkg / '__pycache__'
         cache.mkdir(parents=True)
         run = pkg / 'run.py'
-        targets = (pkg, run, pkg / '__init__.py', pkg / 'worker.PY', cache,
+        targets = (pkg, run, pkg / '__init__.py', pkg / 'worker.PY', pkg / 'helper.Cs',
+                   pkg / 'plugin.PYD', pkg / 'native.dll', cache,
                    cache / 'worker.cpython-311.pyc', cache / 'other.PYC')
         for path in targets:
             if path not in (pkg, cache):
@@ -332,13 +333,32 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
                 report = cfg.check_app_root_acl(self.app)
                 self.assertFalse(report['ok'], report)
                 self.assertIn('access denied', '\n'.join(report['warnings']))
-        for path in (pkg / 'module.py', cache / 'module.pyc', cache / 'subdir'):
+        for path in (pkg / 'module.py', pkg / 'subdir', cache / 'module.pyc', cache / 'subdir'):
             path.mkdir()
             self.assertFalse(cfg.check_app_root_acl(self.app)['ok'])
             path.rmdir()
         cache.rmdir()
         self._mk_junction(cache, self.bus)
         self.assertFalse(cfg.check_app_root_acl(self.app)['ok'])
+
+    def test_app_root_checks_uppercase_run_once_and_rejects_unrelated_link(self):
+        pkg = self.app / 'gemini_bus'
+        pkg.mkdir()
+        run = pkg / 'RUN.PY'
+        run.touch()
+        with mock.patch.object(cfg, '_inspect_path_dacl', return_value=([], {})) as inspect:
+            self.assertTrue(cfg.check_app_root_acl(self.app)['ok'])
+            self.assertEqual(inspect.call_args_list.count(mock.call(run, check_read=False)), 1)
+            link = pkg / 'extra.txt'
+            try:
+                link.symlink_to(run)
+            except OSError as exc:
+                if exc.winerror != 1314:
+                    raise
+                self._mk_junction(link, self.bus)
+            report = cfg.check_app_root_acl(self.app)
+            self.assertFalse(report['ok'], report)
+            self.assertIn(str(link), '\n'.join(report['warnings']))
 
     def test_startup_acl_refuses_by_default_allows_force_and_validates_tampering(self):
         entry = self.app / 'gemini_bus/run.py'
@@ -811,18 +831,55 @@ class TestQueue(IsolatedBusTestCase):
                 bw.run_forever()
             self.assertFalse(cfg.PID_FILE.exists())
 
+    def test_cancel_orphan_running_publishes_terminal_state_and_log(self):
+        row = make_task_row(self.bus, self.proj, 'orphan', status='running')
+        self.db.insert(row)
+        self.bw._orphan_running_ids.add('orphan')
+        log = Path(row['log_path'])
+        cfg.atomic_write(log, 'partial output\n')
+        self.bw._handle_cancel(self.bus, {'target_id': 'ORPHAN'}, self.bus / 'in/receipt.json')
+        saved = self.db.get('orphan')
+        self.assertEqual((saved['status'], saved['error_code'], saved['exit_code']), ('cancelled', 'cancelled', -15))
+        self.assertEqual(saved['log_bytes'], log.stat().st_size)
+        self.assertIn('partial output', saved['summary'])
+        self.assertNotIn('orphan', self.bw._orphan_running_ids)
+        for name in ('receipt', 'orphan'):
+            self.assertEqual(cfg.load_json(self.bus / 'out' / f'{name}.json')['status'], 'cancelled')
+
+    def test_cancel_running_respects_live_thread_and_lost_terminal_race(self):
+        self.db.insert(make_task_row(self.bus, self.proj, 'job', status='running'))
+        self.bw._threads['job'] = threading.current_thread()
+        self.bw._handle_cancel(self.bus, {'id': 'job'}, self.bus / 'in/live.json')
+        self.assertEqual(cfg.load_json(self.bus / 'out/live.json')['status'], 'cancelling')
+        self.assertEqual(self.db.get('job')['status'], 'running')
+        self.bw._threads.pop('job')
+        update = self.db.update
+
+        def finish_first(tid, **fields):
+            update(tid, expected_status='running', status='completed')
+            return update(tid, **fields)
+
+        with mock.patch.object(self.db, 'update', side_effect=finish_first):
+            self.bw._handle_cancel(self.bus, {'id': 'job'}, self.bus / 'in/race.json')
+        self.assertEqual(cfg.load_json(self.bus / 'out/race.json')['status'], 'completed')
+        self.assertEqual(self.db.get('job')['status'], 'completed')
+
     def test_prune_only_expired_orphans_and_inactive_scripts(self):
         self.bw._channels = [self.bus]
         self.bw._active['live'] = {}
         self.db.insert(make_task_row(self.bus, self.proj, 'live'))
         tmp = self.state / 'tmp'
-        old = [tmp / 'gemini-bus-old-1.py', self.bus / 'quarantined-in/old.json']
+        self.bw._active['ActiveOnly'] = {}
+        self.db.insert(make_task_row(self.bus, self.proj, 'tracked'))
+        old = [tmp / 'gemini-bus-old-1.py', self.bus / 'quarantined-in/old.json', self.bus / 'logs/old.log']
         old.extend(self.bus / 'out' / name for name in ('a-error.json', 'a-conflict.json', 'cancel-x.json'))
-        keep = [tmp / 'gemini-bus-live-1.ps1', self.bus / 'out/live.json']
+        keep = [tmp / 'gemini-bus-live-1.ps1', self.bus / 'out/live.json',
+                self.bus / 'logs/activeonly.LOG', self.bus / 'logs/tracked.log']
         for path in old + keep:
             cfg.atomic_write(path, 'x')
             os.utime(path, (1000, 1000))
-        fresh = [tmp / 'gemini-bus-new-1.py', self.bus / 'out/new-error.json', self.bus / 'quarantined-in/new']
+        fresh = [tmp / 'gemini-bus-new-1.py', self.bus / 'out/new-error.json', self.bus / 'quarantined-in/new',
+                 self.bus / 'logs/fresh.log']
         for path in fresh:
             cfg.atomic_write(path, 'x')
         self.bw._prune_old()
@@ -1594,6 +1651,33 @@ class TestQueue(IsolatedBusTestCase):
 
 
 class TestPersistenceAndExecution(IsolatedBusTestCase):
+    def test_db_rejects_reparse_sidecars_before_connect(self):
+        for suffix in ('-wal', '-shm', '-journal'):
+            path = self.state / f'task{suffix}.db'
+            path.touch()
+            self._mk_junction(Path(str(path) + suffix), self.bus)
+            for read_only in (False, True):
+                with self.subTest(suffix=suffix, read_only=read_only), mock.patch.object(sqlite3, 'connect') as connect:
+                    with self.assertRaisesRegex(ValueError, suffix):
+                        db.BusDB(path, read_only=read_only)
+                    connect.assert_not_called()
+
+    def test_db_pins_parent_through_connect_and_reads_extended_path(self):
+        connect = sqlite3.connect
+
+        def pinned(*args, **kwargs):
+            with self.assertRaises(PermissionError):
+                self.state.rename(self.app / 'moved')
+            return connect(*args, **kwargs)
+
+        with mock.patch.object(sqlite3, 'connect', side_effect=pinned):
+            with db.BusDB(cfg.DB_FILE) as writer:
+                writer.insert(make_task_row(self.bus, self.tmp, 'stored'))
+            with db.BusDB(Path('\\\\?\\' + str(cfg.DB_FILE)), read_only=True) as reader:
+                self.assertEqual(reader.path, cfg.DB_FILE)
+                self.assertEqual(reader.get('stored')['status'], 'pending')
+        self.state.rename(self.app / 'moved')
+
     def test_read_only_defaults_and_no_schema_churn(self):
         self.assertEqual(cfg.load_config(read_only=True), cfg.normalize_config())
         with self.assertRaises(FileNotFoundError):

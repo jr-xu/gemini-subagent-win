@@ -753,13 +753,9 @@ def load_config(read_only: bool = False) -> dict:
             cfg = normalize_config()
             if read_only:
                 return cfg
-            try:
-                with config_lock(timeout=2.0):
-                    if not os.path.lexists(CONFIG_FILE):
-                        atomic_write_pinned(CONFIG_FILE, cfg, pin_dirs=(STATE_DIR,))
-                        return cfg
-            except (BusBusy, PermissionError):
+            with config_lock(timeout=2.0):
                 if not os.path.lexists(CONFIG_FILE):
+                    atomic_write_pinned(CONFIG_FILE, cfg, pin_dirs=(STATE_DIR,))
                     return cfg
         pin_targets = tuple(dict.fromkeys((STATE_DIR, CONFIG_FILE.parent)))
         for attempt in range(8):
@@ -1878,6 +1874,63 @@ def purge_helper_cache_files(target_dir: Path) -> int:
     return removed
 
 
+def _tighten_state_file_acl(path: Path, original: os.stat_result) -> str:
+    # Hold the verified file without FILE_SHARE_DELETE across the named DACL update.
+    kernel = _win_dll('kernel32')
+    handle = kernel.CreateFileW(str(path), 0, 0x03, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        st = path.lstat()
+        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not os.path.samestat(original, st):
+            return '文件在检查期间发生变化'
+        return _set_private_dir_dacl_win32(path, _win32_user_identity()[1], is_file=True)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _inspect_state_files(target: Path, *, tighten: bool = False) -> dict:
+    warnings = []
+    remediations = []
+    tightened = False
+    if _normalized_dir(target) != _normalized_dir(STATE_DIR):
+        return {'ok': True, 'tightened': False}
+    names = ('config.json', 'config.lock', 'bus.db', 'bus.db-wal', 'bus.db-shm', 'bus.db-journal',
+             'worker.log', 'worker.pid', 'worker.lock', 'stop.request', 'refresh_env.request')
+    try:
+        with ExitStack() as pins:
+            try:
+                if not pin_dir_handles((target,), pins):
+                    raise ValueError('目录或祖先是重解析点或非目录')
+            except FileNotFoundError:
+                return {'ok': True, 'tightened': False}
+            for name in names:
+                path = target / name
+                try:
+                    st = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                    warnings.append(f'{path}: 状态文件不能是符号链接、联接点或非普通文件')
+                    continue
+                owner_warnings = []
+                _check_owner_sid(path, owner_warnings, check_read=True)
+                issues, explicit = _inspect_path_dacl(path, check_read=True)
+                warnings.extend(owner_warnings)
+                warnings.extend(issues)
+                if issues:
+                    remediations.append(_build_acl_remediation(path, explicit.values(), is_file=True))
+                    if tighten and not owner_warnings:
+                        failure = _tighten_state_file_acl(path, st)
+                        if failure:
+                            warnings.append(f'{path}: 收紧权限失败: {failure}')
+                        else:
+                            tightened = True
+    except (OSError, ValueError) as exc:
+        warnings.append(f'{target}: 状态文件 ACL 校验异常: {exc}')
+    return {'ok': not warnings, 'warnings': warnings, 'remediation': '\n'.join(remediations), 'tightened': tightened}
+
+
 def check_dir_acl(target_dir: Path, *, check_read: bool | None = None) -> dict:
     acl, _ = _inspect_dir_acl(target_dir, check_read=check_read)
     remediations = [] if acl['ok'] else [acl['remediation']]
@@ -1886,6 +1939,12 @@ def check_dir_acl(target_dir: Path, *, check_read: bool | None = None) -> dict:
         acl['warnings'].extend(sub_acl['warnings'])
         if not sub_acl['ok']:
             remediations.append(sub_acl['remediation'])
+    if check_read is not False:
+        files = _inspect_state_files(Path(target_dir))
+        if not files['ok']:
+            acl['warnings'].extend(files['warnings'])
+            if files['remediation']:
+                remediations.append(files['remediation'])
     acl['ok'] = not acl['warnings']
     if remediations:
         acl['remediation'] = '\n'.join(remediations)
@@ -1934,7 +1993,7 @@ def check_app_root_acl(app_root: Path | None = None) -> dict:
     cache = pkg / '__pycache__'
     cache_seen = False
     checks = []
-    for directory, suffix in ((pkg, '.py'), (cache, '.pyc')):
+    for directory, suffixes in ((pkg, ('.py', '.cs', '.pyd', '.dll')), (cache, ('.pyc',))):
         if directory == cache and not cache_seen and not os.path.lexists(cache):
             break
         directory_acl, _ = _inspect_dir_acl(directory, check_read=False)
@@ -1950,15 +2009,17 @@ def check_app_root_acl(app_root: Path | None = None) -> dict:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     name = entry.name.casefold()
-                    if directory == pkg and name == cache.name:
+                    st = entry.stat(follow_symlinks=False)
+                    if is_name_surrogate_reparse(st):
+                        directory_acl['warnings'].append(f'启动目录条目不能是符号链接或联接点: {entry.path}')
+                        directory_acl['ok'] = False
+                    elif directory == pkg and name == cache.name and stat.S_ISDIR(st.st_mode):
                         cache_seen = True
-                    elif name.endswith(suffix) and entry.name != 'run.py':
+                    elif not stat.S_ISREG(st.st_mode):
+                        directory_acl['warnings'].append(f'启动目录条目不是普通文件: {entry.path}')
+                        directory_acl['ok'] = False
+                    elif name.endswith(suffixes) and name != 'run.py':
                         checks.append(_check_file_write_acl(Path(entry.path)))
-                    elif directory == cache:
-                        st = entry.stat(follow_symlinks=False)
-                        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
-                            directory_acl['warnings'].append(f'缓存条目不是普通文件: {entry.path}')
-                            directory_acl['ok'] = False
         except OSError as exc:
             directory_acl['warnings'].append(f'{directory}: 扫描启动文件失败: {exc}')
             directory_acl['ok'] = False
@@ -1970,13 +2031,14 @@ def check_app_root_acl(app_root: Path | None = None) -> dict:
     return acl
 
 
-def _set_private_dir_dacl_win32(target: Path, user_sid: str) -> str:
-    """Atomically replace a directory DACL via Win32 SDDL (cleans unmapped orphan SIDs)."""
+def _set_private_dir_dacl_win32(target: Path, user_sid: str, *, is_file: bool = False) -> str:
+    """Replace a private directory or state file DACL via Win32 SDDL."""
     if os.name != 'nt' or not re.fullmatch(r'S-\d+(?:-\d+)+', user_sid, re.I):
         return '无效的用户 SID，无法通过 Win32 API 收紧 DACL'
     advapi = _win_dll('advapi32')
     kernel = _win_dll('kernel32')
-    sddl = f'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})'
+    flags = '' if is_file else 'OICI'
+    sddl = f'D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};FA;;;{user_sid})'
     p_sd = ctypes.c_void_p()
     # SDDL_REVISION_1 = 1
     if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(p_sd), None):
@@ -2061,7 +2123,9 @@ def ensure_private_dir_acl(target_dir: Path) -> dict:
                     failures.append(f'{directory}: 收紧权限失败: {failure}')
                 else:
                     tightened = True
-        if all(report['ok'] for report in reports):
+        files = _inspect_state_files(target, tighten=True)
+        tightened |= files['tightened']
+        if files['ok'] and all(report['ok'] for report in reports):
             return {**reports[0], 'tightened': False}
         recheck = check_dir_acl(target, check_read=True)
         if not recheck['ok']:
@@ -2079,15 +2143,17 @@ def _denied_roots() -> list[Path]:
     system_root = os.environ.get('SystemRoot')
     if system_root and Path(system_root).is_absolute() and Path(system_root) != windows:
         roots.append(Path(system_root))
-    for var in ('ProgramFiles', 'ProgramFiles(x86)', 'ProgramData'):
-        val = os.environ.get(var)
-        if val:
-            roots.append(Path(val))
+    for name, var in (('Program Files', 'ProgramFiles'), ('Program Files (x86)', 'ProgramFiles(x86)'),
+                      ('ProgramData', 'ProgramData')):
+        roots.append(Path(windows.anchor) / name)
+        val = Path(_strip_extended_prefix(os.environ.get(var, '')))
+        if val.is_absolute():
+            roots.append(val)
     out = []
     for p in roots:
         with suppress(OSError):
             out.append(Path(_strip_extended_prefix(p.resolve(strict=False))))
-    return out
+    return list(dict.fromkeys(out))
 
 
 def validate_cwd(raw_cwd: str, cfg: dict) -> tuple[Path | None, str]:
