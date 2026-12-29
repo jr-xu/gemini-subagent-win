@@ -120,6 +120,12 @@ jobs:
           cval = cur_gate.get('ack_env_var')
           if type(cval) is not str or not cval or cval != base_gate.get('ack_env_var'):
               raise SystemExit('maxwell.toml changed [main_gate].ack_env_var')
+          cval = cur_cfg.get('disk', {}).get('build_dir')
+          if type(cval) is not str or not cval or cval != base_cfg.get('disk', {}).get('build_dir'):
+              raise SystemExit('maxwell.toml changed [disk].build_dir')
+          cval = cur_gate.get('checklist')
+          if type(cval) is not str or not cval.strip() or cval != base_gate.get('checklist'):
+              raise SystemExit('maxwell.toml changed [main_gate].checklist')
 
           base_dag = base_cfg.get('code', {}).get('dag', {})
           cur_dag = cur_cfg.get('code', {}).get('dag')
