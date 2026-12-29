@@ -1291,7 +1291,7 @@ class TestDockService(IsolatedBusTestCase):
         submitted = self.driver.fast_submits[0]
         self.assertEqual(first, dict(
             ok=True, status='running', task_id=tid, session_id=sid, conversation_id=submitted['conv_id'],
-            conversation_url=submitted['url'], model='carbon', mode='task', cwd=str(self.proj),
+            conversation_url=submitted['url'], model='carbon', mode='task', host_commands=True, cwd=str(self.proj),
             prompt_path=str(submitted['prompt_path']), result_path=str(submitted['result_path']), turns=0, wait=False,
         ))
         self.assertTrue(submitted['prompt_path'].is_file())
@@ -1832,7 +1832,17 @@ class TestDockService(IsolatedBusTestCase):
             self.assertEqual(sessions['count'], 1)
             self.assertEqual(sessions['sessions'][0]['session_id'], run['session_id'])
             status = invoke('task-status', run['task_id'])
-            self.assertEqual(status['reply_text'], 'FILE_REPLY_OK')
+            self.assertNotIn('reply_text', status)
+            self.assertIs(status['reply_omitted'], True)
+            self.assertEqual(status['reply_chars'], len('FILE_REPLY_OK'))
+            full_status = invoke('task-status', run['task_id'], '--include-reply')
+            self.assertEqual(full_status['reply_text'], 'FILE_REPLY_OK')
+            ro_run = invoke('run', 'RO CLI', '--new-chat', '--cwd', str(self.proj), '--no-host-commands', '--request-id', 'cli-req-1')
+            self.assertIs(ro_run['host_commands'], False)
+            self.assertEqual(ro_run['request_id'], 'cli-req-1')
+            replay = invoke('run', 'RO CLI', '--new-chat', '--cwd', str(self.proj), '--no-host-commands', '--request-id', 'cli-req-1')
+            self.assertIs(replay['idempotent_replay'], True)
+            self.assertEqual(replay['task_id'], ro_run['task_id'])
             cancel = invoke('cancel')
             self.assertEqual(cancel['status'], 'idle')
             self.assertFalse(cancel['cancelled'])
@@ -2880,6 +2890,116 @@ class TestDockService(IsolatedBusTestCase):
         out_junc = dict(status='completed', reply_source='uia', cwd=str(self.proj), result_path=str(junc))
         dock_mod._flag_missing_uia_result(out_junc)
         self.assertTrue(out_junc.get('result_file_missing'))
+
+    def test_host_commands_false_skips_worker_watch_and_command_instructions(self):
+        svc = dock_mod.GeminiDockService(driver=self.driver, db=self.db, cfg=None)
+        with (
+            mock.patch.object(dock_mod, 'load_config', return_value=self.cfg),
+            mock.patch.object(dock_mod, 'ensure_bus_worker_running', side_effect=AssertionError('worker must not start')),
+            mock.patch.object(svc, '_ensure_project_watched', side_effect=AssertionError('watch must not attach')),
+        ):
+            res = svc.run_task('Audit only', cwd=str(self.proj), host_commands=False)
+        self.assertTrue(res['ok'], res)
+        self.assertIs(res['host_commands'], False)
+        prompt_text = Path(res['prompt_path']).read_text(encoding='utf-8')
+        outbound_text = self.driver.fast_submits[-1]['text']
+        for body in (prompt_text, outbound_text):
+            self.assertIn('Host commands are DISABLED', body)
+            self.assertNotIn('<unique_id>.json', body)
+            self.assertIn('draft.md', body)
+
+    def test_request_id_idempotent_replay_conflict_and_race_cleanup(self):
+        self.driver.on_fast_submit = None
+        self.addCleanup(self.svc.cancel_task)
+        first = self.svc.run_task('idempotent task', cwd=str(self.proj), wait=False, request_id='req-alpha')
+        self.assertEqual(first['status'], 'running')
+        self.assertEqual(first['request_id'], 'req-alpha')
+        # Replaying identical params while still running returns the same task instead of session_busy / duplicate chat.
+        replay_running = self.svc.run_task('idempotent task', cwd=str(self.proj), wait=False, request_id='req-alpha')
+        self.assertTrue(replay_running['idempotent_replay'])
+        self.assertEqual(replay_running['task_id'], first['task_id'])
+        self.assertEqual(len(self.driver.fast_submits), 1)
+        # Reusing request_id with different prompt or host_commands returns request_id_conflict.
+        conflict = self.svc.run_task('different task', cwd=str(self.proj), wait=False, request_id='req-alpha')
+        self.assertFalse(conflict['ok'])
+        self.assertEqual(conflict['error_code'], 'request_id_conflict')
+        self.assertEqual(conflict['existing_task_id'], first['task_id'])
+        # Complete task and verify replay returns completed status without resubmitting.
+        Path(first['result_path']).write_bytes(b'IDEMPOTENT_DONE')
+        self.svc.join_watchers(timeout=3)
+        replay_done = self.svc.run_task('idempotent task', cwd=str(self.proj), wait=False, request_id='req-alpha')
+        self.assertTrue(replay_done['idempotent_replay'])
+        self.assertEqual((replay_done['status'], replay_done['reply_text']), ('completed', 'IDEMPOTENT_DONE'))
+        self.assertEqual(len(self.driver.fast_submits), 1)
+        # Concurrent race: pre-check misses, DB unique index raises IntegrityError -> cleans orphan session and replays.
+        sessions_before = self.db.list_dock_sessions()['count'] if isinstance(self.db.list_dock_sessions(), dict) else len(self.db.list_dock_sessions())
+        with mock.patch.object(self.svc, '_replay_request_id', side_effect=[None, self.svc._replay_request_id('req-alpha', self.db.get_dock_task(first['task_id'])['request_sha'])]):
+            raced = self.svc.run_task('idempotent task', cwd=str(self.proj), wait=False, request_id='req-alpha')
+        self.assertTrue(raced['idempotent_replay'])
+        self.assertEqual(raced['task_id'], first['task_id'])
+        self.assertEqual(len(self.db.list_dock_sessions()), sessions_before)
+        # Invalid request_id rejected cleanly.
+        self.assertEqual(self.svc.run_task('x', cwd=str(self.proj), request_id='   ')['error_code'], 'invalid_request_id')
+        self.assertEqual(self.svc.run_task('x', cwd=str(self.proj), request_id='a' * 129)['error_code'], 'invalid_request_id')
+
+    def test_sync_wait_cap_detaches_to_background_and_preserves_cancel_and_short_timeout(self):
+        self.driver.on_fast_submit = None
+        self.addCleanup(self.svc.cancel_task)
+        # 1. timeout > sync_wait_cap and still running at cap -> detaches cleanly without stopping watcher.
+        capped = self.svc.run_task('long sync', cwd=str(self.proj), wait=True, timeout=30.0, sync_wait_cap=0.15)
+        self.assertTrue(capped['ok'], capped)
+        self.assertEqual(capped['status'], 'running')
+        self.assertIs(capped['wait'], False)
+        self.assertIs(capped['sync_wait_capped'], True)
+        self.assertEqual(capped['sync_wait_seconds'], 0.15)
+        self.assertIn(capped['task_id'], self.svc._watchers)
+        self.assertFalse(self.driver.stop_conv_calls)
+        Path(capped['result_path']).write_bytes(b'LATE_RESULT_OK')
+        self.svc.join_watchers(timeout=3)
+        final = self.svc.get_task_status(capped['task_id'])
+        self.assertEqual((final['status'], final['reply_text']), ('completed', 'LATE_RESULT_OK'))
+
+        # 2. Caller cancel during capped sync wait cancels cleanly with stop_confirmed=True.
+        cancel_ev = threading.Event()
+        timer = threading.Timer(0.1, cancel_ev.set)
+        timer.start()
+        try:
+            cancelled = self.svc.run_task(
+                'cancel sync', cwd=str(self.proj), wait=True, timeout=30.0, sync_wait_cap=5.0, cancel_event=cancel_ev,
+            )
+        finally:
+            timer.cancel()
+        self.assertEqual(cancelled['status'], 'cancelled')
+        self.assertTrue(cancelled['stop_confirmed'])
+
+        # 3. timeout <= sync_wait_cap keeps normal timed_out semantics.
+        short_to = self.svc.run_task('short timeout', cwd=str(self.proj), wait=True, timeout=0.15, sync_wait_cap=5.0)
+        self.assertEqual(short_to['status'], 'timed_out')
+
+    def test_incremental_draft_does_not_complete_early_and_surfaces_on_timeout(self):
+        self.driver.on_fast_submit = None
+        self.addCleanup(self.svc.cancel_task)
+        running = self.svc.run_task('long review', cwd=str(self.proj), wait=False, timeout=30.0)
+        draft_path = Path(running['result_path']).with_name('draft.md')
+        draft_path.write_text('partial finding 1\n', encoding='utf-8')
+        time.sleep(0.15)
+        st = self.svc.get_task_status(running['task_id'])
+        self.assertEqual(st['status'], 'running')
+        self.assertEqual(st['draft_path'], str(draft_path))
+        self.assertEqual(st['draft_bytes'], draft_path.stat().st_size)
+        # Completing via result.md works normally afterward.
+        Path(running['result_path']).write_bytes(b'FINAL_REPORT\nDONE\n')
+        self.svc.join_watchers(timeout=3)
+        done = self.svc.get_task_status(running['task_id'])
+        self.assertEqual(done['status'], 'completed')
+        self.assertEqual(done['reply_text'], 'FINAL_REPORT\nDONE')
+        # Reparse-point draft.md is ignored safely.
+        target = self.tmp / 'draft_junc_target'
+        target.mkdir()
+        draft_path.unlink()
+        self._mk_junction(draft_path, target)
+        st_junc = self.svc.get_task_status(running['task_id'])
+        self.assertNotIn('draft_path', st_junc)
 
 
 if __name__ == '__main__':

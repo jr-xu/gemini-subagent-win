@@ -1435,6 +1435,9 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
     if action == 'smoke':
         return _dock_smoke(svc.smoke_check(test_cloak=bool(getattr(args, 'test_cloak', False))), as_json)
     if action in ('run', 'followup', 'task-status'):
+        host_commands = not bool(getattr(args, 'no_host_commands', False))
+        request_id = str(getattr(args, 'request_id', '') or '')
+        include_reply = bool(getattr(args, 'include_reply', False))
         if action == 'run':
             res = svc.run_task(
                 args.prompt,
@@ -1443,6 +1446,8 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
                 new_chat=bool(getattr(args, 'new_chat', False)),
                 timeout=getattr(args, 'timeout', None),
                 model=getattr(args, 'model', ''),
+                host_commands=host_commands,
+                request_id=request_id,
             )
         elif action == 'task-status':
             res = svc.get_task_status(args.task_id)
@@ -1452,24 +1457,33 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
                 args.prompt,
                 timeout=getattr(args, 'timeout', None),
                 model=getattr(args, 'model', ''),
+                host_commands=host_commands,
+                request_id=request_id,
             )
+        out_res = _compact_dock_status(res) if action == 'task-status' and not include_reply else res
         if as_json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
+            print(json.dumps(out_res, ensure_ascii=False, indent=2))
         else:
             print(
-                f"task_id={res.get('task_id', '-')} session_id={res.get('session_id', '-')} "
-                f"status={res.get('status')} model={res.get('model') or '-'} "
-                f"conv={res.get('conversation_id') or '-'}"
+                f"task_id={out_res.get('task_id', '-')} session_id={out_res.get('session_id', '-')} "
+                f"status={out_res.get('status')} model={out_res.get('model') or '-'} "
+                f"conv={out_res.get('conversation_id') or '-'}"
             )
-            if res.get('conversation_url'):
-                print(f"url={res['conversation_url']}")
-            if res.get('blocked_url'):
-                print(f"blocked_url={res['blocked_url']}")
-            if res.get('reply_text'):
-                print(res['reply_text'])
-            if res.get('error_message') and not res.get('ok'):
-                print(res['error_message'], file=sys.stderr)
-        return 0 if res.get('ok') else 1
+            if out_res.get('conversation_url'):
+                print(f"url={out_res['conversation_url']}")
+            if out_res.get('blocked_url'):
+                print(f"blocked_url={out_res['blocked_url']}")
+            if out_res.get('draft_path'):
+                print(f"draft={out_res['draft_path']} ({out_res.get('draft_bytes', 0)} B)")
+            if out_res.get('reply_text'):
+                print(out_res['reply_text'])
+            elif action == 'task-status' and out_res.get('reply_omitted'):
+                print(f"reply_chars={out_res.get('reply_chars', 0)} result={out_res.get('result_path') or '-'}")
+                if out_res.get('summary'):
+                    print(out_res['summary'])
+            if out_res.get('error_message') and not out_res.get('ok'):
+                print(out_res['error_message'], file=sys.stderr)
+        return 0 if out_res.get('ok') else 1
 
     if action == 'sessions':
         res = svc.list_sessions(limit=getattr(args, 'limit', 20), cwd=getattr(args, 'cwd', ''))
@@ -1685,6 +1699,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_drun.add_argument('--new-chat', action='store_true', help='强制新开独立对话')
     p_drun.add_argument('--timeout', type=_positive_finite_float, default=None, help='等待回复超时秒数')
     p_drun.add_argument('--model', choices=['neon', 'carbon', 'helium', 'auto'], default='', help='Gemini 模型模式（默认 neon）')
+    p_drun.add_argument('--no-host-commands', action='store_true', help='只读/禁用 .gemini-bus/in/ 宿主机命令队列')
+    p_drun.add_argument('--request-id', default='', help='可选幂等键（1-128 字符）')
     p_drun.add_argument('--json', action='store_true')
     p_drun.set_defaults(func=cmd_dock)
 
@@ -1694,6 +1710,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dfol.add_argument('--prompt-file', default=None, help='UTF-8 提示词文件路径，- 表示从标准输入读取')
     p_dfol.add_argument('--timeout', type=_positive_finite_float, default=None, help='等待回复超时秒数')
     p_dfol.add_argument('--model', choices=['neon', 'carbon', 'helium', 'auto'], default='', help='可选覆盖会话模型模式（默认沿用会话模型，缺省 neon）')
+    p_dfol.add_argument('--no-host-commands', action='store_true', help='只读/禁用 .gemini-bus/in/ 宿主机命令队列')
+    p_dfol.add_argument('--request-id', default='', help='可选幂等键（1-128 字符）')
     p_dfol.add_argument('--json', action='store_true')
     p_dfol.set_defaults(func=cmd_dock)
 
@@ -1703,8 +1721,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dsess.add_argument('--json', action='store_true')
     p_dsess.set_defaults(func=cmd_dock)
 
-    p_dtask = dock_sub.add_parser('task-status', help='查询指定任务的状态和结果')
+    p_dtask = dock_sub.add_parser('task-status', help='查询指定任务的状态和结果（默认省略 reply_text）')
     p_dtask.add_argument('task_id')
+    p_dtask.add_argument('--include-reply', action='store_true', help='输出完整 reply_text 正文')
     p_dtask.add_argument('--json', action='store_true')
     p_dtask.set_defaults(func=cmd_dock)
 

@@ -17,54 +17,55 @@ from typing import BinaryIO
 
 from . import __version__
 from . import config as _config_mod
-from .dock import GeminiDockService, _redact_dock_url
+from .dock import DEFAULT_SYNC_WAIT_CAP, GeminiDockService, _redact_dock_url
 
 DEFAULT_PROTOCOL_VERSION = '2025-06-18'
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({'2024-11-05', '2025-03-26', '2025-06-18'})
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_HEADER_LINE_BYTES = 8 * 1024
 MAX_HEADERS = 32
+MCP_SYNC_WAIT_CAP_SECONDS = DEFAULT_SYNC_WAIT_CAP
 
 _WAIT_PROPERTY = {
     'type': 'boolean',
     'default': True,
-    'description': (
-        'Wait for the reply by default. Set false for long tasks to return after submission with '
-        'status "running", task_id, session_id, conversation_url and result_path. The server watches '
-        'in the background. Poll gemini_task_status while keeping this server running.'
-    ),
+    'description': 'Wait up to 165s sync (detaches if longer); false returns immediately.',
+}
+_TIMEOUT_PROPERTY = {
+    'type': 'number',
+    'description': 'Task timeout in seconds (default 300).',
+}
+_MODEL_PROPERTY = {
+    'type': 'string',
+    'enum': ['neon', 'carbon', 'helium', 'auto'],
+    'description': 'New conversations default to "neon"; when continuing session_id omit to inherit the saved model.',
+}
+_HOST_COMMANDS_PROPERTY = {
+    'type': 'boolean',
+    'default': True,
+    'description': 'Allow .gemini-bus/in/ host commands (false for read-only tasks).',
+}
+_REQUEST_ID_PROPERTY = {
+    'type': 'string',
+    'description': 'Optional idempotency key (1-128 chars).',
 }
 
 TOOL_DEFINITIONS: list[dict] = [
     {
         'name': 'gemini_run_task',
-        'description': (
-            'Run a task in the primary Gemini Desktop in Task Mode (default model neon). '
-            'Resume session_id unless new_chat=true. Each task uses the .gemini-bus/ '
-            'directory and waits for its own result file, so independent tasks can run concurrently.'
-        ),
+        'description': 'Run a Task Mode job in primary Gemini Desktop (default model "neon"). Supports concurrent file handoffs.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'prompt': {'type': 'string', 'description': 'Task instructions or question to send to Gemini.'},
+                'prompt': {'type': 'string', 'description': 'Task instructions or question.'},
                 'cwd': {'type': 'string', 'description': 'Absolute local project directory path.'},
-                'session_id': {'type': 'string', 'description': 'Optional existing dock session_id to continue.'},
-                'new_chat': {'type': 'boolean', 'description': 'Force starting a brand-new independent conversation.'},
+                'session_id': {'type': 'string', 'description': 'Optional existing session_id to continue.'},
+                'new_chat': {'type': 'boolean', 'description': 'Start a new independent conversation.'},
                 'wait': _WAIT_PROPERTY,
-                'timeout': {
-                    'type': 'number',
-                    'description': 'Maximum wait for a reply in seconds. Defaults to dock_task_timeout (normally 300s).',
-                },
-                'model': {
-                    'type': 'string',
-                    'enum': ['neon', 'carbon', 'helium', 'auto'],
-                    'description': (
-                        'New conversations default to "neon". Do NOT choose "auto", "helium", or "carbon" '
-                        'for a new conversation unless the user explicitly asks for another model. '
-                        'When continuing an existing session_id, omit model to inherit the saved model '
-                        'unless explicitly overriding it.'
-                    ),
-                },
+                'timeout': _TIMEOUT_PROPERTY,
+                'model': _MODEL_PROPERTY,
+                'host_commands': _HOST_COMMANDS_PROPERTY,
+                'request_id': _REQUEST_ID_PROPERTY,
             },
             'required': ['prompt', 'cwd'],
             'additionalProperties': False,
@@ -72,28 +73,17 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         'name': 'gemini_followup',
-        'description': (
-            'Continue a conversation in the primary Gemini Desktop in Task Mode. '
-            'Reuse its project directory, .gemini-bus/ channel, and saved model unless overridden.'
-        ),
+        'description': 'Continue an existing Task Mode session, inheriting cwd and saved model unless overridden.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'session_id': {'type': 'string', 'description': 'Existing dock session_id returned by gemini_run_task.'},
-                'prompt': {'type': 'string', 'description': 'Follow-up prompt to send in that conversation.'},
+                'session_id': {'type': 'string', 'description': 'Existing dock session_id.'},
+                'prompt': {'type': 'string', 'description': 'Follow-up instructions.'},
                 'wait': _WAIT_PROPERTY,
-                'timeout': {
-                    'type': 'number',
-                    'description': 'Maximum wait for a reply in seconds. Defaults to dock_task_timeout (normally 300s).',
-                },
-                'model': {
-                    'type': 'string',
-                    'enum': ['neon', 'carbon', 'helium', 'auto'],
-                    'description': (
-                        'Omit to keep the saved session model (initially neon unless overridden). '
-                        'A successful submission saves an explicit override.'
-                    ),
-                },
+                'timeout': _TIMEOUT_PROPERTY,
+                'model': _MODEL_PROPERTY,
+                'host_commands': _HOST_COMMANDS_PROPERTY,
+                'request_id': _REQUEST_ID_PROPERTY,
             },
             'required': ['session_id', 'prompt'],
             'additionalProperties': False,
@@ -102,21 +92,17 @@ TOOL_DEFINITIONS: list[dict] = [
     {
         'name': 'gemini_task_status',
         'description': (
-            'Get status, stop_confirmed, summary, reply text and conversation metadata. Automatically '
-            'reconcile result.md for queued, running, needs_approval, timed_out, and unconfirmed cancelled tasks, '
-            'and for interrupted tasks reaped with owner_exited or stale_lease_expired.'
+            'Get task status, stop_confirmed, summary and metadata. Auto-reconciles result.md for queued, '
+            'running, needs_approval, timed_out, unconfirmed cancelled, and reaped interrupted tasks.'
         ),
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'task_id': {'type': 'string', 'description': 'Dock task_id returned by gemini_run_task or gemini_followup.'},
+                'task_id': {'type': 'string', 'description': 'Dock task_id.'},
                 'include_reply': {
                     'type': 'boolean',
-                    'default': True,
-                    'description': (
-                        'Include full reply_text in the response (default true). Set false for lightweight status '
-                        'checks or batch result.md reconciliation while keeping metadata, summary, and reply_chars.'
-                    ),
+                    'default': False,
+                    'description': 'Include full reply_text (default false; returns reply_chars + result_path).',
                 },
             },
             'required': ['task_id'],
@@ -125,11 +111,11 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         'name': 'gemini_list_sessions',
-        'description': 'List tracked Gemini Desktop dock sessions and their conversation IDs/URLs.',
+        'description': 'List tracked Gemini Desktop dock sessions and conversation URLs.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'limit': {'type': 'integer', 'description': 'Maximum number of sessions to return (default 20, >= 1).'},
+                'limit': {'type': 'integer', 'description': 'Max sessions to return (default 20, >= 1).'},
                 'cwd': {'type': 'string', 'description': 'Optional project directory filter.'},
             },
             'additionalProperties': False,
@@ -137,11 +123,7 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         'name': 'gemini_dock_info',
-        'description': (
-            'Inspect the primary Gemini Desktop, login and approval state, UI mode, default model (neon), '
-            'active task IDs across processes, bus_worker_alive, mounted_folders, and default_task_timeout '
-            '(normally 300 seconds).'
-        ),
+        'description': 'Inspect primary Gemini Desktop state, login/approval, default model (neon), active tasks, and mounted_folders.',
         'inputSchema': {
             'type': 'object',
             'properties': {},
@@ -150,14 +132,11 @@ TOOL_DEFINITIONS: list[dict] = [
     },
     {
         'name': 'gemini_cancel_task',
-        'description': (
-            'Cancel a queued or running task by ID. Stop generation only in its identified conversation '
-            'in the primary Gemini Desktop. Omit task_id to cancel all active tasks in this server.'
-        ),
+        'description': 'Cancel a queued or running task by task_id (omit to cancel all active tasks in this server).',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'task_id': {'type': 'string', 'description': 'Optional task ID. Omit to cancel all active tasks in this server.'},
+                'task_id': {'type': 'string', 'description': 'Optional task ID.'},
             },
             'additionalProperties': False,
         },
@@ -462,10 +441,20 @@ class MCPServer:
             wait = arguments.get('wait', True)
             if not isinstance(wait, bool):
                 raise _RPCError(-32602, 'Invalid params: "wait" must be a boolean.')
+            host_commands = arguments.get('host_commands', True)
+            if not isinstance(host_commands, bool):
+                raise _RPCError(-32602, 'Invalid params: "host_commands" must be a boolean.')
+            request_id = _optional_str(arguments, 'request_id')
+            if 'request_id' in arguments and (arguments['request_id'] is None or not request_id.strip()):
+                raise _RPCError(-32602, 'Invalid params: "request_id" must be a non-empty string.')
             prompt = _require_str(arguments, 'prompt')
             timeout = _optional_number(arguments, 'timeout')
             model = _optional_str(arguments, 'model')
-            extra_kw: dict = {}
+            extra_kw: dict = {
+                'host_commands': host_commands,
+                'request_id': request_id.strip(),
+                'sync_wait_cap': MCP_SYNC_WAIT_CAP_SECONDS if wait else None,
+            }
             if cancel_event is not None:
                 extra_kw['cancel_event'] = cancel_event
             if on_task_created is not None:
@@ -484,9 +473,11 @@ class MCPServer:
             is_error = not bool(result.get('ok'))
         elif name == 'gemini_task_status':
             task_id = _require_str(arguments, 'task_id')
-            include_reply = _optional_bool(arguments, 'include_reply')
+            include_reply = arguments.get('include_reply', False)
+            if not isinstance(include_reply, bool):
+                raise _RPCError(-32602, 'Invalid params: "include_reply" must be a boolean.')
             result = self.service.get_task_status(task_id)
-            if include_reply is False and isinstance(result, dict) and 'reply_text' in result:
+            if not include_reply and isinstance(result, dict) and 'reply_text' in result:
                 result = result.copy()
                 reply_text = str(result.pop('reply_text') or '')
                 result.update(reply_omitted=True, reply_chars=len(reply_text))

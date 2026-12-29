@@ -459,7 +459,7 @@ class TestMCPServer(MCPCase):
             send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=1)))
             self.assertFalse(call(2, 'gemini_task_status', task_id=first['task_id'])['stop_confirmed'])
             Path(first['result_path']).write_bytes(b'complete')
-            done = call(3, 'gemini_task_status', task_id=first['task_id'])
+            done = call(3, 'gemini_task_status', task_id=first['task_id'], include_reply=True)
             self.assertEqual((done['reply_text'], done['turns'], done['stop_confirmed']), ('complete', 1, True))
             self.assertFalse(self.driver.stop_conv_calls)
             follow = call(4, 'gemini_followup', prompt='next', session_id=first['session_id'], wait=False)
@@ -536,17 +536,17 @@ class TestMCPServer(MCPCase):
             self.assertFalse(response['result']['isError'], response)
             return json.loads(response['result']['content'][0]['text'])
 
-        light = status(include_reply=False)
+        light = status()
         self.assertNotIn('reply_text', light)
         self.assertIs(light['reply_omitted'], True)
         self.assertEqual(light['reply_chars'], len(text))
         self.assertEqual((light['status'], light['ok'], light['turns']), ('completed', True, 1))
         self.assertEqual((light['summary'], light['reply_source']), ('第一行 second line', 'result_file'))
+        self.assertEqual(status(include_reply=False), light)
         self.assertFalse(self.svc._find_busy_session_task('session'))
         path.unlink()
         full = self.svc.get_task_status('pending')
         self.assertEqual(full['reply_text'], text)
-        self.assertEqual(status(), full)
         self.assertEqual(status(include_reply=True), full)
 
     def test_status_reconciliation_does_not_block_ping_or_cancel(self):
@@ -782,7 +782,8 @@ class TestMCPServer(MCPCase):
         self.assertEqual(row_old['model'], 'neon')
         self.assertEqual(row_old['use_bus'], 1)
         migrated.create_dock_task({'task_id': 't_mig', 'session_id': 's_old', 'status': 'completed', 'model': 'neon'})
-        self.assertEqual(migrated.get_dock_task('t_mig')['model'], 'neon')
+        row_task = migrated.get_dock_task('t_mig')
+        self.assertEqual((row_task['model'], row_task['host_commands'], row_task['request_id']), ('neon', 1, ''))
 
         # 2. MCP schema + dispatch forwarding model
         srv = mcp_mod.MCPServer(service=self.svc, stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.StringIO())
@@ -1007,6 +1008,45 @@ class TestMCPServer(MCPCase):
         self.assertEqual(proc_old.returncode, 1)
         self.assertEqual(proc_old.stdout, b'', f'Expected zero stdout when Python < 3.11, got {proc_old.stdout!r}')
         self.assertIn(b'Python 3.11+', proc_old.stderr)
+
+    def test_list_tools_byte_budget_and_p1_p2_b_schema_validation(self):
+        payload = json.dumps({'tools': mcp_mod.TOOL_DEFINITIONS}, ensure_ascii=False).encode('utf-8')
+        self.assertLessEqual(len(payload), 4000, f'ListToolsResult too large: {len(payload)} bytes')
+        service = mock.Mock(spec=dock_mod.GeminiDockService)
+        server = mcp_mod.MCPServer(service=service)
+        for name, fn, base_args in (
+            ('gemini_run_task', service.run_task, dict(cwd=str(self.proj), prompt='task')),
+            ('gemini_followup', service.followup, dict(session_id='sid', prompt='next')),
+        ):
+            fn.return_value = dict(ok=True, status='completed')
+            for invalid_hc in (None, 0, 1, 'false', []):
+                res = server.handle_request(dict(
+                    jsonrpc='2.0', id=1, method='tools/call',
+                    params=dict(name=name, arguments={**base_args, 'host_commands': invalid_hc}),
+                ))
+                self.assertEqual(res['error']['code'], -32602)
+            for invalid_req in (None, '', '   ', 123, []):
+                res = server.handle_request(dict(
+                    jsonrpc='2.0', id=2, method='tools/call',
+                    params=dict(name=name, arguments={**base_args, 'request_id': invalid_req}),
+                ))
+                self.assertEqual(res['error']['code'], -32602)
+            fn.assert_not_called()
+            # Sync wait passes 165s hard cap; async wait passes None.
+            res_sync = server.handle_request(dict(
+                jsonrpc='2.0', id=3, method='tools/call',
+                params=dict(name=name, arguments={**base_args, 'host_commands': False, 'request_id': 'req-1'}),
+            ))
+            self.assertFalse(res_sync['result']['isError'])
+            self.assertIs(fn.call_args.kwargs['host_commands'], False)
+            self.assertEqual(fn.call_args.kwargs['request_id'], 'req-1')
+            self.assertEqual(fn.call_args.kwargs['sync_wait_cap'], mcp_mod.MCP_SYNC_WAIT_CAP_SECONDS)
+            res_async = server.handle_request(dict(
+                jsonrpc='2.0', id=4, method='tools/call',
+                params=dict(name=name, arguments={**base_args, 'wait': False}),
+            ))
+            self.assertFalse(res_async['result']['isError'])
+            self.assertIsNone(fn.call_args.kwargs['sync_wait_cap'])
 
 
 if __name__ == '__main__':

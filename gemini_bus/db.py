@@ -54,6 +54,9 @@ _DOCK_TASK_COLS = frozenset({
     'owner_pid',
     'owner_token',
     'heartbeat_at',
+    'request_id',
+    'request_sha',
+    'host_commands',
 })
 
 
@@ -195,7 +198,7 @@ class BusDB:
             return False
         if not {
             'idx_tasks_status_created', 'idx_tasks_created', 'idx_dock_sessions_updated', 'idx_dock_sessions_conv',
-            'idx_dock_tasks_session_created', 'idx_dock_tasks_created',
+            'idx_dock_tasks_session_created', 'idx_dock_tasks_created', 'idx_dock_tasks_request_id',
         } <= indexes:
             return False
         if 'idx_tasks_id_nocase' not in indexes and not conn.execute(
@@ -206,7 +209,10 @@ class BusDB:
         tasks = {r[1] for r in conn.execute('PRAGMA table_info(dock_tasks)')}
         return (
             {'use_bus', 'model', 'mode'} <= sessions
-            and {'model', 'mode', 'owner_pid', 'owner_token', 'heartbeat_at', 'reply_source'} <= tasks
+            and {
+                'model', 'mode', 'owner_pid', 'owner_token', 'heartbeat_at', 'reply_source',
+                'request_id', 'request_sha', 'host_commands',
+            } <= tasks
         )
 
     @staticmethod
@@ -234,6 +240,61 @@ class BusDB:
             conn.execute("ALTER TABLE dock_tasks ADD COLUMN heartbeat_at TEXT NOT NULL DEFAULT ''")
         if 'reply_source' not in cols:
             conn.execute("ALTER TABLE dock_tasks ADD COLUMN reply_source TEXT NOT NULL DEFAULT ''")
+        if 'request_id' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN request_id TEXT NOT NULL DEFAULT ''")
+        if 'request_sha' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN request_sha TEXT NOT NULL DEFAULT ''")
+        if 'host_commands' not in cols:
+            conn.execute('ALTER TABLE dock_tasks ADD COLUMN host_commands INTEGER NOT NULL DEFAULT 1')
+
+    @staticmethod
+    def _create_dock_tables(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dock_sessions (
+                session_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                conversation_url TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                cwd TEXT NOT NULL DEFAULT '',
+                use_bus INTEGER NOT NULL DEFAULT 1,
+                model TEXT NOT NULL DEFAULT 'neon',
+                mode TEXT NOT NULL DEFAULT '',
+                turns INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_task_id TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dock_tasks (
+                task_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                cwd TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT '',
+                prompt_path TEXT NOT NULL DEFAULT '',
+                result_path TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                reply_text TEXT NOT NULL DEFAULT '',
+                reply_source TEXT NOT NULL DEFAULT '',
+                error_code TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL DEFAULT '',
+                owner_pid INTEGER,
+                owner_token TEXT NOT NULL DEFAULT '',
+                heartbeat_at TEXT NOT NULL DEFAULT '',
+                request_id TEXT NOT NULL DEFAULT '',
+                request_sha TEXT NOT NULL DEFAULT '',
+                host_commands INTEGER NOT NULL DEFAULT 1
+            )
+            """
+        )
 
     def _init_schema(self) -> None:
         if self.read_only:
@@ -299,49 +360,7 @@ class BusDB:
                 # Legacy databases can contain case collisions. insert() also checks under a write lock.
                 if not conn.execute('SELECT 1 FROM tasks GROUP BY LOWER(id) HAVING COUNT(*) > 1 LIMIT 1').fetchone():
                     raise
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS dock_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    conversation_id TEXT NOT NULL DEFAULT '',
-                    conversation_url TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    cwd TEXT NOT NULL DEFAULT '',
-                    use_bus INTEGER NOT NULL DEFAULT 1,
-                    model TEXT NOT NULL DEFAULT 'neon',
-                    mode TEXT NOT NULL DEFAULT '',
-                    turns INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_task_id TEXT NOT NULL DEFAULT ''
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS dock_tasks (
-                    task_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL,
-                    cwd TEXT NOT NULL DEFAULT '',
-                    model TEXT NOT NULL DEFAULT '',
-                    mode TEXT NOT NULL DEFAULT '',
-                    prompt_path TEXT NOT NULL DEFAULT '',
-                    result_path TEXT NOT NULL DEFAULT '',
-                    summary TEXT NOT NULL DEFAULT '',
-                    reply_text TEXT NOT NULL DEFAULT '',
-                    reply_source TEXT NOT NULL DEFAULT '',
-                    error_code TEXT NOT NULL DEFAULT '',
-                    error_message TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    finished_at TEXT NOT NULL DEFAULT '',
-                    owner_pid INTEGER,
-                    owner_token TEXT NOT NULL DEFAULT '',
-                    heartbeat_at TEXT NOT NULL DEFAULT ''
-                )
-                """
-            )
+            self._create_dock_tables(conn)
             # Concurrent CLI/MCP processes must not both attempt the same ALTER.
             with self._tx(conn):
                 self._migrate_dock_session_columns(conn)
@@ -350,6 +369,10 @@ class BusDB:
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_sessions_conv ON dock_sessions(conversation_id)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_tasks_session_created ON dock_tasks(session_id, created_at DESC)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_tasks_created ON dock_tasks(created_at DESC)')
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_dock_tasks_request_id "
+                "ON dock_tasks(request_id) WHERE request_id != ''"
+            )
             self._schema_ready = True
 
     def integrity_check(self) -> tuple[bool, str]:
@@ -647,6 +670,9 @@ class BusDB:
             'owner_pid': owner_pid if owner_pid is not None else row.get('owner_pid'),
             'owner_token': str(owner_token or row.get('owner_token') or ''),
             'heartbeat_at': str(heartbeat_at or row.get('heartbeat_at') or now),
+            'request_id': str(row.get('request_id') or ''),
+            'request_sha': str(row.get('request_sha') or ''),
+            'host_commands': int(bool(row.get('host_commands', True))),
         }
         cols = list(clean.keys())
         marks = ','.join('?' for _ in cols)
@@ -660,6 +686,26 @@ class BusDB:
             conn = self._ensure_conn()
             row = conn.execute('SELECT * FROM dock_tasks WHERE task_id = ?', (task_id,)).fetchone()
             return dict(row) if row is not None else None
+
+    def get_dock_task_by_request_id(self, request_id: str) -> dict | None:
+        key = str(request_id or '').strip()
+        if not key:
+            return None
+        with self.lock:
+            conn = self._ensure_conn()
+            row = conn.execute('SELECT * FROM dock_tasks WHERE request_id = ? LIMIT 1', (key,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def delete_dock_session_if_unused(self, session_id: str) -> bool:
+        if not session_id or self.read_only:
+            return False
+        with self.lock:
+            conn = self._ensure_conn()
+            with self._tx(conn):
+                if conn.execute('SELECT 1 FROM dock_tasks WHERE session_id = ? LIMIT 1', (session_id,)).fetchone():
+                    return False
+                cur = conn.execute('DELETE FROM dock_sessions WHERE session_id = ?', (session_id,))
+            return cur.rowcount == 1
 
     def touch_dock_task_heartbeat(self, task_id: str, *, timestamp: str = '') -> bool:
         with self.lock:

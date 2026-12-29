@@ -3,12 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
+import hashlib
 import inspect
 import json
 import math
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import stat
 import subprocess
 import threading
@@ -46,8 +48,14 @@ _LOGIN_HINT = '请在 Gemini Desktop 主实例中登录 Google 账号。'
 _CANCEL_NO_ID = '已按请求取消任务，但提交后未获取到对话 ID，无法向 Gemini 发送停止指令。'
 MAX_RESULT_BYTES = 2 * 1024 * 1024
 _INLINE_PROMPT_MAX_CHARS = 6000
+_MAX_REQUEST_ID_LEN = 128
+DEFAULT_SYNC_WAIT_CAP = 165.0
 DEFAULT_DOCK_MODEL = 'neon'
 SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
+
+
+class _RequestIdRace(Exception):
+    pass
 _WORKER_START_LOCK = threading.Lock()
 
 
@@ -295,13 +303,60 @@ def _summarize_reply(text: str, limit: int = 280) -> str:
     return collapsed[: limit - 3].rstrip() + '...'
 
 
-def _bus_instructions(cwd: Path, result_path: Path) -> str:
+def _validate_request_id(raw: object) -> tuple[str, str]:
+    if raw in (None, ''):
+        return '', ''
+    if not isinstance(raw, str):
+        return '', 'request_id 必须是非空字符串。'
+    cleaned = raw.strip()
+    if not cleaned:
+        return '', 'request_id 不能为空白字符串。'
+    if len(cleaned) > _MAX_REQUEST_ID_LEN or any(ord(ch) < 32 for ch in cleaned):
+        return '', f'request_id 长度不能超过 {_MAX_REQUEST_ID_LEN} 个字符，且不能包含控制字符。'
+    return cleaned, ''
+
+
+def _compute_request_sha(
+    *, is_followup: bool, session_id: str, new_chat: bool, cwd: Path,
+    model: str, host_commands: bool, prompt: str,
+) -> str:
+    payload = {
+        'is_followup': bool(is_followup),
+        'session_id': '' if new_chat else session_id,
+        'new_chat': bool(new_chat),
+        'cwd': str(cwd).casefold(),
+        'model': model,
+        'host_commands': bool(host_commands),
+        'prompt': prompt,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _bus_instructions(cwd: Path, result_path: Path, *, host_commands: bool = True) -> str:
+    draft_path = result_path.with_name('draft.md')
+    final_step = (
+        f'For long tasks, you may write incremental progress notes to `{draft_path}` '
+        f'(never write partial drafts to `{result_path}`).\n'
+        f'**REQUIRED FINAL STEP** When completely finished, use `write_to_file` to write your complete '
+        f'final report or answer once to `{result_path}`. The orchestrator detects completion from this file.'
+    )
+    header = (
+        f'You are running in Gemini Desktop **Task Mode** with workspace `{cwd}`. '
+        f'Use your native file read/edit/write tools directly in `{cwd}`.\n'
+    )
+    if not host_commands:
+        return (
+            f'{header}'
+            'Host commands are DISABLED for this task: do NOT queue commands via `.gemini-bus/in/`; '
+            'use native file read/search/edit tools only.\n'
+            f'{final_step}'
+        )
     request = json.dumps({'id': '<unique_id>', 'cwd': str(cwd), 'cmd': '<command>'},
                          ensure_ascii=False, separators=(',', ':'))
     bus = cwd / CHANNEL_SUBDIR
     return (
-        f'You are running in Gemini Desktop **Task Mode** with workspace `{cwd}`. '
-        f'Use your native file read/edit/write tools directly in `{cwd}`.\n'
+        f'{header}'
         '**Only when the task requires running host commands** (tests, builds, Python, Node, Git, scripts), '
         'use `write_to_file` '
         f'to write `{request}` to `{bus}\\in\\<unique_id>.json`. Replace the placeholders. '
@@ -313,8 +368,7 @@ def _bus_instructions(cwd: Path, result_path: Path) -> str:
         f'Poll until finished and read `{bus}\\logs\\<unique_id>.log` if needed. '
         f'To cancel, write `{{"action":"cancel","id":"<unique_id>"}}` to `{bus}\\in\\cancel-<unique_id>.json`. '
         f'See `{bus}\\INSTRUCTIONS.md` for conflict, quarantine, and cursor log details.\n'
-        f'**REQUIRED FINAL STEP** When completely finished, use `write_to_file` to write your complete '
-        f'final report or answer once to `{result_path}`. The orchestrator detects completion from this file.'
+        f'{final_step}'
     )
 
 
@@ -326,38 +380,42 @@ def _render_handoff_prompt(
     prompt_path: Path,
     result_path: Path,
     user_prompt: str,
+    host_commands: bool = True,
 ) -> str:
+    draft_path = result_path.with_name('draft.md')
     return (
         f'# Gemini Subagent Task ({task_id})\n\n'
         f'- Session: `{session_id}`\n'
         f'- Project CWD: `{cwd}`\n'
+        f'- Host commands: `{"enabled" if host_commands else "disabled"}`\n'
         f'- Prompt file: `{prompt_path}`\n'
+        f'- Draft file: `{draft_path}`\n'
         f'- Result file: `{result_path}`\n\n'
         f'## Execution Notes\n'
-        f'{_bus_instructions(cwd, result_path)}\n\n'
+        f'{_bus_instructions(cwd, result_path, host_commands=host_commands)}\n\n'
         f'## Task Prompt\n\n'
         f'{user_prompt.rstrip()}\n'
     )
 
 
 def _render_inline_bus_message(
-    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str,
+    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str, *, host_commands: bool = True,
 ) -> str:
     """Include the full prompt so the task can begin before folder access is granted."""
     return (
         f'Prompt archive: `{prompt_path}`\n'
-        f'{_bus_instructions(cwd, result_path)}\n\n'
+        f'{_bus_instructions(cwd, result_path, host_commands=host_commands)}\n\n'
         f'{user_prompt.strip()}'
     )
 
 
 def _render_pointer_bus_message(
-    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str,
+    cwd: Path, prompt_path: Path, result_path: Path, user_prompt: str, *, host_commands: bool = True,
 ) -> str:
     return (
         f'Immediately use `view_file` on `{prompt_path}` to read the full task instructions before acting.\n'
         f'Task preview: {_make_title(user_prompt, limit=160)}\n\n'
-        f'{_bus_instructions(cwd, result_path)}'
+        f'{_bus_instructions(cwd, result_path, host_commands=host_commands)}'
     )
 
 
@@ -421,19 +479,24 @@ def _pin_handoff_path(root_dir: Path | None, path: Path, stack: ExitStack) -> No
 
 def _dock_task_metadata(
     task_id: str, session: dict, model: str, cwd: Path | str | None, prompt_path: Path | None, result_path: Path | None,
+    *, host_commands: bool = True, request_id: str = '',
 ) -> dict:
-    return {
+    out = {
         'task_id': task_id,
         'session_id': session['session_id'],
         'conversation_id': str(session.get('conversation_id') or ''),
         'conversation_url': str(session.get('conversation_url') or ''),
         'model': model,
         'mode': 'task',
+        'host_commands': bool(host_commands),
         'turns': int(session.get('turns') or 0),
         'cwd': str(cwd or session.get('cwd') or ''),
         'prompt_path': str(prompt_path or ''),
         'result_path': str(result_path or ''),
     }
+    if request_id:
+        out['request_id'] = request_id
+    return out
 
 
 def _dock_task_finalized(row: dict | None) -> bool:
@@ -535,6 +598,24 @@ def _flag_missing_uia_result(out: dict) -> None:
             if _read_result_file_checked(path, root_dir=root)[0]:
                 return
     out['result_file_missing'] = True
+
+
+def _attach_draft_info(out: dict) -> None:
+    raw_result = str(out.get('result_path') or '').strip()
+    if not raw_result:
+        return
+    draft = Path(raw_result).with_name('draft.md')
+    raw_cwd = str(out.get('cwd') or '').strip()
+    try:
+        if raw_cwd:
+            _validate_handoff_ancestors(Path(raw_cwd), draft)
+        st = draft.lstat()
+    except (OSError, ValueError):
+        return
+    if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_RESULT_BYTES:
+        return
+    out['draft_path'] = str(draft)
+    out['draft_bytes'] = int(st.st_size)
 
 
 def _redact_dock_url(raw_url: str) -> str:
@@ -1284,9 +1365,14 @@ class GeminiDockService:
                     # Only wake completed tasks. A reaped task may still be generating a result.
                     entry['cancel_event'].set()
         out = dict(row)
+        out.pop('request_sha', None)
+        if not out.get('request_id'):
+            out.pop('request_id', None)
+        out['host_commands'] = bool(out.get('host_commands', 1))
         out['found'] = True
         out['stop_confirmed'] = _dock_stop_confirmed(row)
         _flag_missing_uia_result(out)
+        _attach_draft_info(out)
         out['ok'] = row['status'] not in ('failed', 'timed_out', 'needs_login', 'needs_approval', 'cancelled', 'interrupted')
         sess = self.db.get_dock_session(row['session_id']) if row['session_id'] else None
         if sess:
@@ -1655,6 +1741,9 @@ class GeminiDockService:
         timeout: float | None = None,
         model: str = '',
         wait: bool = True,
+        host_commands: bool = True,
+        request_id: str = '',
+        sync_wait_cap: float | None = None,
         cancel_event: threading.Event | None = None,
         on_task_created: Callable[[str], None] | None = None,
     ) -> dict:
@@ -1672,12 +1761,36 @@ class GeminiDockService:
             timeout=timeout,
             model=model,
             wait=wait,
+            host_commands=host_commands,
+            request_id=request_id,
+            sync_wait_cap=sync_wait_cap,
             cancel_event=cancel_event,
             on_task_created=on_task_created,
         )
 
+    def _replay_request_id(self, request_id: str, request_sha: str) -> dict | None:
+        if not request_id:
+            return None
+        existing = self.db.get_dock_task_by_request_id(request_id)
+        if existing is None:
+            return None
+        if str(existing.get('request_sha') or '') != request_sha:
+            return {
+                'ok': False,
+                'status': 'failed',
+                'request_id': request_id,
+                'existing_task_id': existing['task_id'],
+                'error_code': 'request_id_conflict',
+                'error_message': f'request_id {request_id} 已被不同参数占用 ({existing["task_id"]})。',
+            }
+        status = self.get_task_status(existing['task_id'])
+        status['idempotent_replay'] = True
+        return status
+
     @staticmethod
-    def _validate_task_inputs(prompt: str, model: str, timeout: float | None) -> tuple[str, float] | dict:
+    def _validate_task_inputs(
+        prompt: str, model: str, timeout: float | None, *, host_commands: bool = True, request_id: str = '',
+    ) -> tuple[str, float, str] | dict:
         if not isinstance(prompt, str) or not prompt.strip():
             return {
                 'ok': False,
@@ -1685,17 +1798,10 @@ class GeminiDockService:
                 'error_code': 'invalid_prompt',
                 'error_message': '请输入非空的任务内容。',
             }
-
         try:
             explicit_model = normalize_dock_model(model, default='')
         except ValueError as exc:
-            return {
-                'ok': False,
-                'status': 'failed',
-                'error_code': 'invalid_model',
-                'error_message': str(exc),
-            }
-
+            return {'ok': False, 'status': 'failed', 'error_code': 'invalid_model', 'error_message': str(exc)}
         eff_timeout = 0.0
         if timeout is not None:
             if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
@@ -1706,7 +1812,44 @@ class GeminiDockService:
                     'ok': False, 'status': 'failed', 'error_code': 'invalid_timeout',
                     'error_message': '超时时间必须是大于零的有限数值。',
                 }
-        return explicit_model, eff_timeout
+        clean_req_id, req_err = _validate_request_id(request_id)
+        if req_err:
+            return {'ok': False, 'status': 'failed', 'error_code': 'invalid_request_id', 'error_message': req_err}
+        if not isinstance(host_commands, bool):
+            return {
+                'ok': False, 'status': 'failed', 'error_code': 'invalid_host_commands',
+                'error_message': 'host_commands 必须是布尔值。',
+            }
+        return explicit_model, eff_timeout, clean_req_id
+
+    def _prepare_task_outbound(
+        self, task: _DockTask, prompt: str, eff_timeout: float,
+    ) -> tuple[str, str, dict | None]:
+        if task.combined_cancel.is_set():
+            return '', '', None
+        if task.host_commands and not self._cfg_explicit:
+            error = self._start_task_worker(task.cwd, task.combined_cancel, task.deadline, eff_timeout)
+            if error:
+                return '', '', error
+        try:
+            prompt_path, result_path = self._prepare_handoff(
+                task.cwd, task.task_id, task.entry['session_id'], prompt, host_commands=task.host_commands,
+                cancel_event=task.combined_cancel, deadline=task.deadline,
+            )
+            task.prompt_path, task.result_path = prompt_path, result_path
+            outbound = _render_inline_bus_message(
+                task.cwd, prompt_path, result_path, prompt, host_commands=task.host_commands,
+            )
+            pointer = _render_pointer_bus_message(
+                task.cwd, prompt_path, result_path, prompt, host_commands=task.host_commands,
+            ) if len(prompt) > _INLINE_PROMPT_MAX_CHARS else ''
+            return outbound, pointer, None
+        except (BusBusy, OSError, ValueError) as exc:
+            return '', '', {
+                'ok': False, 'status': 'failed', 'cwd': str(task.cwd),
+                'error_code': 'handoff_prepare_failed',
+                'error_message': f'无法在 {task.cwd} 中准备 {CHANNEL_SUBDIR} 任务文件。{exc}',
+            }
 
     def run_task(
         self,
@@ -1718,16 +1861,20 @@ class GeminiDockService:
         timeout: float | None = None,
         model: str = '',
         wait: bool = True,
+        host_commands: bool = True,
+        request_id: str = '',
+        sync_wait_cap: float | None = None,
         cancel_event: threading.Event | None = None,
         on_task_created: Callable[[str], None] | None = None,
     ) -> dict:
-        inputs = self._validate_task_inputs(prompt, model, timeout)
+        inputs = self._validate_task_inputs(
+            prompt, model, timeout, host_commands=host_commands, request_id=request_id,
+        )
         if isinstance(inputs, dict):
             return inputs
-        explicit_model, eff_timeout = inputs
+        explicit_model, eff_timeout, clean_req_id = inputs
         cfg = self._refresh_cfg()
-        cfg_err = _config_error_message(cfg)
-        if cfg_err:
+        if cfg_err := _config_error_message(cfg):
             return {'ok': False, 'status': 'failed', 'error_code': 'config_error', 'error_message': cfg_err}
         max_timeout = float(cfg.get('max_timeout', 3600))
 
@@ -1738,11 +1885,8 @@ class GeminiDockService:
             existing_session = self.db.get_dock_session(raw_session_id)
             if existing_session is None:
                 return {
-                    'ok': False,
-                    'status': 'failed',
-                    'session_id': raw_session_id,
-                    'error_code': 'session_not_found',
-                    'error_message': f'未找到 Dock 会话 {raw_session_id}',
+                    'ok': False, 'status': 'failed', 'session_id': raw_session_id,
+                    'error_code': 'session_not_found', 'error_message': f'未找到 Dock 会话 {raw_session_id}',
                 }
 
         try:
@@ -1752,23 +1896,26 @@ class GeminiDockService:
 
         resolved_cwd, err = self._resolve_task_cwd(cwd, existing_session, cfg)
         if resolved_cwd is None:
-            return {
-                'ok': False, 'status': 'failed', 'cwd': cwd,
-                'error_code': 'invalid_cwd', 'error_message': err,
-            }
+            return {'ok': False, 'status': 'failed', 'cwd': cwd, 'error_code': 'invalid_cwd', 'error_message': err}
 
-        if timeout is None:
-            eff_timeout = min(float(cfg.get('dock_task_timeout', 300)), max_timeout)
-        else:
-            eff_timeout = max(0.1, min(eff_timeout, max_timeout))
+        request_sha = _compute_request_sha(
+            is_followup=not is_new_session, session_id=raw_session_id, new_chat=bool(new_chat),
+            cwd=resolved_cwd, model=eff_model, host_commands=host_commands, prompt=prompt,
+        ) if clean_req_id else ''
+        if replay := self._replay_request_id(clean_req_id, request_sha):
+            return replay
+
+        eff_timeout = (
+            min(float(cfg.get('dock_task_timeout', 300)), max_timeout)
+            if timeout is None else max(0.1, min(eff_timeout, max_timeout))
+        )
         now_epoch = int(time.time())
         task_id = f'dock_{now_epoch}_{secrets.token_hex(4)}'
         cur_session_id = f'sess_{now_epoch}_{secrets.token_hex(4)}' if is_new_session else existing_session['session_id']
         if existing_session is not None:
             existing_url = str(existing_session.get('conversation_url') or '')
             existing_conv_id = str(existing_session.get('conversation_id') or _extract_conversation_id(existing_url))
-            busy_task = self._find_busy_session_task(cur_session_id, existing_conv_id, include_queued=True)
-            if busy_task:
+            if busy_task := self._find_busy_session_task(cur_session_id, existing_conv_id, include_queued=True):
                 return {
                     'ok': False, 'status': 'failed', 'session_id': cur_session_id,
                     'conversation_id': existing_conv_id, 'conversation_url': existing_url,
@@ -1778,29 +1925,12 @@ class GeminiDockService:
         task = _DockTask(
             self, task_id, resolved_cwd, session_id=cur_session_id, existing_session=existing_session,
             model=eff_model, explicit_model=explicit_model, timeout=eff_timeout, cancel_event=cancel_event,
+            host_commands=host_commands, request_id=clean_req_id, request_sha=request_sha,
+            sync_wait_cap=sync_wait_cap,
         )
-        outbound_text = pointer_text = ''
-        if not task.combined_cancel.is_set():
-            if not self._cfg_explicit:
-                error = self._start_task_worker(resolved_cwd, task.combined_cancel, task.deadline, eff_timeout)
-                if error:
-                    return error
-            try:
-                prompt_path, result_path = self._prepare_handoff(
-                    resolved_cwd, task_id, cur_session_id, prompt, cancel_event=task.combined_cancel, deadline=task.deadline,
-                )
-                task.prompt_path, task.result_path = prompt_path, result_path
-                outbound_text = _render_inline_bus_message(resolved_cwd, prompt_path, result_path, prompt)
-                if len(prompt) > _INLINE_PROMPT_MAX_CHARS:
-                    pointer_text = _render_pointer_bus_message(resolved_cwd, prompt_path, result_path, prompt)
-            except (BusBusy, OSError, ValueError) as exc:
-                return {
-                    'ok': False,
-                    'status': 'failed',
-                    'cwd': str(resolved_cwd),
-                    'error_code': 'handoff_prepare_failed',
-                    'error_message': f'无法在 {resolved_cwd} 中准备 {CHANNEL_SUBDIR} 任务文件。{exc}',
-                }
+        outbound_text, pointer_text, prep_err = self._prepare_task_outbound(task, prompt, eff_timeout)
+        if prep_err is not None:
+            return prep_err
 
         if is_new_session:
             task.session = self.db.create_dock_session({
@@ -1850,10 +1980,11 @@ class GeminiDockService:
 
     def _prepare_handoff(
         self, resolved_cwd: Path, task_id: str, cur_session_id: str, prompt: str,
-        *, cancel_event=None, deadline: float | None = None,
+        *, host_commands: bool = True, cancel_event=None, deadline: float | None = None,
     ) -> tuple[Path, Path]:
         channel_dir = resolved_cwd / CHANNEL_SUBDIR
-        self._ensure_project_watched(resolved_cwd, cancel_event=cancel_event, deadline=deadline)
+        if host_commands:
+            self._ensure_project_watched(resolved_cwd, cancel_event=cancel_event, deadline=deadline)
         add_git_exclude(resolved_cwd)
         handoff_dir = channel_dir / 'dock' / task_id
         prompt_path = handoff_dir / 'prompt.md'
@@ -1871,6 +2002,7 @@ class GeminiDockService:
                 _render_handoff_prompt(
                     task_id=task_id, session_id=cur_session_id, cwd=resolved_cwd,
                     prompt_path=prompt_path, result_path=result_path, user_prompt=prompt,
+                    host_commands=host_commands,
                 ),
             )
         return prompt_path, result_path
@@ -2271,6 +2403,8 @@ class GeminiDockService:
         task_cancel: threading.Event | _CombinedCancelEvent | None = None,
         cwd: Path | str | None = None,
         stop_confirmed: bool = False,
+        host_commands: bool = True,
+        request_id: str = '',
     ) -> dict:
         finished_at = utc_now()
         eff_model = model or str(session.get('model') or DEFAULT_DOCK_MODEL)
@@ -2329,7 +2463,10 @@ class GeminiDockService:
         ok = status == 'completed'
         out = {
             'ok': ok,
-            **_dock_task_metadata(task_id, session, eff_model, cwd, prompt_path, result_path),
+            **_dock_task_metadata(
+                task_id, session, eff_model, cwd, prompt_path, result_path,
+                host_commands=host_commands, request_id=request_id,
+            ),
             'status': status,
             'reply_source': reply_source,
             'summary': summary,
@@ -2353,6 +2490,7 @@ class GeminiDockService:
         if status in DOCK_STOP_STATUSES:
             out['stop_confirmed'] = _dock_stop_confirmed(out)
         _flag_missing_uia_result(out)
+        _attach_draft_info(out)
         return out
 
 
@@ -2362,6 +2500,8 @@ class _DockTask:
     def __init__(
         self, service: GeminiDockService, task_id: str, cwd: Path, *, session_id: str, existing_session: dict | None,
         model: str, explicit_model: str, timeout: float, cancel_event: threading.Event | None,
+        host_commands: bool = True, request_id: str = '', request_sha: str = '',
+        sync_wait_cap: float | None = None,
     ):
         self.service = service
         self.task_id = task_id
@@ -2370,8 +2510,15 @@ class _DockTask:
         self.is_new_session = existing_session is None
         self.model = model
         self.explicit_model = explicit_model
+        self.host_commands = bool(host_commands)
+        self.request_id = request_id
+        self.request_sha = request_sha
         self.timeout = timeout
-        self.deadline = time.monotonic() + timeout
+        now_mono = time.monotonic()
+        self.deadline = now_mono + timeout
+        self.sync_wait_cap = float(sync_wait_cap) if sync_wait_cap is not None and sync_wait_cap > 0 else None
+        self.sync_deadline = (now_mono + self.sync_wait_cap) if self.sync_wait_cap is not None else None
+        self.caller_cancel = cancel_event
         self.task_cancel = threading.Event()
         self.combined_cancel = _CombinedCancelEvent(self.task_cancel, cancel_event) if cancel_event is not None else self.task_cancel
         self.prompt_path: Path | None = None
@@ -2380,7 +2527,7 @@ class _DockTask:
         self.finalized = False
         self.created = False
         self.submit_invoked = False
-        self.next_heartbeat = time.monotonic() + 15.0
+        self.next_heartbeat = now_mono + 15.0
         known_conv_id = self.session.get('conversation_id') or _extract_conversation_id(
             str(self.session.get('conversation_url') or '')
         )
@@ -2399,6 +2546,7 @@ class _DockTask:
     def _metadata(self) -> dict:
         return _dock_task_metadata(
             self.task_id, self.session, self.model, self.cwd, self.prompt_path, self.result_path,
+            host_commands=self.host_commands, request_id=self.request_id,
         )
 
     def finish(self, status: str, **kwargs) -> dict:
@@ -2424,7 +2572,8 @@ class _DockTask:
         result = self.service._finish_task(
             task_id=self.task_id, session=self.session, status=status, model=self.model,
             prompt_path=self.prompt_path, result_path=self.result_path, borrow_seconds=self.borrow_seconds,
-            task_cancel=self.combined_cancel, cwd=self.cwd, **kwargs,
+            task_cancel=self.combined_cancel, cwd=self.cwd,
+            host_commands=self.host_commands, request_id=self.request_id, **kwargs,
         )
         self.finalized = True
         return result
@@ -2449,13 +2598,19 @@ class _DockTask:
     def _register(self, on_task_created: Callable[[str], None] | None) -> None:
         svc = self.service
         with svc._state_lock:
-            svc.db.create_dock_task({
-                'task_id': self.task_id, 'session_id': self.session['session_id'], 'status': 'queued',
-                'owner_pid': os.getpid(), 'owner_token': svc._owner_token, 'heartbeat_at': utc_now(),
-                'cwd': str(self.cwd), 'model': self.model, 'mode': 'task',
-                'prompt_path': str(self.prompt_path) if self.prompt_path else '',
-                'result_path': str(self.result_path) if self.result_path else '',
-            })
+            try:
+                svc.db.create_dock_task({
+                    'task_id': self.task_id, 'session_id': self.session['session_id'], 'status': 'queued',
+                    'owner_pid': os.getpid(), 'owner_token': svc._owner_token, 'heartbeat_at': utc_now(),
+                    'cwd': str(self.cwd), 'model': self.model, 'mode': 'task',
+                    'host_commands': self.host_commands, 'request_id': self.request_id, 'request_sha': self.request_sha,
+                    'prompt_path': str(self.prompt_path) if self.prompt_path else '',
+                    'result_path': str(self.result_path) if self.result_path else '',
+                })
+            except sqlite3.IntegrityError:
+                if self.request_id:
+                    raise _RequestIdRace() from None
+                raise
             self.created = True
             svc._active_tasks[self.task_id] = self.entry
         if on_task_created is not None:
@@ -2466,7 +2621,16 @@ class _DockTask:
         self, outbound_text: str, pointer_text: str, on_task_created: Callable[[str], None] | None, *, wait: bool = True,
     ) -> dict:
         def submit() -> dict:
-            self._register(on_task_created)
+            try:
+                self._register(on_task_created)
+            except _RequestIdRace:
+                if self.is_new_session and self.session.get('session_id'):
+                    with suppress(Exception):
+                        self.service.db.delete_dock_session_if_unused(self.session['session_id'])
+                replay = self.service._replay_request_id(self.request_id, self.request_sha)
+                if replay is not None:
+                    return replay
+                raise
             if self.prompt_path is None or self.combined_cancel.is_set():
                 return self.finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
             return self._dispatch(outbound_text, pointer_text, wait=wait)
@@ -2516,7 +2680,7 @@ class _DockTask:
                     svc._watchers.pop(self.task_id, None)
                     svc._active_tasks.pop(self.task_id, None)
 
-    def _start_watcher(self, watch: Callable[[], dict]) -> dict:
+    def _spawn_watcher(self, watch: Callable[[], dict]) -> tuple[dict, threading.Thread | None]:
         svc = self.service
         with svc._state_lock:
             if not self.cancelled():
@@ -2528,8 +2692,41 @@ class _DockTask:
                 )
                 thread.start()
                 svc._watchers[self.task_id] = thread
-                return running
-        return svc._end_wait(self.entry, self.finish)
+                return running, thread
+        return svc._end_wait(self.entry, self.finish), None
+
+    def _start_watcher(self, watch: Callable[[], dict]) -> dict:
+        return self._spawn_watcher(watch)[0]
+
+    def _wait_capped(self, watch: Callable[[], dict]) -> dict:
+        done = threading.Event()
+        holder: list[dict] = []
+
+        def tracked_watch() -> dict:
+            try:
+                res = watch()
+                holder.append(res)
+                return res
+            finally:
+                done.set()
+
+        running, thread = self._spawn_watcher(tracked_watch)
+        if thread is None:
+            return running
+        remaining = max(0.0, (self.sync_deadline or time.monotonic()) - time.monotonic())
+        _CombinedCancelEvent(done, self.caller_cancel).wait(remaining)
+        if done.is_set():
+            thread.join(1.0)
+            return holder[0] if holder else self.service.get_task_status(self.task_id)
+        if self.caller_cancel is not None and self.caller_cancel.is_set():
+            self.task_cancel.set()
+            thread.join(5.0)
+            return holder[0] if holder else self.service.get_task_status(self.task_id)
+        return {
+            **running,
+            'sync_wait_capped': True,
+            'sync_wait_seconds': round(float(self.sync_wait_cap or 0.0), 2),
+        }
 
     def _dispatch(self, outbound_text: str, pointer_text: str, *, wait: bool) -> dict:
         svc = self.service
@@ -2586,7 +2783,11 @@ class _DockTask:
                 folder_bound=submit_res.get('folder_bound'),
             )
 
-        return watch() if wait else self._start_watcher(watch)
+        if not wait:
+            return self._start_watcher(watch)
+        if self.sync_wait_cap is not None and self.timeout > self.sync_wait_cap:
+            return self._wait_capped(watch)
+        return watch()
 
     def _begin_dispatch(self) -> dict | None:
         svc = self.service

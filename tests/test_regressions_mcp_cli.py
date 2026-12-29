@@ -157,19 +157,21 @@ class TestMCP(MCPCase):
         self.assertNotIn('include_reply', schema['required'])
         prop = schema['properties']['include_reply']
         self.assertEqual(prop['type'], 'boolean')
-        self.assertIs(prop['default'], True)
-        for invalid in (0, 1, 'false', [], {}):
+        self.assertIs(prop['default'], False)
+        for invalid in (None, 0, 1, 'false', [], {}):
             response = server.handle_request(call(1, name, task_id='id', include_reply=invalid))
             self.assertEqual(response['error']['code'], -32602)
         self.service.get_task_status.assert_not_called()
-        original = dict(found=True, status='running', query_error=True, reply_text='')
+        original = dict(found=True, status='running', query_error=True, reply_text='secret')
         self.service.get_task_status.return_value = original.copy()
-        result = server.handle_request(call(1, name, task_id='id', include_reply=False))['result']
-        self.assertFalse(result['isError'])
-        self.assertEqual(json.loads(result['content'][0]['text']), dict(
-            found=True, status='running', query_error=True, reply_omitted=True, reply_chars=0,
+        default_res = server.handle_request(call(1, name, task_id='id'))['result']
+        self.assertFalse(default_res['isError'])
+        self.assertEqual(json.loads(default_res['content'][0]['text']), dict(
+            found=True, status='running', query_error=True, reply_omitted=True, reply_chars=6,
         ))
         self.assertEqual(self.service.get_task_status.return_value, original)
+        explicit_full = server.handle_request(call(3, name, task_id='id', include_reply=True))['result']
+        self.assertEqual(json.loads(explicit_full['content'][0]['text'])['reply_text'], 'secret')
         self.service.get_task_status.return_value = dict(found=False, error_code='task_not_found')
         missing = server.handle_request(call(2, name, task_id='absent', include_reply=False))['result']
         self.assertTrue(missing['isError'])
