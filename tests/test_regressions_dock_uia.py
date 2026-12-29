@@ -124,18 +124,21 @@ class TestCompiledHelper(CompiledHelperCase):
         self.assertIn('text == "" && !IsQuillBlankEditor(edit)', read)
         self.assertIn('TryReadText(edit, maxChars, out text', read)
         send = method('Dictionary<string, object> CmdSend')
-        self.assertEqual(send.count('TryReadInputText('), 3)
+        self.assertIn('RefuseConcurrentDraft(res, written, cleanExpected)', send)
+        self.assertIn('ClearUnsentPrompt(cand.Doc, edit, cleanExpected, uncloaked)', send)
+        self.assertNotIn('ClearUnsentPrompt(cand.Doc, edit);', send)
         self.assertEqual(method('void NudgeInput').count('TryReadInputText('), 4)
         cleanup = method('bool ClearUnsentPrompt')
         self.assertIn('_cmdSw.ElapsedMilliseconds + 500', cleanup)
         self.assertRegex(cleanup, r'finally\s*\{\s*_cmdBudgetMs = savedBudget;')
         self.assertIn('TryReadInputText(', cleanup)
-        self.assertNotIn('已清空未发送草稿', send)
+        self.assertIn('if (clean != expectedCleanText) return false;', cleanup)
 
         stop = method('Dictionary<string, object> CmdStopGen')
-        self.assertEqual(stop.count('InvokeElDetailed('), 2)
-        self.assertIn('invokeAttempted |= attempt', stop)
-        self.assertIn('(invoked || invokeAttempted) ? "stop_not_confirmed"', stop)
+        self.assertLess(stop.index('TryResolveStopConfirmModal('), stop.index('res["stopped"] ='))
+        self.assertIn('CheckStopConversation(', stop)
+        self.assertIn('attempted |= dispatch', stop)
+        self.assertIn('attempted ? "stop_not_confirmed"', stop)
         self.assertNotIn('ReleaseCloakFocusNow()', stop)
 
     def test_commands_refuse_invalid_targets_without_a_document(self):
@@ -393,6 +396,46 @@ Write-Output ($rect.Bottom - $rect.Top)
                     self.assertTrue(after['placement_flags'] & 2)
                 else:
                     self.assertTrue(user.IsZoomed(hwnd))
+
+    def test_can_anchor_requires_same_topmost_band(self):
+        probe = r"""
+$t = [Reflection.Assembly]::LoadFile($env:HELPER).GetType('GeminiDockUiaHelper')
+$m = $t.GetMethod('CanAnchor', [Reflection.BindingFlags]'NonPublic,Static')
+$h = [IntPtr][long]$env:ANCHOR_HWND
+@($m.Invoke($null, @($h, $false)), $m.Invoke($null, @($h, $true))) | ConvertTo-Json -Compress
+"""
+        with self._dummy_window() as (_, query):
+            for command, expected in [('snapshot', [True, False]), ('topmost', [False, True])]:
+                env = {'ANCHOR_HWND': str(query(command)['hwnd'])}
+                self.assertEqual(json.loads(self._run_ps_reflection(probe, env=env)), expected)
+
+    def test_saved_pid_requires_gemini_image_and_matching_creation_token(self):
+        probe = r"""
+$t = [Reflection.Assembly]::LoadFile($env:HELPER).GetType('GeminiDockUiaHelper')
+$flags = [Reflection.BindingFlags]'NonPublic,Static'
+$m = $t.GetMethod('IsVerifiedSavedGeminiPid', $flags)
+$tokens = [Collections.Generic.Dictionary[uint32,string]]::new()
+$p = [uint32]$env:CHECK_PID
+$argv = @($p, $tokens, [IntPtr]::Zero, $p, $true)
+$live = $t.GetMethod('IsLivePid', $flags).Invoke($null, @($p))
+$legacy = $m.Invoke($null, $argv)
+$tokens[$p] = $env:CHECK_TOKEN
+$matched = $m.Invoke($null, $argv)
+$tokens[$p] = 'filetime:0000000000000001'
+@($live, $legacy, $matched, $m.Invoke($null, $argv)) | ConvertTo-Json -Compress
+"""
+        def check(pid, gemini):
+            env = {'CHECK_PID': str(pid), 'CHECK_TOKEN': cfg._process_token_win32(pid)}
+            self.assertTrue(env['CHECK_TOKEN'])
+            self.assertEqual(json.loads(self._run_ps_reflection(probe, env=env)), [True, gemini, gemini, False])
+
+        check(os.getpid(), False)
+        with subprocess.Popen([str(shared_dummy_gemini_exe()), '-I', '-B', '-S', '-c', 'input()'],
+                              cwd=self.tmp, stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+            try:
+                check(proc.pid, True)
+            finally:
+                proc.communicate(b'\n', timeout=5)
 
     def test_topmost_anchor_roundtrip(self):
         with self._dummy_windows(sys.executable, sys.executable) as ((_, anchor), (child, query)):
@@ -1414,7 +1457,10 @@ Add-Type -AssemblyName WindowsBase
 $asm = [Reflection.Assembly]::LoadFile($env:HELPER)
 $t = $asm.GetType('GeminiDockUiaHelper')
 $flags = [Reflection.BindingFlags]'Static,NonPublic,Public'
-function Invoke-H($name, [object[]]$vals) { $t.GetMethod($name, $flags).Invoke($null, $vals) }
+function Invoke-H($name, [object[]]$vals) {
+    $method = $t.GetMember($name, $flags) | Where-Object { $_.GetParameters().Count -eq $vals.Count }
+    $method.Invoke($null, $vals)
+}
 
 $hwnd = [IntPtr][Int64]$env:TARGET_HWND
 $out = @{}
@@ -1889,6 +1935,176 @@ ConvertTo-Json -InputObject $out -Compress
         self.assertEqual(result['lengths'], '400,400,')
         self.assertGreaterEqual(result['elapsed'], 1200)
 
+    def test_stop_confirm_modal_and_blocking_dialogs(self):
+        content = self._WPF_DRAFT_PEERS_PS + r"""
+function New-Action($name) {
+    $b = [ActionButton]::new()
+    $b.Tag = 'button'
+    $b.Content = $name
+    return $b
+}
+foreach ($id in @('after', 'open', 'disabled', 'missing', 'stuck', 'other', 'pair', 'approval', 'blank', 'prose')) {
+    $doc = [Composer]::new()
+    [Windows.Automation.AutomationProperties]::SetAutomationId($doc, $id)
+    $null = $panel.Children.Add($doc)
+    if ($id -eq 'blank') { continue }
+    $box = [Windows.Controls.GroupBox]::new()
+    $box.Content = [Windows.Controls.StackPanel]::new()
+    [Windows.Automation.AutomationProperties]::SetIsOffscreenBehavior($box, 'Onscreen')
+    $marker = switch ($id) {
+        'pair' { 'actions' }
+        'prose' { 'user-query' }
+        'approval' { 'tool-approval' }
+        default { 'mat-mdc-dialog-container' }
+    }
+    [Windows.Automation.AutomationProperties]::SetAutomationId($box, $marker)
+    $name = switch ($id) {
+        'other' { 'Learn more' }
+        'approval' { 'Allow once' }
+        'open' { '取消生成' }
+        default { 'Stop task' }
+    }
+    if ($id -eq 'missing') {
+        [Windows.Automation.AutomationProperties]::SetName($box, '取消生成？')
+    } else {
+        $confirm = New-Action $name
+        $confirm.IsEnabled = $id -ne 'disabled'
+        $confirm.Add_Click({
+            [Windows.Automation.AutomationProperties]::SetHelpText($doc, 'clicked')
+            if ($id -ne 'stuck') { $doc.Content = $null }
+        }.GetNewClosure())
+        $null = $box.Content.Children.Add($confirm)
+    }
+    $null = $box.Content.Children.Add((New-Action 'Cancel'))
+    if ($id -eq 'after') {
+        $stop = New-Action 'Stop generating'
+        $stop.Add_Click({ $doc.Content = $box }.GetNewClosure())
+        $doc.Content = $stop
+    } else { $doc.Content = $box }
+}
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Score = 100
+foreach ($id in @('after', 'open', 'disabled', 'missing', 'stuck', 'other', 'pair', 'approval', 'blank', 'prose')) {
+    $cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $id))
+    $inspect = Invoke-H InspectDoc @($cand, $false, [IntPtr]::Zero)
+    $diag = Invoke-H CmdDiagnoseUia @($cand, $null, [IntPtr]::Zero)
+    $stop = Invoke-H CmdStopGen @($cand, 'abc123')
+    $out[$id] = @{ stop = $stop; clicked = $cand.Doc.Current.HelpText; buttons = $diag.modal_buttons
+        blocked = @($inspect.modal_blocked, $inspect.controls_summary.modal_blocked, $diag.modal_blocked) }
+}
+ConvertTo-Json -InputObject $out -Depth 6 -Compress
+"""
+        r = self._run_wpf_probe(content, probe)
+        for key, row in r.items():
+            with self.subTest(key=key):
+                blocked = key not in ('blank', 'prose', 'approval', 'after')
+                self.assertEqual(row['blocked'], [blocked] * 3, row)
+                self.assertEqual(row['clicked'], 'clicked' if key in ('after', 'open', 'pair', 'stuck') else '', row)
+                stop = row['stop']
+                self.assertIs(stop['stopped'], key in ('after', 'open', 'pair'), row)
+                if key in ('disabled', 'missing', 'stuck', 'other'):
+                    self.assertFalse(stop['ok'], row)
+                    self.assertTrue(stop['modal_blocked'], row)
+                    self.assertEqual(stop['error'], 'modal_blocked' if key == 'other' else 'cancel_confirm_pending')
+                    self.assertEqual(stop['modal_buttons'], row['buttons'])
+                else:
+                    self.assertTrue(stop['ok'], row)
+        self.assertEqual(r['open']['buttons'], ['取消生成', 'Cancel'])
+
+    def test_compiled_sidebar_expansion_restores_only_once(self):
+        content = self._WPF_DRAFT_PEERS_PS + r"""
+$doc = [Composer]::new()
+$button = [ActionButton]::new()
+$button.Tag = 'sidenav-toggle'
+$button.Content = 'Open sidebar'
+$button.Add_Click({
+    if ($button.Content -eq 'Open sidebar') { $button.Content = 'Close sidebar' }
+    else { $button.Content = 'Open sidebar' }
+})
+$doc.Content = $button
+$null = $panel.Children.Add($doc)
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Group))
+$cand.Score = 100
+$out.open = Invoke-H CmdOpenConv @($cand, 'missing01')
+$out.close = Invoke-H CmdCollapseSidebar @($cand)
+Start-Sleep -Milliseconds 150
+$out.again = Invoke-H CmdCollapseSidebar @($cand)
+ConvertTo-Json -InputObject $out -Compress
+"""
+        r = self._run_wpf_probe(content, probe)
+        self.assertEqual(r['open']['error'], 'conversation_not_found', r)
+        self.assertTrue(r['open']['sidebar_expanded'])
+        self.assertTrue(r['close']['collapsed'])
+        self.assertFalse(r['again']['collapsed'])
+
+    def test_compiled_send_preserves_concurrent_text_and_guarded_cleanup(self):
+        content = self._WPF_DRAFT_PEERS_PS + r"""
+$doc = [Composer]::new()
+$edit = [Draft]::new()
+$edit.Add_TextChanged({
+    if ($edit.Text -eq 'prompt') { $edit.Text = 'user draft' }
+})
+$doc.Content = $edit
+$null = $panel.Children.Add($doc)
+"""
+        probe = r"""
+$root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
+    [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Group))
+$cand.Score = 100
+$out.send = Invoke-H CmdSend @($cand, 'prompt', 'abc123')
+$edit = Invoke-H FindInputEdit @($cand.Doc)
+$null = Invoke-H NudgeInput @([IntPtr]::Zero, $cand.Doc, $edit, 'prompt', $true)
+$out.cleared = Invoke-H ClearUnsentPrompt @($cand.Doc, $edit, 'prompt', $true)
+$argsRead = [object[]]@($edit, 256, $null)
+$null = Invoke-H TryReadInputText $argsRead
+$out.draft = $argsRead[2].Trim()
+ConvertTo-Json -InputObject $out -Compress
+"""
+        r = self._run_wpf_probe(content, probe)
+        self.assertEqual(r['send']['error'], 'user_draft_present', r)
+        self.assertTrue(r['send']['concurrent_user_input'])
+        self.assertEqual(r['send']['input_draft_len'], len('user draft'))
+        self.assertFalse(r['cleared'])
+        self.assertEqual(r['draft'], 'user draft')
+
+    def test_disabled_mode_and_model_never_report_clicks(self):
+        content = self._WPF_DRAFT_PEERS_PS + r"""
+foreach ($name in @('Task', 'Neon')) {
+    $button = [ActionButton]::new()
+    $button.Tag = if ($name -eq 'Task') { 'gem-segmented-button-action' } else { 'model-picker' }
+    $button.Content = $name
+    $button.IsEnabled = $false
+    $null = $panel.Children.Add($button)
+}
+"""
+        probe = r"""
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Doc = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
+$cand.Url = 'https://gemini.google.com/app/abc123'
+$cand.Score = 100
+$out.mode = Invoke-H CmdSetMode @($cand, 'task')
+$out.model = Invoke-H CmdSetModel @($cand, 'carbon')
+ConvertTo-Json -InputObject $out -Compress
+"""
+        r = self._run_wpf_probe(content, probe)
+        for key in ('mode', 'model'):
+            self.assertEqual(r[key]['error'], key + '_select_failed', r)
+            self.assertIs(r[key]['clicked'], False, r)
+            self.assertFalse(uia._selection_may_have_changed(r[key]))
+
     def test_compiled_mode_and_model_timeouts_only_report_dispatched_clicks(self):
         content = self._WPF_DRAFT_PEERS_PS + r"""
 # Both actions are available, but neither updates the displayed selection.
@@ -1933,7 +2149,7 @@ ConvertTo-Json -InputObject $out -Compress
         for name in ('Mode', 'Model'):
             with self.subTest(name=name):
                 self.assertEqual(r['before' + name]['error'], 'uia_timeout', r)
-                self.assertNotIn('clicked', r['before' + name])
+                self.assertIs(r['before' + name].get('clicked'), False, r)
                 self.assertEqual(r['after' + name]['error'], 'uia_timeout', r)
                 self.assertIs(r['after' + name].get('clicked'), True, r)
 
@@ -2326,7 +2542,7 @@ $out.approval_chain = @(
 )
 $out.folder_parse = @(
     foreach ($raw in @(
-        '公司研究 E:\公司研究', 'My Project E:\Work\My Project', 'Share \\server\share\dir',
+        '示例项目 E:\示例项目', 'My Project E:\Work\My Project', 'Share \\server\share\dir',
         'E:\ E:\', '\\server\share \\server\share', '添加新文件夹'
     )) {
         $pArgs = [object[]]@($raw, $null, $null)
@@ -2335,10 +2551,10 @@ $out.folder_parse = @(
     }
 )
 $out.folder_match = @(
-    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究', 'e:\公司研究')),
-    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究\sub', 'e:\公司研究')),
-    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究', 'e:\公司研究\.gemini-bus\dock\dock_1')),
-    [bool](Invoke-H IsMountedPathMatch @('e:\公司研究2', 'e:\公司研究')),
+    [bool](Invoke-H IsMountedPathMatch @('e:\示例项目', 'e:\示例项目')),
+    [bool](Invoke-H IsMountedPathMatch @('e:\示例项目\sub', 'e:\示例项目')),
+    [bool](Invoke-H IsMountedPathMatch @('e:\示例项目', 'e:\示例项目\.gemini-bus\dock\dock_1')),
+    [bool](Invoke-H IsMountedPathMatch @('e:\示例项目2', 'e:\示例项目')),
     [bool](Invoke-H IsFolderChipClass @('folder-chip has-selection')),
     [bool](Invoke-H HasFolderChipSelection @('folder-chip has-selection')),
     [bool](Invoke-H HasFolderChipSelection @('folder-chip'))
@@ -2394,7 +2610,7 @@ ConvertTo-Json -InputObject $out -Depth 5 -Compress
         self.assertEqual(r['quill_blank'], [True, False, False])
         self.assertEqual(r['approval_chain'], [False, True, True, True])
         self.assertEqual(r['folder_parse'], [
-            [True, '公司研究', 'e:\\公司研究'],
+            [True, '示例项目', 'e:\\示例项目'],
             [True, 'My Project', 'e:\\work\\my project'],
             [True, 'Share', '\\\\server\\share\\dir'],
             [True, 'E:\\', 'e:\\'],
@@ -2695,6 +2911,7 @@ class TestDockIntegration(IsolatedBusTestCase):
         self.service = dock.GeminiDockService(db=self.database, driver=self.driver, cfg={})
         self.spawn = self.enterContext(mock.patch.object(uia, '_spawn_detached_win32', return_value=101))
         self.helper = self.enterContext(mock.patch.object(self.driver, '_run_helper', side_effect=self.desktop))
+        self.enterContext(mock.patch.object(self.driver, '_spawn_cloak_watchdog', return_value=True))
         self.running = True
         self.current = ''
         self.sent = False
@@ -3171,7 +3388,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
         with (
             mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
-            mock.patch.object(self.drv, '_spawn_cloak_watchdog'),
+            mock.patch.object(self.drv, '_spawn_cloak_watchdog', return_value=True),
             mock.patch.object(self.drv, '_run_helper', side_effect=fake_helper),
         ):
             with self.drv.temporary_primary_cloak() as outer:
@@ -3775,6 +3992,48 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             )
             self.assertEqual(read_lsp_message(reader2, timeout=1.0), {'jsonrpc': '2.0', 'id': 1, 'result': {}})
 
+    def test_helper_digest_and_exe_cache_recheck_inputs(self):
+        src = self.tmp / 'source.cs'
+        src.write_bytes(b'v1')
+        with (mock.patch.object(uia, 'HELPER_CS_FILES', (src,)),
+              mock.patch.object(win, 'load_helper_sources', wraps=win.load_helper_sources) as load):
+            first = uia._current_helper_digest()
+            self.assertEqual(first, uia._current_helper_digest())
+            self.assertEqual(load.call_count, 1)
+            with mock.patch.object(uia, '_assert_not_reparse_regular', side_effect=ValueError):
+                with self.assertRaises(ValueError):
+                    uia._current_helper_digest()
+            src.write_bytes(b'changed')
+            self.assertNotEqual(first, uia._current_helper_digest())
+            self.assertEqual(load.call_count, 2)
+
+        exe = self.state / 'cache.exe'
+        exe.write_bytes(b'v1')
+        sha = exe.with_suffix('.sha256')
+        recorded = hashlib.sha256(b'v1').hexdigest()
+        sha.write_text(recorded, encoding='ascii')
+        with (mock.patch.object(win, '_sha256_regular_file', wraps=win._sha256_regular_file) as digest,
+              mock.patch.object(win, '_helper_file_acl_ok', return_value=True) as acl):
+            for _ in range(2):
+                self.assertEqual(win.verify_helper_integrity_locked(exe, sha), (True, recorded))
+            self.assertEqual(acl.call_count, 4)
+            self.assertEqual(digest.call_count, 1)
+            before = exe.stat()
+            exe.write_bytes(b'v2')
+            os.utime(exe, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertFalse(win.verify_helper_integrity_locked(exe, sha)[0])
+            exe.write_bytes(b'v1')
+            self.assertTrue(win.verify_helper_integrity_locked(exe, sha)[0])
+            digest.reset_mock()
+            self.assertFalse(win.verify_helper_integrity_locked(exe, sha, expected_sha='0' * 64)[0])
+            self.assertEqual(digest.call_count, 1)
+            sha.write_text('0' * 64, encoding='ascii')
+            self.assertFalse(win.verify_helper_integrity_locked(exe, sha)[0])
+            self.assertEqual(digest.call_count, 2)
+            sha.write_text(recorded, encoding='ascii')
+            exe.write_bytes(b'changed')
+            self.assertFalse(win.verify_helper_integrity_locked(exe, sha)[0])
+
     def test_multifile_helper_hash_invalidation_and_reparse_rejection(self):
         # Stage 2: Multi-file C# partial compilation, combined (filename, content) SHA-256 invalidation,
         # and name-surrogate reparse rejection on source files and their parent directory.
@@ -4046,7 +4305,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         self.assertEqual([c.args[:2] for c in run.call_args_list], [('primary_cloak', 'begin'), ('primary_cloak', 'end')])
         self.assertFalse((self.state / 'primary_cloak.json').exists())
 
-        # 3. Transient BusBusy / OSError / missing exe marks watchdog_started=False + watchdog_error (never silent).
+        # 3. A failed watchdog must roll back before yielding to the caller.
         for label, setup_fn, expected_err in [
             ('bus_busy', lambda: mock.patch.object(uia, 'verify_helper_integrity_locked', side_effect=cfg.BusBusy('busy')), 'busy'),
             ('os_error', lambda: mock.patch.object(self.drv, '_spawn_cloak_watchdog', side_effect=OSError('av blocked')), 'av blocked'),
@@ -4055,13 +4314,38 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             with (
                 self.subTest(case=label),
                 mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
-                mock.patch.object(self.drv, '_run_helper', side_effect=[begin_ok, {'ok': True, 'restored': True}]),
+                mock.patch.object(self.drv, '_run_helper', side_effect=[begin_ok, {'ok': True, 'restored': True}]) as run,
                 setup_fn(),
             ):
                 with self.drv.temporary_primary_cloak() as res:
-                    self.assertTrue(res['ok'] and res['cloaked'], res)
+                    self.assertIs(res['ok'], False, res)
+                    self.assertIs(res['cloaked'], False)
                     self.assertIs(res['watchdog_started'], False)
+                    self.assertEqual(res['error'], 'watchdog_start_failed')
                     self.assertIn(expected_err, res['watchdog_error'])
+                    self.assertEqual(run.call_args.args[:2], ('primary_cloak', 'end'))
+                    self.assertFalse(self.drv.is_primary_cloaked)
+                    self.assertFalse((self.state / 'primary_cloak.json').exists())
+
+    def test_expired_watchdog_lock_rolls_back_before_yield(self):
+        def busy(**kwargs):
+            expired.return_value = True
+            raise cfg.BusBusy('lock timeout')
+
+        with (
+            mock.patch.object(uia, '_deadline_expired', return_value=False) as expired,
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, '_run_helper', side_effect=[
+                dict(ok=True, cloaked=True, hwnd=321), dict(ok=True, restored=True),
+            ]) as run,
+            mock.patch.object(self.drv, '_spawn_cloak_watchdog', side_effect=busy),
+            self.drv.temporary_primary_cloak(deadline=time.monotonic() + 5) as result,
+        ):
+            self.assertEqual(result, dict(ok=False, cloaked=False, error='timed_out',
+                                          watchdog_started=False, watchdog_error='lock timeout'))
+            self.assertEqual(run.call_args.args[:2], ('primary_cloak', 'end'))
+            self.assertFalse(self.drv.is_primary_cloaked)
+            self.assertFalse(self.drv._cloak_state_path().exists())
 
     def test_a4_04_win32_fallback_rejects_dwm_cloaked_prev_fg_alpha_neg_and_caches_dwmapi(self):
         # A4-04: DWM-cloaked prev_fg is rejected; rejected prev_tid is NOT attached; alpha < 0 fails can_anchor;

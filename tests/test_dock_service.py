@@ -188,6 +188,15 @@ class TestDockService(IsolatedBusTestCase):
             connect.assert_not_called()
             transaction.assert_not_called()
 
+    def test_reply_does_not_migrate_an_initialized_schema(self):
+        self.db.create_dock_task(dict(task_id='active', status='running'))
+        with mock.patch.object(self.db, '_migrate_dock_task_columns') as migrate:
+            saved, _ = self.db.commit_dock_reply(
+                'active', reply_text='reply', reply_source='result_file', summary='reply', finished_at=cfg_mod.utc_now(),
+            )
+            self.assertTrue(saved)
+            migrate.assert_not_called()
+
     def test_f15_reap_dead_and_stale_owners_but_keep_refreshed_task(self):
         old = '2000-01-01T00:00:00+00:00'
         now = cfg_mod.utc_now()
@@ -290,6 +299,10 @@ class TestDockService(IsolatedBusTestCase):
         task = self.db.get_dock_task(tid)
         self.assertEqual(task['status'], 'interrupted')
         self.assertTrue(task['finished_at'])
+        self.assertEqual(task['error_code'], 'interrupted_stopped')
+        self.assertTrue(self.svc.get_task_status(tid)['stop_confirmed'])
+        self.assertFalse(self.svc.cancel_task(tid)['cancelled'])
+        self.assertEqual(len(self.driver.stop_conv_calls), 1)
         self.assertNotIn(tid, self.svc._active_tasks)
         retry = self.svc.followup(task['session_id'], 'resume')
         self.assertEqual(retry['status'], 'completed', retry)
@@ -307,6 +320,7 @@ class TestDockService(IsolatedBusTestCase):
         for tid, status, created in (
             ('expired', 'completed', old), ('linked', 'interrupted', old),
             ('active', 'running', old), ('fresh', 'completed', cfg_mod.utc_now()),
+            ('pending', 'timed_out', old),
         ):
             folder = root / tid
             if folder != link:
@@ -314,6 +328,7 @@ class TestDockService(IsolatedBusTestCase):
                 (folder / 'prompt.md').write_bytes(b'prompt')
             self.db.create_dock_task({
                 'task_id': tid, 'status': status, 'created_at': created,
+                'finished_at': created if status in ('completed', 'interrupted') else '',
                 'prompt_path': str(folder / 'prompt.md'), 'result_path': str(folder / 'result.md'),
             })
         plan = self.db.prune(1, 0, dry_run=True)
@@ -325,7 +340,7 @@ class TestDockService(IsolatedBusTestCase):
         self.assertFalse((root / 'expired').exists())
         self.assertTrue(os.path.lexists(link))
         self.assertEqual(sentinel.read_bytes(), b'keep')
-        for tid in ('active', 'fresh'):
+        for tid in ('active', 'fresh', 'pending'):
             self.assertIsNotNone(self.db.get_dock_task(tid))
             self.assertTrue((root / tid / 'prompt.md').exists())
 
@@ -358,6 +373,56 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(result['approval_buttons'], ['Allow'])
         self.assertEqual(self.db.get_dock_session(result['session_id'])['conversation_id'], '')
 
+    def test_unconfirmed_post_submit_stops_hold_session_until_retry(self):
+        self.driver.on_fast_submit = None
+        other = dock_mod.GeminiDockService(db=self.enterContext(db_mod.BusDB(self.db.path)),
+                                          driver=self.driver, cfg=self.cfg)
+        for case, expected in (
+            ('timed_out', 'timed_out'), ('send_failed', 'failed'), ('file_error', 'failed'),
+            (RuntimeError('driver failure'), 'failed'), (TimeoutError('dispatch_lock_timeout'), 'timed_out'),
+            (KeyboardInterrupt(), 'interrupted'),
+        ):
+            with self.subTest(case=case), mock.patch.object(
+                self.driver, 'stop_conversation', return_value={'ok': False, 'error': 'stop_failed'},
+            ) as stop:
+                created = []
+                self.driver.on_fast_submit = None
+                if case in ('timed_out', 'send_failed'):
+                    self.driver.next_fast_submit_result = dict(
+                        ok=False, submitted=True, error=case, conversation_id='retryconv',
+                    )
+                elif case == 'file_error':
+                    self.driver.on_fast_submit = lambda rec: rec['result_path'].mkdir()
+                watch = (mock.patch.object(self.svc, '_wait_for_result', side_effect=case)
+                         if isinstance(case, BaseException) else nullcontext())
+                with watch:
+                    try:
+                        out = self.svc.run_task('submit', cwd=str(self.proj), on_task_created=created.append)
+                    except KeyboardInterrupt:
+                        self.assertIsInstance(case, KeyboardInterrupt)
+                    else:
+                        self.assertNotIsInstance(case, KeyboardInterrupt)
+                        self.assertEqual((out['status'], out['finished_at'], out['stop_confirmed']), (expected, '', False))
+                tid, = created
+                stop.assert_called_once()
+                self.db.update_dock_task(tid, owner_pid=0x7fffffff, heartbeat_at='2000-01-01T00:00:00+00:00')
+                other.db.reap_stale_dock_tasks()
+                row = other.get_task_status(tid)
+                self.assertEqual((row['status'], row['finished_at'], row['stop_confirmed']), (expected, '', False))
+                self.assertEqual(other.followup(row['session_id'], 'blocked')['error_code'], 'session_busy')
+                self.assertFalse(other.db.list_active_dock_tasks(include_unconfirmed_cancelled=False))
+                self.assertFalse(other.cancel_task(tid)['stop_confirmed'])
+                self.assertFalse(self.db.get_dock_task(tid)['finished_at'])
+            retry = other.cancel_task(tid)
+            self.assertEqual((retry['stop_confirmed'], retry['status']), (True, expected))
+            done = self.svc.get_task_status(tid)
+            self.assertTrue(done['finished_at'] and done['stop_confirmed'])
+            self.assertEqual(done['status'], expected)
+            self.assertEqual(done['error_code'], 'interrupted_stopped' if expected == 'interrupted' else row['error_code'])
+            self.assertFalse(self.svc.cancel_task(tid)['cancelled'])
+            self.assertFalse(self.svc._find_busy_session_task(row['session_id']))
+        self.assertEqual(len(self.driver.stop_conv_calls), 6)
+
     def test_cancel_retries_pending_database_stop(self):
         self.db.create_dock_session({'session_id': 'pending', 'conversation_id': 'target777'})
         self.db.create_dock_task({'task_id': 'retry', 'session_id': 'pending', 'status': 'running'})
@@ -375,7 +440,8 @@ class TestDockService(IsolatedBusTestCase):
         self.db.create_dock_task(dict(task_id='stopped', status='running'))
         entry = dict(task_id='stopped', conversation_id='conv123', submitted=True, cancel_event=threading.Event())
         self.svc._active_tasks['stopped'] = entry
-        self.svc._stop_once(entry)
+        self.assertTrue(self.svc._stop_once(entry))
+        self.assertTrue(self.svc._stop_once(entry))
         self.assertTrue(entry['stop_dispatched'])
         self.assertEqual(self.db.get_dock_task('stopped')['status'], 'running')
         self.assertTrue(self.svc.cancel_task('stopped')['stop_confirmed'])
@@ -580,8 +646,42 @@ class TestDockService(IsolatedBusTestCase):
         cloak.assert_called_once()
         self.assertFalse(self.driver.is_primary_cloaked)
 
+    def test_dock_info_distinguishes_minimized_modal_and_missing_input(self):
+        for state, warning in (
+            (dict(iconic=True, modal_blocked=True), 'window_minimized_may_suspend'),
+            (dict(modal_blocked=True, modal_buttons=['取消生成', '继续'], has_input=True), 'window_modal_or_unloaded'),
+            (dict(has_input=False), 'window_modal_or_unloaded'),
+            (dict(needs_login=True), ''), (dict(has_input=True), ''), (dict(alive=False), ''),
+        ):
+            with self.subTest(state=state), mock.patch.object(
+                self.driver, 'inspect_state', return_value={'alive': True, **state},
+            ):
+                info = self.svc.dock_info()
+                self.assertEqual(info.get('warnings', []), [warning] if warning else [])
+                self.assertEqual(info.get('modal_blocked'), state.get('modal_blocked'))
+                if state.get('modal_buttons'):
+                    self.assertEqual(info.get('modal_buttons'), state['modal_buttons'])
+        with (
+            mock.patch.object(
+                self.driver, 'inspect_state',
+                return_value={'alive': True, 'has_doc': True, 'has_input': False,
+                              'modal_blocked': True, 'modal_buttons': ['停止生成']},
+            ),
+            mock.patch.object(
+                self.driver, 'diagnose_uia',
+                return_value={'ok': True, 'alive': True, 'has_doc': True,
+                              'modal_blocked': True, 'modal_buttons': ['停止生成'], 'landmarks': {}},
+            ),
+        ):
+            diag = self.svc.diagnose_uia()
+            self.assertTrue(diag.get('modal_blocked'))
+            self.assertEqual(diag.get('modal_buttons'), ['停止生成'])
+            smoke = self.svc.smoke_check()
+            self.assertTrue(any('modal_blocked' in w for w in smoke['warnings']), smoke['warnings'])
+
     def test_early_uia_fallback_requires_two_fresh_stable_idle_polls(self):
         first = self.svc.run_task('first', cwd=str(self.proj))
+        self.assertNotIn('result_file_missing', first)
         self.driver.on_fast_submit = None
         self.svc._MOUNTED_HEALTH_CHECK_AFTER = self.svc._MOUNTED_HEALTH_RECHECK_INTERVAL = 0
         candidate = dict(ok=True, busy=False, has_response_actions=True, response_action_count=2, last_reply='result')
@@ -596,6 +696,25 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(visit.call_count, len(states))
         self.assertEqual((result['reply_text'], result['reply_source']), ('result', 'uia'))
         self.assertFalse(Path(result['result_path']).exists())
+        self.assertTrue(result['result_file_missing'])
+        self.assertTrue(self.svc.get_task_status(result['task_id'])['result_file_missing'])
+
+    def test_uia_result_file_flag_tracks_file_validity_without_replacing_reply(self):
+        path = self.proj / 'result.md'
+        self.db.create_dock_task(dict(task_id='uia', status='completed', cwd=str(self.proj),
+                                      reply_source='uia', reply_text='uia reply'))
+        self.assertTrue(self.svc.get_task_status('uia')['result_file_missing'])
+        self.db.update_dock_task('uia', result_path=str(path))
+        for data in (b'', b' \r\n', b'answer'):
+            path.write_bytes(data)
+            status = self.svc.get_task_status('uia')
+            self.assertEqual('result_file_missing' in status, not data.strip())
+            self.assertEqual(status['reply_text'], 'uia reply')
+        path.unlink()
+        path.mkdir()
+        self.assertTrue(self.svc.get_task_status('uia')['result_file_missing'])
+        self.db.update_dock_task('uia', reply_source='result_file')
+        self.assertNotIn('result_file_missing', self.svc.get_task_status('uia'))
 
     def test_f17_cancel_lock_timeout_allows_retry_before_finalizing(self):
         drv = FakeFastSubmitDriver()
@@ -964,6 +1083,56 @@ class TestDockService(IsolatedBusTestCase):
                 wait.assert_called_once()
             self.assertFalse(dock_mod._WORKER_START_LOCK.locked())
 
+    def test_worker_start_file_lock_covers_spawn_until_pid_publication(self):
+        script = self.app / 'gemini_bus' / 'run.py'
+        script.parent.mkdir()
+        script.touch()
+        start_lock = self.state / 'worker_start.lock'
+        lock = dock_mod.single_instance_lock
+        spawned, contended, ready = threading.Event(), threading.Event(), threading.Event()
+
+        @contextmanager
+        def observe(path, **kwargs):
+            try:
+                with lock(path, **kwargs):
+                    yield
+            except cfg_mod.BusBusy:
+                if path == start_lock:
+                    contended.set()
+                raise
+
+        def spawn(*args, **kwargs):
+            with lock(cfg_mod.LOCK_FILE, exclusive=True):  # Child can take worker.lock.
+                spawned.set()
+            return 101
+
+        def probe():
+            return (True, {'pid': 101}) if ready.is_set() else (False, {})
+
+        with (
+            mock.patch.object(dock_mod, '_WORKER_START_LOCK', mock.Mock()),
+            mock.patch.object(dock_mod, 'single_instance_lock', side_effect=observe) as claimed,
+            mock.patch.object(dock_mod, 'worker_is_alive', side_effect=probe),
+            mock.patch.object(dock_mod, 'discover_pythonw', return_value=Path(sys.executable)),
+            mock.patch.object(dock_mod, '_spawn_detached_win32', side_effect=spawn) as start,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            first = pool.submit(dock_mod.ensure_bus_worker_running, 3)
+            try:
+                self.assertTrue(spawned.wait(2))
+                second = pool.submit(dock_mod.ensure_bus_worker_running, 3)
+                self.assertTrue(contended.wait(2))
+            finally:
+                ready.set()
+            self.assertEqual(first.result(3), (True, ''))
+            self.assertEqual(second.result(3), (True, ''))
+            start.assert_called_once()
+            claimed.reset_mock()
+            self.assertEqual(dock_mod.ensure_bus_worker_running(), (True, ''))
+            claimed.assert_not_called()
+        with lock(start_lock, exclusive=True):
+            pass
+
     def test_worker_start_uses_task_budget_and_maps_interruption(self):
         clock = PollClock(self)
         svc = dock_mod.GeminiDockService(db=self.db, driver=self.driver)
@@ -979,6 +1148,35 @@ class TestDockService(IsolatedBusTestCase):
                 event.set()
                 self.assertTrue(start.call_args.kwargs['cancel_event'].is_set())
         self.assertFalse(self.driver.calls)
+
+    def test_worker_start_retries_after_abandoned_handoff_and_releases_on_cancel(self):
+        script = self.app / 'gemini_bus' / 'run.py'
+        script.parent.mkdir()
+        script.touch()
+        path = self.state / 'worker_start.lock'
+        cancel = threading.Event()
+        with (
+            mock.patch.object(dock_mod, 'worker_is_alive', return_value=(False, {})),
+            mock.patch.object(dock_mod, 'discover_pythonw', return_value=Path(sys.executable)),
+            mock.patch.object(dock_mod, '_spawn_detached_win32', side_effect=lambda *a, **kw: cancel.set()) as spawn,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            waiting = threading.Event()
+            wait = cancel.wait
+
+            def observe(seconds):
+                waiting.set()
+                return wait(seconds)
+
+            with mock.patch.object(cancel, 'wait', side_effect=observe):
+                with cfg_mod.single_instance_lock(path):
+                    result = pool.submit(dock_mod.ensure_bus_worker_running, 3, cancel_event=cancel)
+                    self.assertTrue(waiting.wait(2))
+                    spawn.assert_not_called()
+                self.assertEqual(result.result(3), (False, 'cancelled'))
+            spawn.assert_called_once()
+            with cfg_mod.single_instance_lock(path):
+                pass
 
     def test_f56_bus_worker_start_failure_paths(self):
         entry = self.app / 'gemini_bus/run.py'
@@ -1382,6 +1580,8 @@ class TestDockService(IsolatedBusTestCase):
             with mock.patch.object(dock_mod, '_read_result_file_checked', side_effect=error):
                 self.assertEqual(self.svc.get_task_status('pending')['status'], 'running')
         self.db.update_dock_task('pending', status='failed')
+        self.assertIs(self.svc.get_task_status('pending')['stop_confirmed'], False)
+        self.db.update_dock_task('pending', finished_at=cfg_mod.utc_now())
         self.assertIs(self.svc.get_task_status('pending')['stop_confirmed'], True)
 
     def test_independent_sessions_followup_inherits_cwd_after_sqlite_restart(self):
@@ -1592,6 +1792,7 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertTrue(result[status])
                 stored = self.svc.get_task_status(result['task_id'])
                 self.assertTrue(stored[status])
+                self.assertTrue(stored['finished_at'])
                 self.assertFalse(stored['ok'])
         self.driver.next_fast_submit_result = {
             'ok': False,

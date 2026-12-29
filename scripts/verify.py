@@ -4,8 +4,9 @@ Runs 4 checks in order and exits 0 only if all pass:
 1. Repository hygiene (UTF-8 LF no BOM on source/docs/YAML, CRLF no BOM on .cmd, zero ctypes.windll).
 2. Python bytecode compilation (py_compile) into %TEMP% (zero __pycache__ written to repo).
 3. 64-bit .NET Framework csc.exe /warnaserror+ build of all 3 C# UIA helper files into %TEMP%.
-4. Full unittest discovery (python -B -X utf8), failing on unexpected skips
-   unless GEMINI_VERIFY_ALLOW_SKIPS=1 (which permits ONLY 'No interactive input desktop' skips).
+4. Full unittest discovery (python -B -X utf8), rejecting expected failures and skips.
+   GEMINI_VERIFY_ALLOW_SKIPS=1 permits up to GEMINI_VERIFY_MAX_SKIPS (default 12)
+   skips for 'No interactive input desktop' only.
 """
 from __future__ import annotations
 
@@ -58,7 +59,7 @@ def _iter_hygiene_files() -> list[Path]:
 
 
 def _iter_python_files() -> list[Path]:
-    files: list[Path] = []
+    files = sorted(path for path in REPO_ROOT.glob('*.py') if path.is_file())
     for subdir in ('gemini_bus', 'tests', 'scripts'):
         base = REPO_ROOT / subdir
         if not base.is_dir():
@@ -70,28 +71,66 @@ def _iter_python_files() -> list[Path]:
 
 
 def _has_ctypes_windll_ast(tree: ast.AST) -> list[int]:
-    lines: list[int] = []
+    lines: set[int] = set()
+    aliases = {name: f'builtins.{name}' for name in ('getattr', 'vars', '__import__')}
+
+    def windll_module(name: str) -> bool:
+        return name == 'ctypes.windll' or name.startswith('ctypes.windll.')
+
+    # Collect imports first because ast.walk visits nodes in breadth-first order.
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == 'windll':
-            lines.append(node.lineno)
-        elif isinstance(node, ast.Import):
-            if any(alias.name == 'ctypes.windll' for alias in node.names):
-                lines.append(node.lineno)
-        elif isinstance(node, ast.ImportFrom) and node.module == 'ctypes':
-            if any(alias.name in ('windll', '*') for alias in node.names):
-                lines.append(node.lineno)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if windll_module(alias.name):
+                    lines.add(node.lineno)
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if windll_module(node.module):
+                lines.add(node.lineno)
+            for alias in node.names:
+                if node.module == 'ctypes' and alias.name in ('windll', '*'):
+                    lines.add(node.lineno)
+                if node.module in ('builtins', 'operator', 'importlib'):
+                    aliases[alias.asname or alias.name] = f'{node.module}.{alias.name}'
+
+    def qualified(expr: ast.expr) -> str:
+        if isinstance(expr, ast.Name):
+            return aliases.get(expr.id, expr.id)
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            return f'{qualified(expr.value)}.{expr.attr}'
+        return ''
+
+    def namespace(expr: ast.expr) -> bool:
+        return (isinstance(expr, ast.Attribute) and expr.attr == '__dict__'
+                or isinstance(expr, ast.Call) and qualified(expr.func) == 'builtins.vars')
+
+    def windll_key(expr: ast.expr) -> bool:
+        return isinstance(expr, ast.Constant) and expr.value == 'windll'
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr == 'windll' or qualified(node) == 'ctypes.__dict__':
+                lines.add(node.lineno)
+        elif isinstance(node, ast.Subscript) and namespace(node.value) and windll_key(node.slice):
+            lines.add(node.lineno)
         elif isinstance(node, ast.Call):
-            func = node.func
-            if not (
-                isinstance(func, ast.Name) and func.id == 'getattr'
-                or isinstance(func, ast.Attribute) and func.attr == 'getattr'
-                and isinstance(func.value, ast.Name) and func.value.id == 'builtins'
-            ):
-                continue
-            names = node.args[1:2] + [kw.value for kw in node.keywords if kw.arg == 'name']
-            if any(isinstance(arg, ast.Constant) and arg.value == 'windll' for arg in names):
-                lines.append(node.lineno)
-    return sorted(set(lines))
+            func = qualified(node.func)
+            if func in ('builtins.__import__', 'importlib.import_module'):
+                names = node.args[:1] + [kw.value for kw in node.keywords if kw.arg == 'name']
+                if any(isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                       and windll_module(arg.value) for arg in names):
+                    lines.add(node.lineno)
+            elif func == 'builtins.getattr':
+                names = node.args[1:2] + [kw.value for kw in node.keywords if kw.arg == 'name']
+                if any(map(windll_key, names)):
+                    lines.add(node.lineno)
+            elif func == 'operator.attrgetter' and any(map(windll_key, node.args)):
+                lines.add(node.lineno)
+            elif (isinstance(node.func, ast.Attribute) and node.func.attr == 'get'
+                  and namespace(node.func.value) and node.args and windll_key(node.args[0])):
+                lines.add(node.lineno)
+    return sorted(lines)
 
 
 def step_hygiene() -> list[str]:
@@ -121,8 +160,9 @@ def step_hygiene() -> list[str]:
         if _LOCAL_USER_PATH_RE.search(text):
             errors.append(f'{rel}: forbidden local user path literal')
 
-        if path.suffix.lower() == '.py' and rel_parts[0] in ('gemini_bus', 'tests', 'scripts'):
-            if path.relative_to(REPO_ROOT).parts[0] == 'gemini_bus' and _WINDLL_RE.search(text):
+        source = len(rel_parts) == 1 or rel_parts[0] == 'gemini_bus'
+        if path.suffix.lower() == '.py' and (source or rel_parts[0] in ('tests', 'scripts')):
+            if source and _WINDLL_RE.search(text):
                 errors.append(f'{rel}: forbidden ctypes.windll reference')
             try:
                 tree = ast.parse(text, filename=rel)
@@ -215,6 +255,7 @@ def step_csc_compile() -> list[str]:
 
 
 _ALLOWED_HEADLESS_SKIP_REASON = 'No interactive input desktop'
+_DEFAULT_MAX_HEADLESS_SKIPS = 12
 _UNITTEST_TIMEOUT = 600
 _UNITTEST_RUNNER = """
 import json
@@ -227,6 +268,7 @@ result = unittest.TextTestRunner(verbosity=2).run(suite)
 Path(sys.argv[1]).write_text(json.dumps({
     'ran': result.testsRun,
     'skipped': len(result.skipped),
+    'expected_failures': len(result.expectedFailures),
     'skip_reasons': [reason for _, reason in result.skipped],
     'was_successful': result.wasSuccessful(),
 }), encoding='utf-8')
@@ -271,8 +313,11 @@ def step_unittest() -> int:
         try:
             result = json.loads(summary.read_text(encoding='utf-8'))
             ran, skipped = result['ran'], result['skipped']
+            expected_failures = result.get('expected_failures', 0)
             skip_reasons = result['skip_reasons']
             successful = result['was_successful']
+            if type(expected_failures) is not int or expected_failures < 0:
+                raise ValueError('invalid expected_failures count')
             if (type(ran) is not int or type(skipped) is not int or skipped < 0
                     or not isinstance(skip_reasons, list) or len(skip_reasons) != skipped):
                 raise ValueError('inconsistent test or skip counts')
@@ -280,23 +325,34 @@ def step_unittest() -> int:
             print(f'FAIL [unittest]: missing or invalid result summary ({exc})', file=sys.stderr)
             return rc or 1
 
-    print(f'[4/4] unittest summary: ran={ran}, skipped={skipped}', flush=True)
+    print(f'[4/4] unittest summary: ran={ran}, skipped={skipped}, expected_failures={expected_failures}', flush=True)
     if report := os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(report, 'a', encoding='utf-8', newline='\n') as stream:
             print(f'- Tests run: **{ran}**. Skips: **{skipped}**, including '
                   f'**{skip_reasons.count(_ALLOWED_HEADLESS_SKIP_REASON)}** GUI/HWND skips.', file=stream)
+            if expected_failures:
+                print(f'- Forbidden expected failures: **{expected_failures}**.', file=stream)
+    if expected_failures:
+        print(f'FAIL [unittest]: {expected_failures} expectedFailure test(s) are forbidden; '
+              'fix the tests and remove @expectedFailure', file=sys.stderr)
+        return 1
     if rc != 0 or successful is not True:
         return rc or 1
     if ran <= 0:
         print('FAIL [unittest]: 0 tests ran (test discovery failure)', file=sys.stderr)
         return 1
-    if skipped > 0:
-        if os.environ.get('GEMINI_VERIFY_ALLOW_SKIPS') != '1':
-            print(
-                f'FAIL [unittest]: {skipped} unexpected skipped test(s) '
-                '(set GEMINI_VERIFY_ALLOW_SKIPS=1 only for headless Session 0 runs)',
-                file=sys.stderr,
-            )
+    if os.environ.get('GEMINI_VERIFY_ALLOW_SKIPS') == '1':
+        raw_cap = os.environ.get('GEMINI_VERIFY_MAX_SKIPS')
+        try:
+            max_skips = int(raw_cap or _DEFAULT_MAX_HEADLESS_SKIPS)
+            if max_skips < 0:
+                raise ValueError
+        except ValueError:
+            print(f'FAIL [unittest]: invalid GEMINI_VERIFY_MAX_SKIPS={raw_cap!r} '
+                  '(expected a non-negative integer)', file=sys.stderr)
+            return 1
+        if skipped > max_skips:
+            print(f'FAIL [unittest]: {skipped} skipped test(s) exceed allowed cap ({max_skips})', file=sys.stderr)
             return 1
         unexpected = [r for r in skip_reasons if r != _ALLOWED_HEADLESS_SKIP_REASON]
         if unexpected:
@@ -307,6 +363,13 @@ def step_unittest() -> int:
                 file=sys.stderr,
             )
             return 1
+    elif skipped > 0:
+        print(
+            f'FAIL [unittest]: {skipped} unexpected skipped test(s) '
+            '(set GEMINI_VERIFY_ALLOW_SKIPS=1 only for headless Session 0 runs)',
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

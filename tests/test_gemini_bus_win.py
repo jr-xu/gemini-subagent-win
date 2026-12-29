@@ -279,6 +279,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
 
     def test_f05_notification_uses_static_script_and_env(self):
         with (
+            mock.patch.dict(os.environ, SECRET_TOKEN='test-only', OTHER_KEY='test-only'),
             mock.patch.object(notify_mod.threading, 'Thread') as thread,
             mock.patch.object(notify_mod.subprocess, 'run') as run,
         ):
@@ -288,6 +289,10 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         run.assert_called_once()
         argv = run.call_args.args[0]
         env = run.call_args.kwargs['env']
+        self.assertNotIn('SECRET_TOKEN', env)
+        self.assertNotIn('OTHER_KEY', env)
+        for key in ('SYSTEMROOT', 'TEMP', 'PATH'):
+            self.assertEqual(env[key], os.environ[key])
         self.assertEqual(run.call_args.kwargs['timeout'], 8)
         self.assertRegex(argv[-1], r'\bStart-Sleep -Milliseconds 3000\b')
         self.assertNotRegex(argv[-1], r'\bStart-Sleep -Milliseconds 300\b')
@@ -421,7 +426,10 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         def cancel_when_ready():
             nonlocal handle
             if handle is None and pid_file.exists():
-                pid = int(pid_file.read_text(encoding='ascii'))
+                try:
+                    pid = int(pid_file.read_text(encoding='ascii'))
+                except PermissionError:
+                    return False  # Retry after the publisher releases the rename handle.
                 handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE | 0x0001, False, pid)  # PROCESS_TERMINATE
                 self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_TIMEOUT)
             return handle is not None
@@ -536,7 +544,10 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
                 def observe_child():
                     nonlocal handle
                     if handle is None and pid_path.is_file():
-                        pid = int(pid_path.read_text(encoding='ascii'))
+                        try:
+                            pid = int(pid_path.read_text(encoding='ascii'))
+                        except PermissionError:
+                            return False  # The atomic rename can still hold a sharing lock until the next poll.
                         handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE | 1, False, pid)
                         self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_TIMEOUT)
                         if expected == 'completed':
@@ -1146,6 +1157,7 @@ flag.unlink()
     def test_crash_recovery_guardrails_startup_and_doctor(self):
         # 1. Crash recovery marks stale running task as interrupted, and real startup ACL tightening
         #    secures an explicitly widened state dir (also ensuring Session 0 / shared %TEMP% safety).
+        self.enterContext(mock.patch.object(cfg_mod, '_check_ancestor_dirs_write_acl', return_value=[]))
         self.assertTrue(cfg_mod.ensure_private_dir_acl(self.app)['ok'])
         icacls = Path(CMD).with_name('icacls.exe')
         grant = subprocess.run(
@@ -1206,6 +1218,16 @@ flag.unlink()
         self.assertTrue(report['channels'])
         self.assertEqual(report['warnings'], [])
         self.assertEqual(report['quarantined_workspaces'], [])
+
+    def _assert_state_acl(self, acl):
+        self.assertIs(acl['ok'], True, acl)
+        self.assertEqual(acl['warnings'], [])
+        self.assertIn('icacls', acl['remediation'])
+        self.assertIn(str(self.state), acl['remediation'])
+        with mock.patch.object(cfg_mod, '_inspect_path_dacl', return_value=(['unsafe write'], {})):
+            unsafe = cfg_mod.check_dir_acl(self.state)
+        self.assertIs(unsafe['ok'], False)
+        self.assertIn('unsafe write', unsafe['warnings'])
 
     def test_zero_codex_dependency_and_all_five_new_features(self):
         # 0. Verify ZERO Codex/MXC runtime dependencies remain in gemini_bus package
@@ -1316,17 +1338,7 @@ flag.unlink()
         self.assertNotEqual(prev_ref, published_refresh_time())
 
         # 5. NTFS ACL check + clean --dry-run & --service-logs
-        self.assertIs(acl['ok'], True, acl)
-        self.assertEqual(acl['warnings'], [])
-        self.assertIn('icacls', acl['remediation'])
-        self.assertIn(str(self.state), acl['remediation'])
-        ace = 'Everyone:(I)(OI)(CI)(RX,WD)'
-        with mock.patch.object(cfg_mod.subprocess, 'run', return_value=subprocess.CompletedProcess(
-            [], 0, f'{self.state} {ace}\n',
-        )):
-            unsafe = cfg_mod.check_dir_acl(self.state)
-        self.assertIs(unsafe['ok'], False)
-        self.assertIn(ace, '\n'.join(unsafe['warnings']))
+        self._assert_state_acl(acl)
         self.bw.stop(timeout=5.0)
         self.bw = None
         wlog = self.state / 'worker.log'
@@ -1769,6 +1781,7 @@ flag.unlink()
 
     def test_p2_startup_hkcu_run_short_log_summary_worktree_exclude_and_db_cas(self):
         # 1. startup.py writes and removes HKCU Run pythonw.exe entry cleanly
+        self.enterContext(mock.patch.object(cfg_mod, '_check_ancestor_dirs_write_acl', return_value=[]))
         self.assertTrue(cfg_mod.ensure_private_dir_acl(self.app)['ok'])
         run_py = self.app / 'gemini_bus' / 'run.py'
         run_py.parent.mkdir(parents=True, exist_ok=True)

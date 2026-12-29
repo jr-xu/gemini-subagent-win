@@ -49,6 +49,8 @@ def _find_csc() -> tuple[Path | None, Path | None]:
 
 
 _COMPILE_LOCK = threading.Lock()
+_EXE_HASH_LOCK = threading.Lock()
+_EXE_HASH_CACHE: tuple[tuple, int, str] | None = None
 
 
 def _assert_not_reparse_regular(path: Path) -> os.stat_result | None:
@@ -88,7 +90,25 @@ def _helper_file_acl_ok(path: Path) -> bool:
     return isinstance(res, dict) and res.get('ok') is True
 
 
+def _helper_change_time(path: Path, st: os.stat_result) -> int:
+    # Windows st_ctime can be the creation time. An equal-size rewrite can restore mtime.
+    if os.name != 'nt':
+        return st.st_ctime_ns
+    import msvcrt
+
+    with path.open('rb') as f:
+        if not os.path.samestat(st, os.fstat(f.fileno())):
+            raise ValueError(f'Helper file changed while opening: {path}')
+        handle = msvcrt.get_osfhandle(f.fileno())
+        # FILE_BASIC_INFO contains four LARGE_INTEGER timestamps followed by attributes and padding.
+        info = (ctypes.c_int64 * 5)()
+        if _win_dll('kernel32').GetFileInformationByHandleEx(handle, 0, info, ctypes.sizeof(info)):
+            return info[3]
+    return 0
+
+
 def _verify_helper_integrity(exe_path: Path, sha_path: Path, expected_sha: str = '') -> tuple[bool, str]:
+    global _EXE_HASH_CACHE
     exe_stat = _assert_not_reparse_regular(exe_path)
     sha_stat = _assert_not_reparse_regular(sha_path)
     if exe_stat is None or sha_stat is None:
@@ -97,9 +117,19 @@ def _verify_helper_integrity(exe_path: Path, sha_path: Path, expected_sha: str =
         return False, ''
     try:
         recorded = retry_fs(read_small_file, sha_path, limit=4096).decode('utf-8').strip().lower()
-        if not re.fullmatch(r'[0-9a-f]{64}', recorded) or (expected_sha and recorded != expected_sha.lower()):
+        if not re.fullmatch(r'[0-9a-f]{64}', recorded):
             return False, ''
-        actual = retry_fs(_sha256_regular_file, exe_path)
+        key = (os.path.abspath(exe_path), exe_stat.st_dev, exe_stat.st_ino, exe_stat.st_size,
+               exe_stat.st_mtime_ns, exe_stat.st_ctime_ns)
+        expected_matches = not expected_sha or recorded == expected_sha.lower()
+        with _EXE_HASH_LOCK:
+            changed = retry_fs(_helper_change_time, exe_path, exe_stat)
+            if changed and expected_matches and _EXE_HASH_CACHE == (key, changed, recorded):
+                return True, recorded
+            actual = retry_fs(_sha256_regular_file, exe_path)
+            _EXE_HASH_CACHE = (key, changed, actual) if changed and actual == recorded else None
+        if not expected_matches:
+            return False, ''
     except OSError:
         return False, ''
     except ValueError:

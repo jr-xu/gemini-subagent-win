@@ -1231,20 +1231,23 @@ class _DockTerminated(BaseException):
     pass
 
 
+_READ_ONLY_DOCK_ACTIONS = frozenset({'info', 'status', 'diagnose-uia', 'sessions', 'task-status', 'wait'})
+
+
 def cmd_dock(args) -> int:
     action = args.dock_action
     as_json = bool(getattr(args, 'json', False))
-    if action in ('run', 'followup'):
-        try:
-            args.prompt = _resolve_dock_prompt(args)
-        except ValueError as exc:
-            return _emit_dock_error(as_json, 'invalid_dock_options', 'Dock 参数无效', exc)
 
     def terminate(signum, frame):
         raise _DockTerminated(signum)
 
     previous = {}
     try:
+        if action in ('run', 'followup'):
+            try:
+                args.prompt = _resolve_dock_prompt(args)
+            except ValueError as exc:
+                return _emit_dock_error(as_json, 'invalid_dock_options', 'Dock 参数无效', exc)
         if threading.current_thread() is threading.main_thread():
             for name in ('SIGTERM', 'SIGBREAK'):
                 sig = getattr(signal, name, None)
@@ -1254,11 +1257,12 @@ def cmd_dock(args) -> int:
         try:
             return _run_dock_action(svc, args, action, as_json)
         finally:
-            with suppress(Exception):
-                svc.emergency_uncloak()
+            if action not in _READ_ONLY_DOCK_ACTIONS and (action != 'smoke' or getattr(args, 'test_cloak', False)):
+                with suppress(Exception):
+                    svc.emergency_uncloak()
             with suppress(sqlite3.Error):
                 svc.db.close()
-    except _DockTerminated:
+    except (_DockTerminated, KeyboardInterrupt):
         return 130
     except sqlite3.Error as exc:
         return _emit_dock_error(as_json, 'db_error', 'SQLite 错误', exc)
@@ -1305,6 +1309,10 @@ def _dock_status(res: dict, as_json: bool) -> int:
             print(f"  conversation_id : {res.get('conversation_id')}")
         if res.get('borrow_in_progress'):
             print('  提示：Gemini 窗口正被其他任务借用，请待借用结束后再检查登录态。')
+        elif not res.get('iconic') and (
+            res.get('modal_blocked') or 'window_modal_or_unloaded' in (res.get('warnings') or ())
+        ):
+            print('  提示：Gemini 窗口可能被模态对话框阻塞，或输入框尚未加载。请处理弹窗或等待加载完成。')
         elif _dock_window_unavailable(res):
             print('  提示：Gemini 窗口当前处于最小化或加载中，暂未读取登录态，请展开窗口后再检查。')
         if res.get('needs_login'):
@@ -1493,6 +1501,17 @@ def _is_dock_task_terminal(res: dict) -> bool:
     return status != 'cancelled' or bool(res.get('stop_confirmed'))
 
 
+def _dock_snapshot_final(res: dict) -> bool:
+    if not _is_dock_task_terminal(res):
+        return False
+    status = res.get('status')
+    if status in ('needs_approval', 'timed_out'):
+        return False
+    if status == 'interrupted':
+        return bool(res.get('stop_confirmed')) and res.get('error_code') not in ('owner_exited', 'stale_lease_expired')
+    return True
+
+
 def _compact_dock_status(res: dict) -> dict:
     out = dict(res)
     if 'reply_text' in out:
@@ -1518,7 +1537,7 @@ def _dock_wait(svc, args, as_json: bool) -> int:
         ready_ids: list[str] = []
         pending_ids: list[str] = []
         for tid in task_ids:
-            if tid in snapshots and _is_dock_task_terminal(snapshots[tid]):
+            if tid in snapshots and _dock_snapshot_final(snapshots[tid]):
                 ready_ids.append(tid)
                 continue
             status = svc.get_task_status(tid)
@@ -1561,6 +1580,7 @@ def _dock_wait(svc, args, as_json: bool) -> int:
                 f"  {item.get('task_id') or '-'}  status={item.get('status') or 'not_found'}  "
                 f"ok={bool(item.get('ok'))}  reply_chars={item.get('reply_chars', 0)}  "
                 f"result={item.get('result_path') or '-'}"
+                + ('  result_file_missing=True' if item.get('result_file_missing') else '')
             )
     return 0 if ok else 1
 

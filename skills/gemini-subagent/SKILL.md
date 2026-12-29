@@ -44,8 +44,12 @@ reply fallback if Gemini replies only in chat).
      `result.md` files into host context just to paste them into Stage N+1.
      Pass Stage N's `result_path` (`<cwd>\.gemini-bus\dock\<task_id>\result.md`)
      directly in Stage N+1's short prompt so `gemini.app` reads it via native
-     `view_file`. Instruct the final synthesis task to write both the full
-     report on disk and a compact `<8 KB` digest for the host to read.
+     `view_file`. Checkpoint each stage's `task_id`, `session_id`, and
+     `result_path` so you can reconcile after an interruption and resume
+     without rerunning completed stages.
+   - **Synthesis**: Pass at most 2–3 verified reports (≤ 35 KB total).
+     Tell Gemini to use only those reports, skip re-reading the repo, and
+     write one `result.md` with an inline digest block (< 8 KB).
    - **No pre-reading & tight local spot-checks**: Before dispatch, collect
      only lightweight file lists/line counts and boundaries — do not pre-read
      large source files in the host. After read-only reviews, locally
@@ -76,12 +80,14 @@ reply fallback if Gemini replies only in chat).
      `result_path`.
    - **Wait at zero host token cost**: Run a background shell command
      `<install-dir>\gemini-bus.cmd dock wait <task_id...> [--any] [--timeout 900] --json`
-     and wait passively for its exit notification (zero LLM polling turns;
-     automatically reconciles `result.md`, catches `needs_approval`/`timed_out`
-     and UIA fallbacks, and returns compact metadata without `reply_text`; use
-     `--any` for streaming handoff into Stage N+1). For manual status checks or
-     batch reconciliation via MCP, always pass `include_reply: false` to
-     `gemini_task_status` unless you explicitly need the full `reply_text`.
+     and wait for its exit notification. It reconciles `result.md` and
+     returns compact metadata without `reply_text`. Use `--any` to act on
+     each terminal task as it arrives. The default waits for all tasks.
+   - **Approval**: `needs_approval` is terminal for `dock wait`. A single-task
+     or `--any` wait exits immediately with `ok: false`. Ask the user to open
+     `conversation_url` and click `允许`. Never bypass approval. Gemini resumes
+     the same task. Reconcile `result.md` with
+     `gemini_task_status(task_id, include_reply=false)` or a new `dock wait`.
 5. **Parallel dispatch, prompting & isolation**:
    - **Never fan out on an unmounted folder**: Check `mounted_folders` via
      `gemini_dock_info` first. If `<cwd>` is missing, send **one** task first
@@ -134,17 +140,23 @@ reply fallback if Gemini replies only in chat).
 Call `gemini_dock_info` on the first call in a session or after any error:
 - Verify `ok: true`, `default_model: "neon"`, `bus_worker_alive`,
   `mounted_folders`, `has_doc`, `has_input`, `iconic`, and `active_task_ids`.
-- `needs_login: true` / `needs_approval: true` → stop and ask the user to sign
-  in or resolve the pending approval card before submitting.
+- `needs_login: true` → ask the user to sign in before submitting.
 - `busy: true` → wait until idle (or confirm Gemini Desktop is backgrounded)
   before dispatching a batch; abort remaining sibling submissions on `dock_busy`.
-- `iconic: true` and `has_input: false` → driver attempts stealth wake and
-  fails fast (~15s) with `startup_timeout` if Chromium stays suspended; ask the
-  user to restore the minimized window once.
-- `<cwd>` missing from `mounted_folders` → send ONE task first and wait ~45–60s
-  before the first `gemini_task_status` / `dock wait` check so the approval
-  probe lands on `needs_approval`. After the user clicks `允许`, Gemini resumes
-  that same task and `gemini_task_status` / `dock wait` reconciles its `result.md`.
+- Keep Gemini Desktop **unminimized in the background** behind other windows
+  during long or parallel runs. With `iconic: true, has_input: false`,
+  minimizing may have suspended Chromium, causing `startup_timeout` or stalled
+  watchers. Ask the user to restore the window.
+- With `iconic: false, has_input: false`, inspect `controls_summary` and `url`.
+  A blocking modal such as a pending cancel/stop confirmation may hide the
+  WebView DOM. Ask the user to dismiss it before retrying.
+- If `<cwd>` is missing from `mounted_folders`, submit just one task first.
+- On `needs_approval: true`, pause submissions. The `needs_approval` status
+  is terminal for that task. A single-task `dock wait` exits immediately
+  with `ok: false`. Ask the user to open
+  `conversation_url` and click `允许` (never bypass). The same task resumes.
+  Re-check with `gemini_task_status(task_id, include_reply=false)` or start
+  a new `dock wait` to reconcile `result.md`.
 
 ## Step 2: Invoke MCP Tools & Zero-Token Wait
 
@@ -194,7 +206,8 @@ Call `gemini_dock_info` on the first call in a session or after any error:
 
 | Status / `error_code` | Action |
 |---|---|
-| `needs_login` / `needs_approval` | Ask user to sign in or open `conversation_url` and click `允许` once; never bypass. After approval, `gemini_task_status` / `dock wait` auto-reconciles `result.md`. |
+| `needs_login` | Ask the user to sign in. |
+| `needs_approval` | Terminal for `dock wait`. Single-task or `--any` waits exit immediately with `ok: false`. Ask the user to open `conversation_url` and click `允许` (never bypass). The same task resumes. Reconcile `result.md` via `gemini_task_status(task_id, include_reply=false)` or a new `dock wait`. |
 | `window_blocked_by_approval` / `user_draft_present` | Ask user to resolve the pending approval at `blocked_url` or clear/send their unsent composer draft; never overwrite drafts. |
 | `dock_busy` | Foreground or target conversation is busy; stop dispatching remaining batch tracks and wait until idle. |
 | `startup_timeout` | Check `gemini_dock_info` (`iconic`, `has_input`, `url`, `controls_summary`): ask user to restore a minimized/suspended window or switch back to `/app`. |
@@ -205,7 +218,13 @@ Call `gemini_dock_info` on the first call in a session or after any error:
 | `worker_not_running` / `config_error` | Ask user to run `<install-dir>\一键启用.cmd` (`gemini-bus.cmd start`) or repair `<install-dir>\state\config.json`. |
 | `invalid_cwd` / `invalid_result_file` / `result_too_large` | Fix non-absolute/disallowed `cwd`, or inspect `<result_path>` (must be a regular non-symlink file <= 2 MiB). |
 
-3. **Verify & report**: For code or file edits, inspect `git status` /
+3. **Validate before handoff**: Even for `status: "completed"`, inspect
+   `reply_source`, `result_file_missing`, and `reply_chars`. If the file is
+   missing or `reply_source: "uia"`, inspect `reply_text` for short chat-only
+   failures or workspace bridge errors such as “device unreachable” or
+   “设备不可达”. Verify the requested artifact exists and contains the expected
+   work before accepting it or passing its path downstream.
+4. **Verify & report**: For code or file edits, inspect `git status` /
    `git diff` and run host tests independently before signing off. For read-only
    reviews, spot-check only P0/P1 and disputed findings locally. Always return a
    concise summary alongside `session_id` and `conversation_url`.

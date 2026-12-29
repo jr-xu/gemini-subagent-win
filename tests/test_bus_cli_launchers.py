@@ -527,12 +527,25 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                 mock.patch.object(cli, '_build_dock_service', return_value=svc),
                 mock.patch.object(cli, '_run_dock_action', side_effect=interrupt),
             ):
-                self.assertEqual(cli.cmd_dock(mock.Mock(dock_action='status')), 130)
+                self.assertEqual(cli.cmd_dock(mock.Mock(dock_action='cancel')), 130)
                 self.assertEqual(svc.mock_calls, [
                     mock.call.unwound(), mock.call.emergency_uncloak(), mock.call.db.close(),
                 ])
                 for key, handler in previous.items():
                     self.assertIs(signal.getsignal(key), handler)
+
+    def test_dock_keyboard_interrupt_closes_db_and_only_uncloaks_for_mutating_actions(self):
+        for action in ('info', 'status', 'diagnose-uia', 'sessions', 'task-status', 'wait', 'smoke', 'cancel', 'run'):
+            svc = mock.Mock()
+            args = mock.Mock(dock_action=action, test_cloak=False, prompt='run', prompt_file=None)
+            with (
+                self.subTest(action=action),
+                mock.patch.object(cli, '_build_dock_service', return_value=svc),
+                mock.patch.object(cli, '_run_dock_action', side_effect=KeyboardInterrupt),
+            ):
+                self.assertEqual(cli.cmd_dock(args), 130)
+                self.assertEqual(svc.emergency_uncloak.call_count, int(action in ('cancel', 'run')))
+                svc.db.close.assert_called_once_with()
 
     def test_dock_off_main_thread_skips_signal_registration(self):
         with (
@@ -1355,6 +1368,14 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         self.assertIn('祖先', err)
         self.assertNotIn('worker.log', out)
 
+    def test_dock_status_modal_and_unloaded_do_not_suggest_minimization(self):
+        for state in (dict(modal_blocked=True), dict(warnings=['window_modal_or_unloaded'])):
+            with self.subTest(state=state), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli._dock_status(dict(alive=True, has_doc=False, **state), False), 0)
+                self.assertIn('对话框', out.getvalue())
+                self.assertIn('输入框', out.getvalue())
+                self.assertNotIn('最小化', out.getvalue())
+
     def test_dock_status_borrow_hint_takes_priority(self):
         svc = mock.Mock()
         svc.dock_info.return_value = dict(alive=True, iconic=True, has_doc=False, borrow_in_progress=True)
@@ -1586,11 +1607,19 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
 
     def test_verify_windll_ast_indirect_access(self):
         for source in (
-            'from ctypes import *', 'c = ctypes; c.windll', "getattr(ctypes, 'windll')",
+            'from ctypes import *', 'from ctypes import windll', 'import ctypes.windll',
+            'c = ctypes; c.windll', "getattr(ctypes, 'windll')",
             "builtins.getattr(c, 'windll', None)", "getattr(c, name='windll')",
+            "from builtins import getattr as ga\nga(c, 'windll')",
+            "import ctypes as ct\nct.__dict__",
+            "ctypes.__dict__['windll']", "ctypes.__dict__.get('windll')",
+            "vars(ctypes)['windll']", "vars(ctypes).get('windll')",
+            "from operator import attrgetter as ag\nag('windll')",
+            "__import__('ctypes.windll')",
+            "import importlib as il\nil.import_module('ctypes.windll')",
         ):
             with self.subTest(source=source):
-                self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse(source)), [1])
+                self.assertTrue(verify_mod._has_ctypes_windll_ast(ast.parse(source)), source)
         for source in ('ctypes.WinDLL', 'ct.WinDLL', "getattr(ctypes, 'WinDLL')", "obj.getattr(c, 'windll')"):
             self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse(source)), [], source)
 
@@ -1620,16 +1649,30 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         run_gate(stricter)
         limits = base['docs']['line_limits']
         path = next(iter(limits))
+        base_dag = base['code']['dag']
+        dag_mod = 'gemini_bus.dock'
         for section, field, value in (
             ('baseline', 'file', 'other.json'),
             ('docs', 'line_limits', {}), ('docs', 'line_limits', {**limits, path: limits[path] + 1}),
             ('docs', 'line_limits', {**limits, path: 0}),
             ('docs', 'check_links', False), ('docs', 'check_local_paths', False),
             ('disk', 'check_git_garbage', False), ('main_gate', 'enabled', 1),
+            ('main_gate', 'require_checklist', False), ('main_gate', 'protected_files_require_tty', False),
+            ('main_gate', 'allow_agent_ack', False), ('main_gate', 'allow_agent_ack', 1),
+            ('main_gate', 'ack_env_var', ''), ('main_gate', 'ack_env_var', 'OTHER_ACK'),
+            ('main_gate', 'branches', []),
             ('disk', 'build_limit_mb', 0), ('disk', 'max_tracked_file_kb', base['disk']['max_tracked_file_kb'] + 0.5),
-            ('code', 'forbidden_tokens', []), ('disk', 'pycache_roots', []),
+            ('code', 'forbidden_tokens', []), ('code', 'source_roots', []),
+            ('code', 'extra_reference_roots', ['tests']),
+            ('disk', 'pycache_roots', []), ('disk', 'ephemeral_root_dirs', []),
+            ('disk', 'allowed_build_entries', [*base['disk']['allowed_build_entries'], 'extra']),
             ('main_gate', 'protected_files', []), ('docs', 'path_scan_extra', []),
             ('code', 'skip_dirs', ['extra']), ('docs', 'skip_dirs', ['extra']), ('docs', 'allowed_md', ['extra.md']),
+            ('code', 'dag', {k: v for k, v in base_dag.items() if k != dag_mod}),
+            ('code', 'dag', {**base_dag, dag_mod: [*base_dag[dag_mod], 'gemini_bus.cli']}),
+            ('code', 'dag', {**base_dag, dag_mod: base_dag[dag_mod][:-1]}),
+            ('code', 'dag', {**base_dag, 'gemini_bus.new_module': ['gemini_bus.config']}),
+            ('code', 'dag', 'not-a-dict'),
         ):
             with self.subTest(section=section, field=field, value=value):
                 current = copy.deepcopy(base)
@@ -1748,9 +1791,64 @@ class Windows(unittest.TestCase):
         ci_text = (REPO_ROOT / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
         self.assertIn('::warning::Headless Session 0 desktop detected', ci_text)
         self.assertIn('$env:GITHUB_STEP_SUMMARY', ci_text)
+        self.assertIn("$env:GEMINI_VERIFY_MAX_SKIPS = '12'", ci_text)
+
+    def test_verify_skip_cap_expected_failures_and_root_py_checks(self):
+        # Root-level *.py files are included in compile & hygiene AST/windll checks.
+        root = self.tmp / 'root_py_repo'
+        root.mkdir()
+        root_py = root / 'top_script.py'
+        root_py.write_bytes(b'import ctypes\nx = ctypes.windll\n')
+        with mock.patch.object(verify_mod, 'REPO_ROOT', root), contextlib.redirect_stdout(io.StringIO()):
+            self.assertIn(root_py, verify_mod._iter_python_files())
+            errs = verify_mod.step_hygiene()
+        self.assertTrue(any('top_script.py' in e and 'windll' in e for e in errs), errs)
+
+        def run_mocked_unittest(summary_obj, *, env=None):
+            def child(argv, **kwargs):
+                Path(argv[-1]).write_text(json.dumps(summary_obj), encoding='utf-8')
+                return mock.Mock(_handle=None, **{'wait.return_value': 0})
+
+            patch_env = {'GEMINI_VERIFY_ALLOW_SKIPS': '1', 'GITHUB_STEP_SUMMARY': ''}
+            if env:
+                patch_env.update(env)
+            with (
+                mock.patch.object(subprocess, 'Popen', side_effect=child),
+                mock.patch.dict(os.environ, patch_env, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                if env and 'GEMINI_VERIFY_MAX_SKIPS' not in env:
+                    os.environ.pop('GEMINI_VERIFY_MAX_SKIPS', None)
+                return verify_mod.step_unittest(), err.getvalue()
+
+        # GEMINI_VERIFY_MAX_SKIPS boundary (12 allowed, 13 rejected, custom 0, invalid).
+        ok_12 = {'ran': 20, 'skipped': 12, 'expected_failures': 0,
+                 'skip_reasons': ['No interactive input desktop'] * 12, 'was_successful': True}
+        self.assertEqual(run_mocked_unittest(ok_12, env={})[0], 0)
+        bad_13 = {**ok_12, 'skipped': 13, 'skip_reasons': ['No interactive input desktop'] * 13}
+        rc, err = run_mocked_unittest(bad_13, env={})
+        self.assertEqual(rc, 1)
+        self.assertIn('exceed allowed cap (12)', err)
+        rc, err = run_mocked_unittest(ok_12, env={'GEMINI_VERIFY_MAX_SKIPS': '0'})
+        self.assertEqual(rc, 1)
+        self.assertIn('exceed allowed cap (0)', err)
+        rc, err = run_mocked_unittest(ok_12, env={'GEMINI_VERIFY_MAX_SKIPS': '-1'})
+        self.assertEqual(rc, 1)
+        self.assertIn('invalid GEMINI_VERIFY_MAX_SKIPS', err)
+        rc, err = run_mocked_unittest(ok_12, env={'GEMINI_VERIFY_MAX_SKIPS': 'abc'})
+        self.assertEqual(rc, 1)
+        self.assertIn('invalid GEMINI_VERIFY_MAX_SKIPS', err)
+
+        # expectedFailures rejected even when was_successful=True.
+        xfail = {'ran': 5, 'skipped': 0, 'expected_failures': 1, 'skip_reasons': [], 'was_successful': True}
+        rc, err = run_mocked_unittest(xfail, env={})
+        self.assertEqual(rc, 1)
+        self.assertIn('expectedFailure', err)
 
     def test_verify_rejects_missing_inconsistent_or_failed_result(self):
         for result in (None, {'ran': 1, 'skipped': 1, 'skip_reasons': [], 'was_successful': True},
+                       {'ran': 1, 'skipped': 0, 'expected_failures': -1, 'skip_reasons': [], 'was_successful': True},
                        {'ran': 1, 'skipped': 0, 'skip_reasons': [], 'was_successful': False}):
             def child(argv, **kwargs):
                 if result is not None:
@@ -2033,6 +2131,33 @@ class Windows(unittest.TestCase):
             verify_mod._has_ctypes_windll_ast(ast.parse('import ctypes as ct\nx = ct.WinDLL("kernel32", use_last_error=True)\n')),
             [],
         )
+
+    def test_dock_wait_repolls_reconcilable_siblings_only_while_pending(self):
+        cases = [
+            dict(status='needs_approval'), dict(status='timed_out'),
+            dict(status='interrupted', stop_confirmed=False),
+            dict(status='interrupted', error_code='owner_exited', stop_confirmed=True),
+            dict(status='interrupted', error_code='stale_lease_expired', stop_confirmed=True),
+        ]
+        for state in cases:
+            early = dict(found=True, ok=False, task_id='early', **state)
+            late = dict(found=True, ok=True, task_id='late', status='running')
+            ready = dict(early, status='completed', ok=True, reply_source='result_file')
+            uia = dict(late, status='completed', reply_source='uia', result_file_missing=True, reply_text='ok')
+            svc = mock.Mock()
+            with self.subTest(state=state), mock.patch.object(cli, '_build_dock_service', return_value=svc):
+                svc.get_task_status.side_effect = [early, late, ready, uia]
+                rc, out, _ = self._cli('dock', 'wait', 'early', 'late', '--interval', '0.01', '--json')
+                self.assertEqual(rc, 0)
+                data = json.loads(out)
+                self.assertEqual(data['completed_count'], 2)
+                self.assertTrue(data['tasks'][1]['result_file_missing'])
+                self.assertNotIn('reply_text', data['tasks'][1])
+                svc.get_task_status.side_effect = [early]
+                rc, out, _ = self._cli('dock', 'wait', 'early', '--json')
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(out)['ready_task_ids'], ['early'])
+                svc.emergency_uncloak.assert_not_called()
 
     def test_dock_wait_all_any_reconcile_and_errors(self):
         class FakeDockSvc:

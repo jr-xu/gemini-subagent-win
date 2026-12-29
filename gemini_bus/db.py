@@ -16,6 +16,7 @@ from .config import (
 )
 
 TERMINAL_STATUSES = frozenset({'completed', 'failed', 'timed_out', 'cancelled', 'interrupted', 'rejected'})
+DOCK_STOP_STATUSES = ('cancelled', 'timed_out', 'failed', 'interrupted')
 DOCK_TERMINAL_STATUSES = frozenset({
     'completed', 'failed', 'timed_out', 'cancelled', 'interrupted', 'needs_login', 'needs_approval',
 })
@@ -518,14 +519,15 @@ class BusDB:
                             conn.execute('DELETE FROM tasks WHERE id = ?', (r['id'],))
                         removed.append(dict(r))
                 marks = ','.join('?' for _ in DOCK_TERMINAL_STATUSES)
+                stop_marks = ','.join('?' for _ in DOCK_STOP_STATUSES)
                 dock_rows = conn.execute(
                     f"""SELECT task_id, status, created_at, prompt_path, result_path FROM dock_tasks
-                        WHERE status IN ({marks}) AND NOT (status = 'cancelled' AND finished_at = '')
+                        WHERE status IN ({marks}) AND NOT (status IN ({stop_marks}) AND finished_at = '')
                           AND created_at < ?
                           AND task_id NOT IN (
                               SELECT task_id FROM dock_tasks ORDER BY created_at DESC LIMIT ?
                           )""",
-                    (*DOCK_TERMINAL_STATUSES, cutoff, retention_min),
+                    (*DOCK_TERMINAL_STATUSES, *DOCK_STOP_STATUSES, cutoff, retention_min),
                 ).fetchall()
                 handoff_dirs: list[str] = []
                 seen: set[str] = set()
@@ -663,7 +665,8 @@ class BusDB:
         with self.lock:
             conn = self._ensure_conn()
             cur = conn.execute(
-                "UPDATE dock_tasks SET heartbeat_at = ? WHERE task_id = ? AND status IN ('queued', 'running')",
+                """UPDATE dock_tasks SET heartbeat_at = ? WHERE task_id = ?
+                   AND (status IN ('queued', 'running') OR (status = 'cancelled' AND finished_at = ''))""",
                 (timestamp or utc_now(), task_id),
             )
             return cur.rowcount == 1
@@ -682,11 +685,14 @@ class BusDB:
         stale = []
         for row in rows:
             pid = row['owner_pid']
-            if isinstance(pid, int) and pid > 0 and not (
+            has_owner = isinstance(pid, int) and pid > 0
+            if has_owner and not (
                 is_pid_alive(pid) if is_pid_alive is not None else _is_pid_alive_win32(pid, row['owner_token'])
             ):
                 code = 'owner_exited'
                 message = f'Dock 任务所属进程 {pid} 已退出，任务中断。'
+            elif has_owner and row['status'] == 'cancelled':
+                continue
             elif stale_seconds is not None and stale_seconds > 0:
                 try:
                     ref_dt = dt.datetime.fromisoformat(row['heartbeat_at'] or row['created_at'])
@@ -721,6 +727,20 @@ class BusDB:
                     if updated:
                         reaped.append(dict(updated))
         return reaped
+
+    def confirm_dock_stop(self, task_id: str) -> bool:
+        """Confirm a pending stop without overwriting a concurrent reply or a reaper's timestamp."""
+        with self.lock:
+            conn = self._ensure_conn()
+            return conn.execute(
+                """UPDATE dock_tasks SET finished_at = COALESCE(NULLIF(finished_at, ''), ?),
+                          error_code = CASE WHEN status = 'interrupted' THEN 'interrupted_stopped' ELSE error_code END
+                   WHERE task_id = ? AND (
+                       (status IN ('cancelled', 'timed_out', 'failed') AND finished_at = '')
+                       OR (status = 'interrupted' AND (error_code != 'interrupted_stopped' OR finished_at = ''))
+                   )""",
+                (utc_now(), task_id),
+            ).rowcount == 1
 
     def update_dock_task(
         self,
@@ -797,10 +817,8 @@ class BusDB:
         model: str = '',
         reconcile: bool = False,
     ) -> tuple[bool, int | None]:
-        with self.lock:
-            conn = self._ensure_conn()
+        def commit(conn: sqlite3.Connection) -> tuple[bool, int | None]:
             with self._tx(conn):
-                self._migrate_dock_task_columns(conn)
                 task = conn.execute(
                     """UPDATE dock_tasks SET status='completed', reply_source=?, reply_text=?, summary=?,
                               finished_at=?, error_code='', error_message='', mode='task', model=COALESCE(NULLIF(?, ''), model)
@@ -819,6 +837,17 @@ class BusDB:
                     (finished_at, task['session_id']),
                 ).fetchone()
                 return True, session['turns'] if session else None
+
+        with self.lock:
+            conn = self._ensure_conn()
+            try:
+                return commit(conn)
+            except sqlite3.OperationalError as exc:
+                # A schema change on an open connection can invalidate the cached initialization.
+                if getattr(exc, 'sqlite_errorcode', None) != sqlite3.SQLITE_ERROR or self._is_schema_ready_locked(conn):
+                    raise
+                self._init_schema()
+                return commit(conn)
 
     def list_active_dock_tasks(
         self,
@@ -839,7 +868,9 @@ class BusDB:
             status_clauses.append(f't.status IN ({marks})')
             params.extend(statuses)
         if include_unconfirmed_cancelled:
-            status_clauses.append("(t.status = 'cancelled' AND t.finished_at = '')")
+            marks = ','.join('?' for _ in DOCK_STOP_STATUSES)
+            status_clauses.append(f"(t.status IN ({marks}) AND t.finished_at = '')")
+            params.extend(DOCK_STOP_STATUSES)
         clauses = ['(' + ' OR '.join(status_clauses) + ')']
         matches = []
         if session_id:

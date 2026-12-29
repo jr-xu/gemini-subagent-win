@@ -119,7 +119,7 @@ class BusWorker:
         self._channels: list[Path] = []
         self._synced_channels: set[str] = set()
         self._pending_bad: dict[str, tuple[int, int, float]] = {}
-        # Path key -> (mtime_ns, retry_at, attempts, rejected_emitted).
+        # Path key -> (mtime_ns, retry_at, attempts, rejection emitted or cancel handled).
         self._unconsumable: dict[str, tuple[int, float, int, bool]] = {}
         self._pending_bad_grace: float = 1.2
         self._cfg_signature: tuple[int, int, int, int] | None = None
@@ -897,7 +897,9 @@ class BusWorker:
                     return False
                 mtime = path.lstat().st_mtime_ns
                 blocked = self._unconsumable.get(key)
-                if blocked and blocked[0] == mtime and blocked[3]:
+                if blocked and blocked[0] != mtime:
+                    self._unconsumable.pop(key)
+                elif blocked and blocked[3]:
                     return consume(True)
                 raw = read_small_file(path, MAX_REQUEST_BYTES)
             code = 'invalid_json'
@@ -940,7 +942,9 @@ class BusWorker:
         if not isinstance(action, str) or action not in ('run', 'cancel'):
             return consume(self._write_rejection(channel, path.stem, 'invalid_parameters', 'action 仅支持 run 或 cancel'))
         if action == 'cancel':
-            return consume(self._handle_cancel(channel, req, path))
+            self._handle_cancel(channel, req, path)
+            # A locked request must only retry removal, even for a successful cancel.
+            return consume(True)
 
         queued, rejected_emitted = self._queue_request(channel, path, req)
         consumed = consume(rejected_emitted)
@@ -1367,6 +1371,8 @@ class BusWorker:
                         error_message=cancel_reason if res['status'] == 'cancelled' else '',
                     )
 
+            with self._lock:
+                self._active.pop(tid, None)
             try:
                 db_updated = self._update_task_terminal(tid, **terminal_fields)
             except Exception as db_exc:
@@ -1540,11 +1546,13 @@ class BusWorker:
         if self._reload_channels(force=False):
             did_work = True
         seen: set[str] = set()
+        failed_inboxes = set()
         with self._lock:
             channels = list(self._channels)
         for ch in channels:
             in_dir = ch / 'in'
             if not (_is_real_dir(ch) and _is_real_dir(in_dir)):
+                failed_inboxes.add(str(in_dir).casefold())
                 continue
             entries = []
             try:
@@ -1553,20 +1561,21 @@ class BusWorker:
                         continue
                     try:
                         st = p.lstat()
+                    except FileNotFoundError:
+                        continue
                     except OSError:
+                        seen.add(str(p).casefold())
                         continue
                     if not is_name_surrogate_reparse(st) and stat.S_ISDIR(st.st_mode):
                         continue
                     p_key = str(p).casefold()
                     seen.add(p_key)
                     blocked = self._unconsumable.get(p_key)
-                    if blocked is not None:
-                        if blocked[0] != st.st_mtime_ns:
-                            self._unconsumable.pop(p_key)
-                        elif time.monotonic() < blocked[1]:
-                            continue
+                    if blocked is not None and blocked[0] == st.st_mtime_ns and time.monotonic() < blocked[1]:
+                        continue
                     entries.append((st.st_mtime_ns, p))
             except OSError:
+                failed_inboxes.add(str(in_dir).casefold())
                 continue
             for mtime, p in sorted(entries, key=lambda entry: entry[0]):
                 if self.is_stopping():
@@ -1581,10 +1590,10 @@ class BusWorker:
                     self._record_error(p.name, type(exc).__name__, str(exc)[:300], channel=ch)
                     self._mark_unconsumable(str(p).casefold(), mtime)
         if not self.is_stopping():
-            for key in self._pending_bad.keys() - seen:
-                self._pending_bad.pop(key)
-            for key in self._unconsumable.keys() - seen:
-                self._unconsumable.pop(key)
+            for pending in (self._pending_bad, self._unconsumable):
+                for key in pending.keys() - seen:
+                    if os.path.dirname(key) not in failed_inboxes:
+                        pending.pop(key)
             with self._lock:
                 check_pending = self._has_pending_hint or time.monotonic() - self._last_pending_check >= 5.0
                 check_orphans = bool(self._orphan_running_ids) or check_pending

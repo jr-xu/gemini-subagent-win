@@ -20,6 +20,8 @@ partial class GeminiDockUiaHelper {
     static extern void SetLastError(uint dwErrCode);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder path, ref int size);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetProcessTimes(IntPtr hProcess,
         out System.Runtime.InteropServices.ComTypes.FILETIME lpCreationTime,
@@ -685,7 +687,7 @@ partial class GeminiDockUiaHelper {
         int err;
         if (!TryGetExStyle(candidate, out style, out err)) return false;
         int alpha = GetWindowAlpha(candidate);
-        if (alpha < 0 || (!wasTopmost && (style & WS_EX_TOPMOST) != 0) || (style & WS_EX_TOOLWINDOW) != 0
+        if (alpha < 0 || (((style & WS_EX_TOPMOST) != 0) != wasTopmost) || (style & WS_EX_TOOLWINDOW) != 0
                 || IsPrimaryWindowCurrentlyCloaked(style, alpha)) return false;
         RECT rect;
         if (!GetWindowRect(candidate, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return false;
@@ -1087,7 +1089,12 @@ partial class GeminiDockUiaHelper {
         while (!string.IsNullOrEmpty(cur)) {
             string trimmed = cur.TrimEnd('\\', '/');
             if (trimmed.Length <= 2 || string.Equals(trimmed, root, StringComparison.OrdinalIgnoreCase)) break;
-            if (IsNameSurrogateReparse(trimmed)) return true;
+            // Reading directory attributes does not require listing its parent.
+            try {
+                var attrs = File.GetAttributes(trimmed);
+                if ((attrs & FileAttributes.Directory) == 0
+                        || ((attrs & FileAttributes.ReparsePoint) != 0 && IsNameSurrogateReparse(trimmed))) return true;
+            } catch { return true; }
             string parent;
             try { parent = Path.GetDirectoryName(trimmed); }
             catch { return true; }
@@ -1365,6 +1372,41 @@ partial class GeminiDockUiaHelper {
         finally { CloseHandle(handle); }
     }
 
+    static string ProcessCreationToken(IntPtr handle) {
+        System.Runtime.InteropServices.ComTypes.FILETIME creation, exitTime, kernel, user;
+        if (!GetProcessTimes(handle, out creation, out exitTime, out kernel, out user)) return "";
+        return string.Format("filetime:{0:x8}{1:x8}", unchecked((uint)creation.dwHighDateTime), unchecked((uint)creation.dwLowDateTime));
+    }
+
+    static bool IsVerifiedSavedGeminiPid(uint pid, Dictionary<uint, string> savedPidTokens,
+            IntPtr cloakHwnd, uint windowPid, bool validWindow) {
+        if (pid == 0) return false;
+        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
+        bool canWait = handle != IntPtr.Zero;
+        if (!canWait) {
+            if (Marshal.GetLastWin32Error() != ERROR_ACCESS_DENIED) return false;
+            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (handle == IntPtr.Zero)
+                return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED && validWindow && pid == windowPid
+                    && GetWindowPid(cloakHwnd) == pid && IsPrimaryWindowClassAndTitle(cloakHwnd);
+        }
+        try {
+            uint exitCode;
+            if (canWait ? WaitForSingleObject(handle, 0) != WAIT_TIMEOUT
+                        : !GetExitCodeProcess(handle, out exitCode) || exitCode != STILL_ACTIVE) return false;
+            string saved;
+            if (savedPidTokens != null && savedPidTokens.TryGetValue(pid, out saved) && saved != null
+                    && saved.StartsWith("filetime:", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(saved, ProcessCreationToken(handle), StringComparison.OrdinalIgnoreCase)) return false;
+            int size = 32768;
+            var image = new StringBuilder(size);
+            return QueryFullProcessImageNameW(handle, 0, image, ref size)
+                && string.Equals(Path.GetFileName(image.ToString()), "Gemini.exe", StringComparison.OrdinalIgnoreCase);
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+
     static bool TryGetProcessToken(uint pid, out string token) {
         token = "";
         if (pid == 0) return false;
@@ -1384,9 +1426,7 @@ partial class GeminiDockUiaHelper {
                 if (!GetExitCodeProcess(handle, out exitCode)) return true;
                 if (exitCode != STILL_ACTIVE) return false;
             }
-            System.Runtime.InteropServices.ComTypes.FILETIME creation, exitTime, kernel, user;
-            if (!GetProcessTimes(handle, out creation, out exitTime, out kernel, out user)) return true;
-            token = string.Format("filetime:{0:x8}{1:x8}", unchecked((uint)creation.dwHighDateTime), unchecked((uint)creation.dwLowDateTime));
+            token = ProcessCreationToken(handle);
             return true;
         } finally {
             CloseHandle(handle);
@@ -1491,11 +1531,15 @@ partial class GeminiDockUiaHelper {
                     if (pid > 0 && (savedPids.Count == 0 || savedPids.Contains((uint)pid))) livePids.Add((uint)pid);
                 }
             } else {
-                // A window handle may be recycled. Only trust a PID recorded by the owner.
-                bool validWindow = hwnd > 0 && IsWindow(new IntPtr(hwnd));
-                uint windowPid = validWindow ? GetWindowPid(new IntPtr(hwnd)) : 0;
+                // Both the window handle and a saved PID can be recycled during the lease.
+                var cloakHwnd = new IntPtr(hwnd);
+                bool validWindow = hwnd > 0 && IsWindow(cloakHwnd);
+                uint windowPid = validWindow ? GetWindowPid(cloakHwnd) : 0;
+                var savedPidTokens = new Dictionary<uint, string>();
+                var tokens = state.TryGetValue("pid_tokens", out saved) ? saved as Dictionary<string, object> : null;
                 foreach (uint pid in savedPids) {
-                    if (pid == windowPid || IsLivePid(pid)) livePids.Add(pid);
+                    savedPidTokens[pid] = GetStringField(tokens, pid.ToString());
+                    if (IsVerifiedSavedGeminiPid(pid, savedPidTokens, cloakHwnd, windowPid, validWindow)) livePids.Add(pid);
                 }
                 if (savedPids.Count == 0 || (livePids.Count == 0 && validWindow)) return primary;
             }
