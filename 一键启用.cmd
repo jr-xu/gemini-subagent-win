@@ -17,7 +17,7 @@ goto :strip_bs
 :strip_done
 set "GEMINI_BUS_ATTACH_DIR=%TARGET%"
 pushd "%SCRIPT_DIR%" || goto :failed
-call "%SCRIPT_DIR%gemini-bus.cmd" attach --from-env
+call .\gemini-bus.cmd attach --from-env
 set "RC=%errorlevel%"
 popd
 set "GEMINI_BUS_ATTACH_DIR="
@@ -27,14 +27,14 @@ goto :attach_loop
 
 :enable
 pushd "%SCRIPT_DIR%" || goto :failed
-call "%SCRIPT_DIR%gemini-bus.cmd" install-startup
+call .\gemini-bus.cmd install-startup
 set "RC=%errorlevel%"
 if not "%RC%"=="0" goto :enable_failed
-call "%SCRIPT_DIR%gemini-bus.cmd" start
+call .\gemini-bus.cmd start
 set "RC=%errorlevel%"
 if not "%RC%"=="0" goto :enable_failed
 echo.
-call "%SCRIPT_DIR%gemini-bus.cmd" doctor
+call .\gemini-bus.cmd doctor
 set "RC=%errorlevel%"
 if not "%RC%"=="0" goto :enable_failed
 popd
