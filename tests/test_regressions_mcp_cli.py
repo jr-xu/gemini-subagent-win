@@ -252,11 +252,13 @@ class TestMCP(MCPCase):
             'task_id': None, 'cancel_dispatched': False, 'cancelled_by_notification': False,
         }
         server._inflight[mcp._req_key(2)] = pre_entry
+        status = server._register_request(3, 'gemini_task_status', 'jsonl', threaded=True)
         res_pre = server._cancel_server_tasks(None)
         self.assertTrue(res_pre['cancelled'])
         self.assertEqual(res_pre['status'], 'cancelling')
         self.assertEqual(res_pre['cancelled_inflight_requests'], 1)
         self.assertTrue(pre_entry['cancel_event'].is_set())
+        self.assertFalse(status['cancel_event'].is_set())
 
     def test_shutdown_cleanup_uses_public_has_active_tasks(self):
         server = mcp.MCPServer(service=self.service)
@@ -408,7 +410,8 @@ class TestMCP(MCPCase):
 
     def test_invalid_blocking_requests_and_notifications_never_spawn_workers(self):
         invalid = []
-        for tool in ('gemini_run_task', 'gemini_followup', 'gemini_dock_info', 'gemini_cancel_task'):
+        tools = ('gemini_run_task', 'gemini_followup', 'gemini_dock_info', 'gemini_cancel_task', 'gemini_task_status')
+        for tool in tools:
             notification = call(1, tool)
             del notification['id']
             invalid.extend([notification, call(None, tool), call(True, tool), call([], tool),
@@ -422,7 +425,7 @@ class TestMCP(MCPCase):
         spawn.assert_not_called()
         self.assertFalse(server._inflight)
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual([msg['error']['code'] for msg in replies[:-1]], [-32600] * 16)
+        self.assertEqual([msg['error']['code'] for msg in replies[:-1]], [-32600] * (4 * len(tools)))
         self.assertEqual(replies[-1], dict(jsonrpc='2.0', id=1, result={}))
 
     def test_unconfirmed_cancel_logs_warning_and_resets_for_retry(self):

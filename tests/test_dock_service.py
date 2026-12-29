@@ -244,6 +244,25 @@ class TestDockService(IsolatedBusTestCase):
         self.assertTrue(row['finished_at'])
         self.assertEqual(self.driver.stop_conv_calls, ['conv123'])
 
+    def test_repeat_cancel_excludes_confirmed_task_while_runner_exits(self):
+        self.db.create_dock_task(dict(task_id='first', status='running'))
+        self.svc._active_tasks['first'] = dict(
+            task_id='first', submitted=True, conversation_id='conv123', cancel_event=threading.Event(),
+        )
+        first = self.svc.cancel_task('first')
+        self.assertTrue(first['cancelled'] and first['stop_confirmed'])
+        self.assertEqual(first['status'], 'cancelling')
+        self.assertTrue(self.db.get_dock_task('first')['finished_at'])
+        repeat = self.svc.cancel_task('first')
+        self.assertEqual((repeat['cancelled'], repeat['status'], repeat['stop_confirmed']), (False, 'cancelled', True))
+
+        self.db.create_dock_task(dict(task_id='next', status='queued'))
+        self.svc._active_tasks['next'] = dict(task_id='next', status='queued', cancel_event=threading.Event())
+        batch = self.svc.cancel_task('')
+        self.assertEqual((batch['cancelled'], batch['task_id']), (True, 'next'))
+        self.assertNotIn('task_ids', batch)
+        self.assertEqual(self.driver.stop_conv_calls, ['conv123'])
+
     def test_watcher_stop_confirms_cancellation_written_during_driver_call(self):
         self.db.create_dock_task(dict(task_id='stopping', status='running'))
         other = self.enterContext(db_mod.BusDB(self.db.path))
@@ -962,8 +981,9 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual((follow['status'], follow['turns'], follow['model']), ('running', 1, 'carbon'))
         self.assertEqual(follow['conversation_id'], first['conversation_id'])
         watcher = self.svc._watchers[follow['task_id']]
-        self.assertTrue(self.svc.cancel_task(follow['task_id'])['stop_confirmed'])
+        cancelled = self.svc.cancel_task(follow['task_id'])
         self.assertFalse(watcher.is_alive())
+        self.assertEqual((cancelled['stop_confirmed'], cancelled['status']), (True, 'cancelled'))
         self.assertEqual(self.driver.stop_conv_calls, [first['conversation_id']])
         status = self.svc.get_task_status(follow['task_id'])
         self.assertEqual((status['status'], status['stop_confirmed'], status['turns']), ('cancelled', True, 1))
@@ -1038,6 +1058,75 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual((done['status'], done['reply_source'], done['turns']), ('completed', 'result_file', 1))
         self.assertEqual((done['reply_text'], done['error_code'], done['error_message']), ('Approved report', '', ''))
         self.assertEqual(self.svc.get_task_status(tid), done)
+
+    def test_status_reconciles_results_arriving_after_startup_reaps_tasks(self):
+        for tid, status, pid, heartbeat in (
+            ('dead', 'running', 101, cfg_mod.utc_now()),
+            ('stale', 'queued', 102, '2000-01-01T00:00:00+00:00'),
+        ):
+            path = self.proj / tid / 'result.md'
+            path.parent.mkdir()
+            self.db.create_dock_session(dict(session_id=tid, turns=2))
+            self.db.create_dock_task(dict(
+                task_id=tid, session_id=tid, status=status, cwd=str(self.proj), result_path=str(path),
+                owner_pid=pid, heartbeat_at=heartbeat,
+            ))
+        self.db.close()
+        db = self.enterContext(db_mod.BusDB(self.db.path))
+        with mock.patch.object(db_mod, '_is_pid_alive_win32', side_effect=lambda pid, token: pid == 102):
+            restarted = dock_mod.GeminiDockService(db=db, driver=self.driver, cfg=self.cfg)
+
+        with mock.patch.object(db, 'reap_stale_dock_tasks') as reap:
+            for tid, reason in (('dead', 'owner_exited'), ('stale', 'stale_lease_expired')):
+                with self.subTest(reason=reason):
+                    before = db.get_dock_task(tid)
+                    self.assertEqual((before['status'], before['error_code']), ('interrupted', reason))
+                    Path(before['result_path']).write_bytes(b'late reply')
+                    done = restarted.get_task_status(tid)
+                    self.assertEqual((done['status'], done['turns']), ('completed', 3))
+                    self.assertEqual((done['reply_source'], done['reply_text']), ('result_file', 'late reply'))
+                    self.assertEqual((done['error_code'], done['error_message']), ('', ''))
+                    self.assertEqual(restarted.get_task_status(tid), done)
+            reap.assert_not_called()
+
+    def test_status_reconciles_only_safe_late_result_after_timeout(self):
+        path = self.proj / 'result.md'
+        self.db.create_dock_session(dict(session_id='late'))
+        self.db.create_dock_task(dict(
+            task_id='late', session_id='late', status='timed_out', error_code='timed_out',
+            finished_at=cfg_mod.utc_now(), cwd=str(self.proj), result_path=str(path),
+        ))
+        path.write_bytes(b'x' * (dock_mod.MAX_RESULT_BYTES + 1))
+        with mock.patch.object(dock_mod, '_read_result_file_checked') as read:
+            self.assertEqual(self.svc.get_task_status('late')['status'], 'timed_out')
+            path.write_bytes(b'late reply')
+            # Simulate a symlink leaf without requiring Windows symlink privileges.
+            lstat = Path.lstat
+            link = os.stat_result(lstat(path), {
+                'st_file_attributes': stat.FILE_ATTRIBUTE_REPARSE_POINT, 'st_reparse_tag': stat.IO_REPARSE_TAG_SYMLINK,
+            })
+            with mock.patch.object(Path, 'lstat', lambda p: link if p == path else lstat(p)):
+                self.assertEqual(self.svc.get_task_status('late')['status'], 'timed_out')
+            read.assert_not_called()
+        done = self.svc.get_task_status('late')
+        self.assertEqual((done['status'], done['turns'], done['error_code']), ('completed', 1, ''))
+        self.assertEqual((done['reply_source'], done['reply_text']), ('result_file', 'late reply'))
+        self.assertEqual(self.svc.get_task_status('late'), done)
+
+    def test_status_preserves_explicit_interruption_even_if_reason_changes_during_reconciliation(self):
+        path = self.proj / 'result.md'
+        path.write_bytes(b'late reply')
+        reaped = self.db.create_dock_task(dict(
+            task_id='stop', status='interrupted', error_code='owner_exited', finished_at=cfg_mod.utc_now(),
+            cwd=str(self.proj), result_path=str(path),
+        ))
+        self.db.update_dock_task('stop', error_code='user_interrupted')
+        with mock.patch.object(self.svc, '_reconcile_result') as reconcile:
+            self.assertEqual(self.svc.get_task_status('stop')['status'], 'interrupted')
+            reconcile.assert_not_called()
+        self.svc._reconcile_result(reaped)
+        row = self.db.get_dock_task('stop')
+        self.assertEqual((row['status'], row['error_code']), ('interrupted', 'user_interrupted'))
 
     def test_status_defers_changed_result_until_next_stable_poll(self):
         path = self.proj / 'result.md'

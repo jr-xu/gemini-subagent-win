@@ -407,18 +407,14 @@ class TestMCPServer(MCPCase):
         lines = proc.stdout.decode('utf-8').splitlines()
         self.assertTrue(all(line.startswith('{') and line.endswith('}') for line in lines))
         self.assertEqual(len(lines), 5, f'Expected 5 responses (excluding notification), got {len(lines)}: {lines!r}')
-        parsed = [json.loads(ln) for ln in lines]
-        self.assertEqual(parsed[0]['id'], 1)
-        self.assertEqual(parsed[0]['result']['serverInfo']['version'], gemini_bus.__version__)
-        self.assertEqual(parsed[0]['result']['serverInfo']['name'], 'gemini-subagent')
-        self.assertEqual(parsed[1]['id'], 2)
-        self.assertEqual(parsed[1]['result'], {})
-        self.assertEqual(parsed[2]['id'], 3)
-        self.assertEqual(len(parsed[2]['result']['tools']), 6)
-        self.assertEqual(parsed[3]['id'], 4)
-        self.assertTrue(parsed[3]['result']['isError'])
-        self.assertEqual(parsed[4]['id'], 5)
-        self.assertEqual(parsed[4]['error']['code'], -32602)
+        by_id = {reply['id']: reply for reply in map(json.loads, lines)}
+        self.assertEqual(set(by_id), {1, 2, 3, 4, 5})
+        self.assertEqual(by_id[1]['result']['serverInfo']['version'], gemini_bus.__version__)
+        self.assertEqual(by_id[1]['result']['serverInfo']['name'], 'gemini-subagent')
+        self.assertEqual(by_id[2]['result'], {})
+        self.assertEqual(len(by_id[3]['result']['tools']), 6)
+        self.assertTrue(by_id[4]['result']['isError'])
+        self.assertEqual(by_id[5]['error']['code'], -32602)
 
     def test_wait_schema_defaults_and_strict_boolean_validation(self):
         service = mock.Mock(spec=dock_mod.GeminiDockService)
@@ -522,6 +518,38 @@ class TestMCPServer(MCPCase):
                     })
                     self.assertEqual(response['error']['code'], -32602)
         self.assertFalse(self.driver.calls)
+
+    def test_status_reconciliation_does_not_block_ping_or_cancel(self):
+        path = self.proj / 'result.md'
+        path.write_bytes(b'pending reply')
+        self.db.create_dock_task(dict(task_id='pending', status='queued', cwd=str(self.proj), result_path=str(path)))
+        entered, release = threading.Event(), threading.Event()
+        read = dock_mod._read_result_file_checked
+
+        def slow_read(*args, **kwargs):
+            entered.set()
+            release.wait(8)
+            return read(*args, **kwargs)
+
+        with (
+            mock.patch.object(dock_mod, '_read_result_file_checked', side_effect=slow_read),
+            self._mcp_pipe(self.svc, release) as (_, send, receive, _, _),
+        ):
+            send({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+                'name': 'gemini_task_status', 'arguments': {'task_id': 'pending'},
+            }})
+            self.assertTrue(entered.wait(3))
+            send({'jsonrpc': '2.0', 'id': 2, 'method': 'ping'})
+            send({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {
+                'name': 'gemini_cancel_task', 'arguments': {'task_id': 'pending'},
+            }})
+            replies = {r['id']: r['result'] for r in (receive(3), receive(3))}
+            self.assertEqual(replies[2], {})
+            self.assertTrue(json.loads(replies[3]['content'][0]['text'])['stop_confirmed'])
+            release.set()
+            status = receive()
+            self.assertEqual(status['id'], 1)
+            self.assertEqual(json.loads(status['result']['content'][0]['text'])['status'], 'cancelled')
 
     def test_mcp_nonblocking_cancel_and_protocol_hardening(self):
         # 1. Real pipe-backed concurrent MCP test: ping & notifications/cancelled work while gemini_run_task is in flight!
