@@ -531,7 +531,11 @@ $tokens[$p] = 'filetime:0000000000000001'
         base = self.tmp / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319'
         wpf = base / 'WPF'
         wpf.mkdir(parents=True)
-        files = (base / 'csc.exe', wpf / 'UIAutomationClient.dll', wpf / 'UIAutomationTypes.dll', wpf / 'WindowsBase.dll')
+        files = (
+            base / 'csc.exe',
+            *(base / name for name in win._FRAMEWORK_REFS),
+            *(wpf / name for name in win._WPF_REFS),
+        )
         for path in files:
             path.touch()
         real_lstat = Path.lstat
@@ -2750,7 +2754,7 @@ class TestRecovery(IsolatedBusTestCase):
             with (
                 self.subTest(breaker=breaker),
                 mock.patch.object(self.drv, '_helper', side_effect=OSError('missing')) as helper,
-                mock.patch.object(uia, '_is_pid_alive_win32', side_effect=lambda pid: pid == 101),
+                mock.patch.object(uia, '_is_pid_alive_win32', side_effect=lambda pid, token='': pid == 101),
                 mock.patch.object(uia, '_uncloak_hwnd_win32_fallback',
                                   return_value={'ok': True, 'restored': True}) as restore,
             ):
@@ -2771,7 +2775,7 @@ class TestRecovery(IsolatedBusTestCase):
             with (
                 self.subTest(remaining=remaining),
                 mock.patch.object(uia, 'time') as clock,
-                mock.patch.object(uia, '_is_pid_alive_win32', side_effect=lambda pid: pid == 101),
+                mock.patch.object(uia, '_is_pid_alive_win32', side_effect=lambda pid, token='': pid == 101),
                 mock.patch.object(self.drv, '_find_primary_pids') as lookup,
                 mock.patch.object(self.drv, '_run_helper') as run,
                 mock.patch.object(uia, '_uncloak_hwnd_win32_fallback', return_value={'ok': True}) as restore,
@@ -2955,7 +2959,7 @@ class TestDockIntegration(IsolatedBusTestCase):
             return self.doc(busy=self.sent, last_reply=self.reply, response_action_count=1)
         if command == 'stop_gen':
             self.stops.append((args[0], self.current))
-            return dict(ok=True, stopped=True)
+            return dict(ok=True, stopped=True, conversation_id=self.current)
         raise AssertionError(command)
 
     def submit(self, **kwargs):
@@ -5273,3 +5277,226 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         self.assertFalse(kept['ok'])
         self.assertTrue(path.exists())
         path.unlink(missing_ok=True)
+
+    def test_f01_emergency_uncloak_fallback_verifies_pid_tokens(self):
+        path = self.state / 'primary_cloak.json'
+        lease = {
+            'owner_pid': os.getpid() + 99999, 'owner_token': 'filetime:0000000000000001',
+            'created_at': cfg.utc_now(), 'token': 'tok_f01', 'state': 'active',
+            'hwnd': 1234, 'orig_ex_style': 0, 'prev_fg': 0,
+            'pids': [101, 202],
+            'pid_tokens': {'101': 'filetime:00000000000000aa', '202': 'filetime:00000000000000bb'},
+        }
+        # Recycled PID (mismatched creation filetime) is treated as dead when helper lookup fails.
+        cfg.atomic_write(path, lease)
+        live_tokens = {101: 'filetime:00000000000000ff', 202: 'filetime:00000000000000ee'}
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', side_effect=OSError('wmi down')),
+            mock.patch.object(cfg, '_process_token_win32', side_effect=lambda p: live_tokens.get(p)),
+            mock.patch.object(uia, '_is_window_win32', return_value=False),
+            mock.patch.object(uia, '_uncloak_hwnd_win32_fallback') as fallback,
+        ):
+            res = self.drv.emergency_uncloak_primary()
+        self.assertTrue(res['ok'] and res['confirmed'], res)
+        self.assertEqual(res['reason'], 'gemini_not_running')
+        fallback.assert_not_called()
+        self.assertFalse(path.exists())
+
+        # Only the PID with a matching token survives into the Win32 fallback allow-list.
+        cfg.atomic_write(path, lease)
+        live_tokens = {101: 'filetime:00000000000000aa', 202: 'filetime:00000000000000ee'}
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', side_effect=OSError('wmi down')),
+            mock.patch.object(cfg, '_process_token_win32', side_effect=lambda p: live_tokens.get(p)),
+            mock.patch.object(uia, '_uncloak_hwnd_win32_fallback', return_value={'ok': True, 'restored': True}) as fb,
+        ):
+            res = self.drv.emergency_uncloak_primary()
+        self.assertTrue(res['ok'] and res['recovered'], res)
+        self.assertEqual(fb.call_args.args, (1234, 0, False, True, {101}))
+        self.assertFalse(path.exists())
+
+    def test_f03_compile_and_run_helper_pin_refs_and_cwd(self):
+        base = self.tmp / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319'
+        wpf = base / 'WPF'
+        wpf.mkdir(parents=True)
+        (base / 'csc.exe').touch()
+        for name in win._WPF_REFS:
+            (wpf / name).touch()
+        with mock.patch.object(win, '_windows_dir', return_value=self.tmp):
+            self.assertEqual(win._find_csc(), (None, None))
+            for name in win._FRAMEWORK_REFS:
+                (base / name).touch()
+            self.assertEqual(win._find_csc(), (base / 'csc.exe', wpf))
+            (base / 'mscorlib.dll').unlink()
+            self.assertEqual(win._find_csc(), (None, None))
+            (base / 'mscorlib.dll').touch()
+
+        exe_tmp = self.state / 'tmp_helper.exe'
+        cs_tmp = self.state / 'tmp_helper.cs'
+        cs_tmp.write_text('class P { static void Main() {} }\n', encoding='utf-8')
+
+        def fake_compile(argv, **kwargs):
+            self.assertIn('/nostdlib+', argv)
+            self.assertEqual(kwargs.get('cwd'), str(exe_tmp.parent))
+            for name in win._FRAMEWORK_REFS:
+                self.assertIn(f'/r:{base / name}', argv)
+            for name in win._WPF_REFS:
+                self.assertIn(f'/r:{wpf / name}', argv)
+            exe_tmp.write_bytes(b'MZ')
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        with mock.patch.object(subprocess, 'run', side_effect=fake_compile):
+            sha = win._compile_helper(base / 'csc.exe', wpf, exe_tmp, [cs_tmp])
+        self.assertEqual(sha, hashlib.sha256(b'MZ').hexdigest())
+
+        fake_exe = self.state / 'dock_uia_helper_deadbeef.exe'
+        fake_exe.write_bytes(b'MZ')
+        with (
+            mock.patch.object(self.drv, '_helper', return_value=fake_exe),
+            mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{"ok":true}\n', '')) as run,
+        ):
+            out = self.real_run_helper(self.drv, 'inspect')
+        self.assertTrue(out['ok'])
+        self.assertEqual(run.call_args.kwargs.get('cwd'), str(self.state))
+
+    def test_f07_win32_fallback_restores_update_layered_window_foreground(self):
+        WS_EX_LAYERED = win.WS_EX_LAYERED
+        CLOAK_MASK = win.CLOAK_MASK
+
+        for mode in ('prev_fg', 'fallback', 'access_denied_prev'):
+            with self.subTest(mode=mode):
+                factory, events = self._make_win32_env(
+                    ex_styles={100: CLOAK_MASK, 200: WS_EX_LAYERED, 300: WS_EX_LAYERED},
+                    enum_windows=[300],
+                    prev_fg=200 if mode != 'fallback' else 0,
+                )
+                u32 = factory('user32')
+
+                def get_lwa(h, _key, alpha_ptr, flags_ptr):
+                    if h == 100:
+                        alpha_ptr._obj.value = 0 if not any(e[0] == 'set_lwa' for e in events) else 255
+                        flags_ptr._obj.value = 2
+                        return 1
+                    if h == 200 and mode == 'access_denied_prev':
+                        ctypes.set_last_error(5)
+                        return 0
+                    ctypes.set_last_error(win.ERROR_INVALID_PARAMETER)
+                    return 0
+
+                u32.GetLayeredWindowAttributes.side_effect = get_lwa
+                with mock.patch.object(win, '_win_dll', side_effect=factory):
+                    res = win._uncloak_hwnd_win32_fallback(
+                        100, 0, False, True, {500}, prev_fg=200 if mode != 'fallback' else 0,
+                    )
+                self.assertTrue(res['ok'] and res['restored'], res)
+                if mode == 'prev_fg':
+                    self.assertIn(('set_fg', 200), events)
+                    self.assertNotIn(('set_fg', 300), events)
+                else:
+                    self.assertNotIn(('set_fg', 200), events)
+                    self.assertIn(('set_fg', 300), events)
+
+        # CLOAK_MASK + ERROR_INVALID_PARAMETER must NOT be treated as visible (255).
+        u32_cloak = mock.MagicMock()
+
+        def fail_87(*_args):
+            ctypes.set_last_error(win.ERROR_INVALID_PARAMETER)
+            return 0
+
+        u32_cloak.GetLayeredWindowAttributes.side_effect = fail_87
+        self.assertEqual(win._read_alpha(u32_cloak, WS_EX_LAYERED, 200), 255)
+        self.assertEqual(win._read_alpha(u32_cloak, CLOAK_MASK, 100), -1)
+
+    def test_f09_modal_blocked_fails_fast_in_new_chat_and_post_send(self):
+        modal = self._doc(modal_blocked=True, modal_buttons=['Confirm', 'Cancel'])
+        with (
+            mock.patch.object(self.drv, '_run_helper', return_value=modal) as run,
+            mock.patch.object(uia, '_wait_or_cancel', side_effect=AssertionError('should not sleep on modal_blocked')),
+        ):
+            res = self.drv._new_chat(['42'])
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['error'], 'modal_blocked')
+        self.assertTrue(res['modal_blocked'])
+        self.assertEqual(res['modal_buttons'], ['Confirm', 'Cancel'])
+        run.assert_called_once()
+
+        bare = self._doc()
+        post_modal = self._doc('new123', modal_blocked=True, modal_buttons=['OK'])
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, '_run_helper', side_effect=[
+                bare, {'ok': True, 'url': 'https://gemini.google.com/app'}, post_modal, bare,
+            ]) as run,
+            mock.patch.object(uia, '_wait_or_cancel', side_effect=AssertionError('should not sleep on modal_blocked')),
+        ):
+            sub = self.drv.fast_submit_task('hello')
+        self.assertFalse(sub['ok'])
+        self.assertEqual(sub['error'], 'modal_blocked')
+        self.assertTrue(sub['modal_blocked'])
+        self.assertEqual(sub['modal_buttons'], ['OK'])
+        self.assertEqual(sub['conversation_id'], 'new123')
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'send', 'poll', 'new_chat'])
+
+    def test_f25_new_chat_propagates_sidebar_expanded_and_collapses_sidebar(self):
+        stale = self._doc('old01', sidebar_expanded=True)
+        clean = self._doc()
+        with (
+            mock.patch.object(uia, '_wait_or_cancel', return_value=False),
+            mock.patch.object(self.drv, '_run_helper', side_effect=[stale, clean]),
+        ):
+            nc = self.drv._new_chat(['42'])
+        self.assertTrue(nc['ok'] and nc.get('sidebar_expanded'), nc)
+
+        with (
+            mock.patch.object(uia.time, 'monotonic', side_effect=[9.0, 10.0]),
+            mock.patch.object(self.drv, '_run_helper', return_value={'ok': False, 'error': 'new_chat_not_found', 'sidebar_expanded': True}),
+        ):
+            to = self.drv._new_chat(['42'], deadline=10.0)
+        self.assertEqual(to['error'], 'timed_out')
+        self.assertTrue(to.get('sidebar_expanded'), to)
+
+        origin = self._doc('orig01')
+        sent = self._doc('new02')
+        with (
+            mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, '_run_helper', side_effect=[
+                origin, self._doc(sidebar_expanded=True), sent, origin, {},
+            ]) as run,
+        ):
+            res = self.drv.fast_submit_task('hi', new_conversation=True)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'new_chat', 'send', 'open_conv', 'collapse_sidebar'])
+
+    def test_f26_stopped_result_fails_closed_on_empty_conversation_id(self):
+        orig = self._doc('target01')
+        with (
+            mock.patch.object(self.drv, '_find_pids_before', return_value=(42, [42])),
+            mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+            mock.patch.object(self.drv, '_inspect_before_borrow', return_value=orig),
+            mock.patch.object(self.drv, '_stop_generation', return_value={'ok': True, 'stopped': True}),
+        ):
+            res = self.drv.stop_conversation('target01')
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['error'], 'conversation_switch_mismatch')
+
+    def test_f30_fake_driver_and_cache_isolation(self):
+        drv = FakeFastSubmitDriver()
+        self.assertNotIn('ok', drv.inspect_state())
+        self.assertTrue(drv.ensure_running()['ok'])
+        self.assertTrue(drv.diagnose_uia()['ok'])
+        drv.alive = False
+        self.assertNotIn('ok', drv.inspect_state())
+        self.assertFalse(drv.ensure_running()['ok'])
+        self.assertFalse(drv.diagnose_uia()['ok'])
+        self.assertEqual(drv.fast_submit_task('   ')['error'], 'empty_message')
+        self.assertEqual(drv.fast_submit_task('hi', new_conversation=False, conversation_id='')['error'],
+                         'invalid_conversation_id')
+        self.assertEqual(drv.stop_conversation('')['error'], 'invalid_conversation_id')
+        cancel = threading.Event()
+        cancel.set()
+        self.assertTrue(drv.stop_conversation('conv1', cancel_event=cancel)['cancelled'])
+        with win._EXE_HASH_LOCK:
+            win._EXE_HASH_CACHE = (('fake',), 1, '0' * 64)
+        self.assertIsNotNone(win._EXE_HASH_CACHE)

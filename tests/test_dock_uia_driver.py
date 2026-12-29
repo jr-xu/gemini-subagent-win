@@ -127,7 +127,9 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             mock.patch.object(drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
             mock.patch.object(drv, '_open_conversation', return_value=self._doc('target_conv')) as navigate,
             mock.patch.object(drv, '_stop_generation', wraps=drv._stop_generation) as stop,
-            mock.patch.object(drv, '_run_helper', return_value={'ok': True, 'stopped': True}) as helper,
+            mock.patch.object(
+                drv, '_run_helper', return_value={'ok': True, 'stopped': True, 'conversation_id': 'target_conv'},
+            ) as helper,
             mock.patch.object(drv, '_restore_after_borrow') as restore,
         ):
             for field, error in [('input_has_draft', 'user_draft_present'),
@@ -1648,20 +1650,29 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
         self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
         self.enterContext(mock.patch.object(self.drv, 'is_folder_mounted', return_value=True))
+        ambiguous = {'uia_empty_output', 'uia_invalid_json', 'uia_timeout', 'timed_out'}
         for code in ('no_main_doc', 'invalid_cwd', 'uia_empty_output', 'uia_invalid_json', 'uia_unhandled_exception',
                      'dock_busy', 'user_draft_present', 'needs_login', 'needs_approval', 'uia_timeout', 'timed_out'):
             failure = {'ok': False, 'error': code, 'input_draft_len': 5}
+            steps = [self._doc(), failure, self._doc()] if code in ambiguous else [self._doc(), failure]
+            expected_cmds = ['inspect', 'set_folder', 'new_chat'] if code in ambiguous else ['inspect', 'set_folder']
             with (
                 self.subTest(code=code),
-                mock.patch.object(self.drv, '_run_helper', side_effect=[self._doc(), failure]) as run,
+                mock.patch.object(self.drv, '_run_helper', side_effect=steps) as run,
             ):
                 result = self.drv.fast_submit_task('inline', pointer_text='pointer', cwd=self.app)
                 self.assertFalse(result['ok'])
                 self.assertFalse(result['submitted'])
                 self.assertEqual(result['error'], code)
-                self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder'])
+                self.assertEqual([c.args[0] for c in run.call_args_list], expected_cmds)
                 if code == 'user_draft_present':
                     self.assertEqual(result['input_draft_len'], 5)
+        with mock.patch.object(
+            self.drv, '_run_helper', side_effect=[self._doc(), {'ok': False, 'error': 'uia_timeout', 'clicked': False}],
+        ) as run:
+            result = self.drv.fast_submit_task('inline', pointer_text='pointer', cwd=self.app)
+            self.assertEqual(result['error'], 'uia_timeout')
+            self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'set_folder'])
 
     def test_aborted_folder_change_clears_bare_composer(self):
         self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))

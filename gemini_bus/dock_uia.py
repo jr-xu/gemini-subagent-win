@@ -350,6 +350,10 @@ def _state_conversation_id(state: dict) -> str:
     return str(state.get('conversation_id') or _extract_conversation_id(str(state.get('url') or '')))
 
 
+def _sidebar_expanded(state: object) -> bool:
+    return isinstance(state, dict) and bool(state.get('sidebar_expanded'))
+
+
 def _selection_may_have_changed(state: dict) -> bool:
     if 'clicked' in state:
         return bool(state['clicked'])
@@ -607,6 +611,7 @@ class GeminiDockDriver:
         try:
             res = subprocess.run(
                 argv,
+                cwd=str(self.state_dir),
                 **({'input': stdin_text} if stdin_text is not None else {'stdin': subprocess.DEVNULL}),
                 capture_output=True,
                 text=True,
@@ -921,7 +926,9 @@ class GeminiDockDriver:
                 except (ValueError, TypeError, OverflowError) as exc:
                     return {'ok': False, 'recovered': False, 'error': 'invalid_cloak_state', 'message': str(exc)}
                 if lookup_error:
-                    pids = [p for p in persisted_pids if _is_pid_alive_win32(p)]
+                    raw_tokens = current.get('pid_tokens')
+                    pid_tokens = raw_tokens if isinstance(raw_tokens, dict) else {}
+                    pids = [p for p in persisted_pids if _is_pid_alive_win32(p, str(pid_tokens.get(str(p)) or ''))]
                     if not pids and persisted_pids and (hwnd <= 0 or not _is_window_win32(hwnd)):
                         self._clear_cloak_state_locked(token)
                         return {'ok': True, 'recovered': False, 'reason': 'gemini_not_running', 'confirmed': True}
@@ -1249,7 +1256,7 @@ class GeminiDockDriver:
         if deadline is not None and time.monotonic() >= deadline:
             if args[0] in ('set_mode', 'set_model') and not _selection_may_have_changed(state):
                 return {'ok': False, 'error': 'timed_out', 'clicked': False}
-            if args[0] == 'open_conv' and state.get('sidebar_expanded'):
+            if args[0] in ('open_conv', 'new_chat') and state.get('sidebar_expanded'):
                 return {'ok': False, 'error': 'timed_out', 'sidebar_expanded': True}
             return {'ok': False, 'error': 'timed_out'}
         if state.get('uia_error'):
@@ -1647,6 +1654,7 @@ class GeminiDockDriver:
             state.get('ok') and not state.get('uia_error') and state.get('has_doc') is not False
             and not _state_conversation_id(state) and _is_bare_app_url(str(state.get('url') or ''))
             and not state.get('busy') and not state.get('needs_login') and not state.get('needs_approval')
+            and not state.get('modal_blocked')
             and not state.get('input_has_draft') and not state.get('has_folder_selection') and state.get('has_quill')
             and state.get('resp_count') == 0 and not state.get('has_response_actions')
             and controls.get('has_ui_mode_toggle', True)
@@ -1655,19 +1663,29 @@ class GeminiDockDriver:
     def _new_chat(self, pid_args: list[str], *, cancel_event: threading.Event | None = None,
                   deadline: float | None = None) -> dict:
         clicked = False
+        sidebar: dict[str, bool] = {}
+
+        def finish(payload: dict, *, mark_clicked: bool = True) -> dict:
+            out = {**payload, **sidebar} if sidebar else dict(payload)
+            if mark_clicked and clicked and not out.get('clicked'):
+                out['clicked'] = True
+            return out
+
         for attempt in range(3):
             if _is_cancelled(cancel_event):
-                return {'ok': False, 'cancelled': True, 'error': 'cancelled', **({'clicked': True} if clicked else {})}
+                return finish({'ok': False, 'cancelled': True, 'error': 'cancelled'})
             state = self._run_before_deadline('new_chat', *pid_args, timeout=15.0, deadline=deadline)
+            if state.get('sidebar_expanded'):
+                sidebar['sidebar_expanded'] = True
             if state.get('ok'):
                 clicked = True
                 break
             if state.get('error') == 'new_chat_not_navigated' or state.get('clicked'):
                 clicked = True
             if attempt == 2 or state.get('error') not in ('new_chat_not_found', 'new_chat_not_navigated'):
-                return {**state, 'clicked': True} if clicked and not state.get('clicked') else state
+                return finish(state)
             if _wait_or_cancel(_remaining(0.4, deadline), cancel_event):
-                return {'ok': False, 'cancelled': True, 'error': 'cancelled', **({'clicked': True} if clicked else {})}
+                return finish({'ok': False, 'cancelled': True, 'error': 'cancelled'})
 
         # A route change can precede the new composer's controls and response reset.
         nav_deadline = time.monotonic() + 6.0
@@ -1675,45 +1693,47 @@ class GeminiDockDriver:
         transient_inspect_failures = 0
         while not self._clean_composer(state):
             if _is_cancelled(cancel_event):
-                return {'ok': False, 'cancelled': True, 'error': 'cancelled', 'clicked': True}
+                return finish({'ok': False, 'cancelled': True, 'error': 'cancelled'})
             if state.get('error') in _HELPER_ERRORS or state.get('error') == 'timed_out':
-                return {**state, 'clicked': True}
+                return finish(state)
             if error := _inspect_error(state):
+                if state.get('modal_blocked'):
+                    error.update(modal_blocked=True, modal_buttons=_modal_buttons(state))
                 retryable = (
                     error['error'] == 'uia_timeout'
                     or (error['error'] == 'uia_inspect_failed' and transient_inspect_failures < 2)
                 )
                 if not retryable:
-                    return {**error, 'clicked': True}
+                    return finish(error)
                 now = time.monotonic()
                 if deadline is not None and now >= deadline:
-                    return {'ok': False, 'error': 'timed_out', 'clicked': True}
+                    return finish({'ok': False, 'error': 'timed_out'})
                 if now >= nav_deadline:
-                    return {**error, 'clicked': True}
+                    return finish(error)
                 if error['error'] == 'uia_inspect_failed':
                     transient_inspect_failures += 1
             else:
                 transient_inspect_failures = 0
                 if state.get('input_has_draft'):
-                    return {'ok': False, 'error': 'user_draft_present', 'message': _DRAFT_MESSAGE, 'clicked': True}
-                if state.get('needs_login') or state.get('needs_approval'):
-                    return {**state, **_composer_error(state), 'clicked': True}
+                    return finish({'ok': False, 'error': 'user_draft_present', 'message': _DRAFT_MESSAGE})
+                if state.get('needs_login') or state.get('needs_approval') or state.get('modal_blocked'):
+                    return finish({**state, **_composer_error(state)})
                 if time.monotonic() >= nav_deadline:
-                    return {'ok': False, 'error': 'new_chat_not_navigated',
-                            'message': '未能打开空白的新对话。', 'clicked': True}
+                    return finish({'ok': False, 'error': 'new_chat_not_navigated',
+                                   'message': '未能打开空白的新对话。'})
             if _wait_or_cancel(_remaining(0.3, eff_deadline), cancel_event):
-                return {'ok': False, 'cancelled': True, 'error': 'cancelled', 'clicked': True}
+                return finish({'ok': False, 'cancelled': True, 'error': 'cancelled'})
             now = time.monotonic()
             if deadline is not None and now >= deadline:
-                return {'ok': False, 'error': 'timed_out', 'clicked': True}
+                return finish({'ok': False, 'error': 'timed_out'})
             if now >= nav_deadline:
                 if error := _inspect_error(state):
-                    return {**error, 'clicked': True}
-                return {'ok': False, 'error': 'new_chat_not_navigated', 'message': '未能打开空白的新对话。', 'clicked': True}
+                    return finish(error)
+                return finish({'ok': False, 'error': 'new_chat_not_navigated', 'message': '未能打开空白的新对话。'})
             state = self._run_before_deadline('inspect', *pid_args, timeout=12.0, deadline=eff_deadline)
             if state.get('error') == 'timed_out' and (deadline is None or time.monotonic() < deadline):
-                return {'ok': False, 'error': 'new_chat_not_navigated', 'message': '未能打开空白的新对话。', 'clicked': True}
-        return state
+                return finish({'ok': False, 'error': 'new_chat_not_navigated', 'message': '未能打开空白的新对话。'})
+        return finish(state, mark_clicked=False)
 
     def _open_conversation(
         self, pid_args: list[str], conv_id: str, *, cancel_event: threading.Event | None = None,
@@ -1866,10 +1886,12 @@ class GeminiDockDriver:
                         return
                     # The original chat may have fallen out of the sidebar. Leave a blank composer instead.
                     remaining = _remaining(3.0, deadline)
+                    fallback_state = None
                     if remaining >= 3.0:
-                        self._new_chat(pid_args, cancel_event=cancel_event, **budget)
+                        fallback_state = self._new_chat(pid_args, cancel_event=cancel_event, **budget)
                     elif remaining > 0:
-                        self._run_helper('new_chat', *pid_args, timeout=remaining)
+                        fallback_state = self._run_helper('new_chat', *pid_args, timeout=remaining)
+                    collapse_sidebar |= _sidebar_expanded(fallback_state)
                     return
             elif observed_needs_approval:
                 return
@@ -2060,6 +2082,7 @@ class GeminiDockDriver:
             if new_conversation and not self._clean_composer(initial):
                 dirty_nav = True
                 known_state = self._new_chat(pid_args, cancel_event=cancel_event, **budget)
+                sidebar_expanded = bool(known_state.get('sidebar_expanded'))
             elif not new_conversation and not _same_conv_id(orig_conv_id, target_conv_id):
                 dirty_nav = True
                 known_state = self._open_conversation(pid_args, target_conv_id, cancel_event=cancel_event, **budget)
@@ -2157,9 +2180,12 @@ class GeminiDockDriver:
 
     @staticmethod
     def _folder_changed(selected_folder: dict) -> bool:
+        if 'clicked' in selected_folder:
+            return bool(selected_folder['clicked'])
         return bool(
             (selected_folder.get('bound') and not selected_folder.get('already_selected'))
             or selected_folder.get('reason') == 'folder_select_unconfirmed'
+            or selected_folder.get('error') in ('uia_timeout', 'timed_out', 'uia_empty_output', 'uia_invalid_json')
         )
 
     @staticmethod
@@ -2268,6 +2294,8 @@ class GeminiDockDriver:
                 if not retryable or rem_after <= 0:
                     if deadline is not None and time.monotonic() >= deadline:
                         return fail('timed_out')
+                    if state.get('modal_blocked'):
+                        error.update(modal_blocked=True, modal_buttons=_modal_buttons(state))
                     return fail(error['error'], error)
                 if error['error'] == 'uia_inspect_failed':
                     transient_inspect_failures += 1
@@ -2287,9 +2315,11 @@ class GeminiDockDriver:
         return fail('response_start_timeout' if target_conv_id else 'conversation_id_timeout')
 
     def _check_post_send(self, state: dict, target_conv_id: str, result: dict, fail: Callable) -> tuple[bool, dict | None]:
-        if state.get('needs_login') or state.get('needs_approval'):
+        if state.get('needs_login') or state.get('needs_approval') or state.get('modal_blocked'):
             result['url'] = _redact_diagnostic_url(str(state.get('url') or '')) or result['url']
             result['conversation_id'] = _state_conversation_id(state) or result['conversation_id']
+            if state.get('modal_blocked') and not (state.get('needs_login') or state.get('needs_approval')):
+                return False, fail('modal_blocked', {**state, 'message': state.get('message') or _MODAL_MESSAGE})
             return False, fail('send_failed', state)
         if state.get('ok') and state.get('has_doc') is not False:
             current_id = _state_conversation_id(state)
@@ -2439,7 +2469,7 @@ class GeminiDockDriver:
         if not state.get('ok') or state.get('uia_error'):
             return fail('stop_failed', state)
         stopped_id = _state_conversation_id(state)
-        if stopped_id and not _same_conv_id(stopped_id, target):
+        if not _same_conv_id(stopped_id, target):
             return fail('conversation_switch_mismatch', state)
         result.update(
             ok=True, stopped=bool(state.get('stopped')),

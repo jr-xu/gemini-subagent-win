@@ -33,15 +33,28 @@ class _UiaHelperUnsafeError(PermissionError):
     pass
 
 
+_FRAMEWORK_REFS = (
+    'mscorlib.dll',
+    'System.dll',
+    'System.Core.dll',
+    'System.Management.dll',
+    'System.Web.Extensions.dll',
+)
+_WPF_REFS = (
+    'UIAutomationClient.dll',
+    'UIAutomationTypes.dll',
+    'WindowsBase.dll',
+)
+
+
 def _find_csc() -> tuple[Path | None, Path | None]:
     base = _windows_dir() / 'Microsoft.NET' / 'Framework64' / 'v4.0.30319'
     csc = base / 'csc.exe'
     wpf = base / 'WPF'
     try:
         _assert_real_existing_dir(wpf)
-        if all(_assert_not_reparse_regular(path) is not None for path in (
-            csc, wpf / 'UIAutomationClient.dll', wpf / 'UIAutomationTypes.dll', wpf / 'WindowsBase.dll',
-        )):
+        required = (csc, *(base / name for name in _FRAMEWORK_REFS), *(wpf / name for name in _WPF_REFS))
+        if all(_assert_not_reparse_regular(path) is not None for path in required):
             return csc, wpf
     except (OSError, ValueError):
         pass
@@ -254,11 +267,13 @@ def _acquire_compile_locks(lock, lock_path: Path, lock_deadline: float):
 
 
 def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path], timeout: float = 30.0) -> str:
+    framework_dir = csc.parent
     try:
         res = subprocess.run(
             [
                 str(csc),
                 '/noconfig',
+                '/nostdlib+',
                 '/nologo',
                 '/utf8output',
                 '/codepage:65001',
@@ -266,15 +281,11 @@ def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path], ti
                 '/platform:x64',
                 '/warnaserror+',
                 f'/out:{exe_tmp}',
-                f'/r:{wpf / "UIAutomationClient.dll"}',
-                f'/r:{wpf / "UIAutomationTypes.dll"}',
-                f'/r:{wpf / "WindowsBase.dll"}',
-                '/r:System.dll',
-                '/r:System.Core.dll',
-                '/r:System.Management.dll',
-                '/r:System.Web.Extensions.dll',
+                *(f'/r:{framework_dir / name}' for name in _FRAMEWORK_REFS),
+                *(f'/r:{wpf / name}' for name in _WPF_REFS),
                 *(str(cs_tmp) for cs_tmp in cs_tmps),
             ],
+            cwd=str(exe_tmp.parent),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -523,6 +534,9 @@ def _read_style(u32, target: int) -> int:
     return style & 0xffffffff
 
 
+ERROR_INVALID_PARAMETER = 87
+
+
 def _read_alpha(u32, style: int, target: int) -> int:
     if not style & WS_EX_LAYERED:
         return 255
@@ -530,6 +544,9 @@ def _read_alpha(u32, style: int, target: int) -> int:
     ctypes.set_last_error(0)
     if u32.GetLayeredWindowAttributes(target, ctypes.byref(key), ctypes.byref(alpha), ctypes.byref(attrs)):
         return alpha.value if attrs.value & LWA_ALPHA else 255
+    # UpdateLayeredWindow windows have WS_EX_LAYERED without LWA attributes and fail with ERROR_INVALID_PARAMETER.
+    if ctypes.get_last_error() == ERROR_INVALID_PARAMETER and (style & CLOAK_MASK) != CLOAK_MASK:
+        return 255
     return -1
 
 

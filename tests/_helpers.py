@@ -24,7 +24,7 @@ import time
 import unittest
 from unittest import mock
 
-from gemini_bus import cli, config as cfg, db, dock, dock_uia, executor, mcp_server as mcp_mod, startup, worker
+from gemini_bus import cli, config as cfg, db, dock, dock_uia, dock_uia_win32, executor, mcp_server as mcp_mod, startup, worker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_STATE_DIR = REPO_ROOT / 'state'
@@ -308,6 +308,13 @@ class IsolatedBusTestCase(unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.addCleanup(cfg._py_version_cache.clear)
+
+        def _clear_uia_caches() -> None:
+            with dock_uia_win32._EXE_HASH_LOCK:
+                dock_uia_win32._EXE_HASH_CACHE = None
+            dock_uia._cached_source_digest.cache_clear()
+
+        self.addCleanup(_clear_uia_caches)
         self.tmp = make_temp_dir('tmp_')
         self.addCleanup(rmtree_safe, self.tmp)
         self.app = self.tmp / 'app'
@@ -509,22 +516,32 @@ class FakeFastSubmitDriver:
         self.on_fast_submit = None
         self._lock = threading.Lock()
 
-    def ensure_running(self, visible=False, *, cancel_event=None, deadline=None):
+    def ensure_running(
+        self, visible: bool = False, *, cancel_event: threading.Event | None = None, deadline: float | None = None,
+    ) -> dict:
         if cancel_event is not None and cancel_event.is_set():
-            return {'ok': False, 'error': 'cancelled'}
+            return {'ok': False, 'cancelled': True, 'error': 'cancelled'}
         self.calls.append(('ensure_running', visible))
-        return self.inspect_state()
+        return {'ok': self.alive, **self.inspect_state()}
 
-    def inspect_state(self):
+    def inspect_state(self) -> dict:
         return {
-            'ok': self.alive, 'alive': self.alive, 'pid': self.pid, 'busy': self.busy,
+            'alive': self.alive, 'pid': self.pid, 'busy': self.busy,
             'logged_in': not self.needs_login, 'needs_login': self.needs_login,
-            'needs_approval': self.needs_approval, 'has_doc': True,
+            'needs_approval': self.needs_approval, 'approval_buttons': [],
+            'modal_blocked': False, 'modal_buttons': [],
+            'has_doc': True, 'iconic': False, 'has_input': True, 'has_send': True,
+            'input_has_draft': False, 'input_draft_len': 0, 'controls_summary': {},
+            'url': '', 'conversation_id': '',
             'current_model': self.current_model, 'ui_mode': 'task',
         }
 
-    def diagnose_uia(self, timeout=15.0):
-        return {**self.inspect_state(), 'model_label': self.current_model, 'landmarks': {}, 'doc_candidates': []}
+    def diagnose_uia(self, timeout: float = 15.0) -> dict:
+        return {
+            'ok': self.alive, **self.inspect_state(),
+            'window_visible': self.alive, 'model_label': self.current_model,
+            'landmarks': {}, 'doc_candidates': [],
+        }
 
     @contextmanager
     def temporary_primary_cloak(self, *, lease_seconds=None, deadline=None):
@@ -555,13 +572,17 @@ class FakeFastSubmitDriver:
         conversation_id: str = '',
         model: str = 'neon',
         return_to_original: bool = True,
-        cwd=None,
+        cwd: Path | str | None = None,
         pointer_text: str = '',
-        cancel_event=None,
-        deadline=None,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
     ) -> dict:
         if cancel_event is not None and cancel_event.is_set():
-            return {'ok': False, 'error': 'cancelled'}
+            return {'ok': False, 'submitted': False, 'cancelled': True, 'error': 'cancelled'}
+        if not isinstance(text, str) or not text.strip():
+            return {'ok': False, 'submitted': False, 'error': 'empty_message'}
+        if not new_conversation and (not isinstance(conversation_id, str) or not conversation_id.strip()):
+            return {'ok': False, 'submitted': False, 'error': 'invalid_conversation_id'}
         if pointer_text and self.mounted:
             text = pointer_text
         self.calls.append(('fast_submit_task', text, new_conversation, conversation_id, model))
@@ -628,8 +649,11 @@ class FakeFastSubmitDriver:
         }
 
     def inspect_conversation(
-        self, conversation_id: str, *, return_to_original: bool = True, cancel_event=None, deadline=None,
+        self, conversation_id: str, *, return_to_original: bool = True,
+        cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
+        if cancel_event is not None and cancel_event.is_set():
+            return {'ok': False, 'cancelled': True, 'error': 'cancelled', 'conversation_id': conversation_id, 'url': ''}
         self.calls.append(('inspect_conversation', conversation_id, bool(return_to_original)))
         self.inspect_conv_calls.append(conversation_id)
         if conversation_id in self.next_inspect_conv:
@@ -643,8 +667,15 @@ class FakeFastSubmitDriver:
         return res
 
     def stop_conversation(
-        self, conversation_id: str, *, return_to_original: bool = True, cancel_event=None, deadline=None,
+        self, conversation_id: str, *, return_to_original: bool = True,
+        cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
+        if cancel_event is not None and cancel_event.is_set():
+            return {'ok': False, 'stopped': False, 'cancelled': True, 'error': 'cancelled',
+                    'conversation_id': conversation_id, 'url': ''}
+        if not isinstance(conversation_id, str) or not conversation_id.strip():
+            return {'ok': False, 'stopped': False, 'error': 'invalid_conversation_id',
+                    'conversation_id': '', 'url': ''}
         self.calls.append(('stop_conversation', conversation_id, bool(return_to_original)))
         self.stop_conv_calls.append(conversation_id)
         self.stop_called.set()
@@ -793,8 +824,10 @@ def _dummy_window_main():
         line = b''
         while chunk := os.read(0, 1):
             if chunk == b'\n':
-                user.PostMessageW(hwnd, wm_app, commands.index(line.strip()), 0)
+                cmd = line.strip()
                 line = b''
+                if cmd in commands:
+                    user.PostMessageW(hwnd, wm_app, commands.index(cmd), 0)
             else:
                 line += chunk
         user.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE on parent EOF
@@ -925,7 +958,7 @@ def _dummy_window_pool_main():
             if chunk == b'\n':
                 cmd = line.strip()
                 line = b''
-                if cmd:
+                if cmd in commands:
                     user.PostThreadMessageW(main_tid, wm_app, commands.index(cmd), 0)
             else:
                 line += chunk
@@ -938,7 +971,7 @@ def _dummy_window_pool_main():
             raise ct.WinError(ct.get_last_error())
         if rc == 0:
             return
-        if msg.message == wm_app and not msg.hWnd:
+        if msg.message == wm_app and not msg.hWnd and 0 <= msg.wParam < len(commands):
             command = commands[msg.wParam]
             if command == b'create':
                 if active_hwnd:
@@ -1292,6 +1325,20 @@ _PS_REFLECTION_LOOP_B64 = base64.b64encode((
     "    } finally {\n"
     "        foreach ($__k in $__saved.Keys) {\n"
     "            [Environment]::SetEnvironmentVariable($__k, $__saved[$__k], 'Process')\n"
+    "        }\n"
+    "        if ($__type) {\n"
+    "            $__bf = [Reflection.BindingFlags]'Static,NonPublic,Public'\n"
+    "            foreach ($__reset in @(\n"
+    "                @('_cmdSw', $null),\n"
+    "                @('_cmdBudgetMs', [long]0),\n"
+    "                @('_cloakHwnd', [IntPtr]::Zero),\n"
+    "                @('_cloakPrevFg', [IntPtr]::Zero),\n"
+    "                @('_cloakPids', $null),\n"
+    "                @('_cloakFgLocked', $false)\n"
+    "            )) {\n"
+    "                $__f = $__type.GetField($__reset[0], $__bf)\n"
+    "                if ($__f) { try { $__f.SetValue($null, $__reset[1]) } catch {} }\n"
+    "            }\n"
     "        }\n"
     "        try { Set-Location -LiteralPath $__origCwd } catch {}\n"
     "        $Error.Clear()\n"
