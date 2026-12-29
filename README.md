@@ -26,7 +26,7 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 
 ## Task Mode 与会话
 
-提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。`result.md` 支持增量追加，仅在连续两次轮询内容稳定且末行为独立 `DONE` 时判定完成；若已写入非空内容但尚未写 `DONE` 且界面空闲，程序会自动在同一会话中催促续写（最多 2 次，仍缺失则标记 `missing_done_marker` 并支持后续迟到 `DONE` 自动对账）。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执及 `result.md` 活跃增长做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。仅在未落盘 `result.md` 时，程序会在连续 2 次（动作栏计数增长或无整型计数）或 3 次（虚拟化动作栏计数不变）稳定空闲检查后返回界面回复（`reply_source: "uia"`）。
+提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。`result.md` 支持增量追加，仅在连续两次轮询内容稳定且末行为独立 `DONE` 时判定完成；若已写入非空内容但尚未写 `DONE` 且界面空闲，程序会自动在同一会话中催促续写（连续无进展最多 2 次、有字节增长时累计最多 4 次，仍缺失则标记 `missing_done_marker` 并支持后续迟到 `DONE` 自动对账且标记 `reconciled: true`）。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执及 `result.md` 活跃增长做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。仅在未落盘 `result.md` 时，程序会在连续 2 次（动作栏计数增长或无整型计数）或 3 次（虚拟化动作栏计数不变）稳定空闲检查后返回界面回复（`reply_source: "uia"`）。
 
 ```powershell
 .\gemini-bus.cmd dock run "检查构建失败的原因" --cwd "<project-dir>" --timeout 300 --json

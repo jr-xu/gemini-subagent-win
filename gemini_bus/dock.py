@@ -56,7 +56,8 @@ _INLINE_PROMPT_MAX_CHARS = 6000
 _MAX_REQUEST_ID_LEN = 128
 _DONE_TRIM = '`*_ \t\r'
 _DONE_TAIL_BYTES = 4096
-_MAX_CONTINUE_NUDGES = 2
+_MAX_NO_PROGRESS_NUDGES = 2
+_MAX_TOTAL_NUDGES = 4
 DEFAULT_STATUS_WAIT_CAP = 165.0
 DEFAULT_DOCK_MODEL = 'neon'
 SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
@@ -1439,9 +1440,9 @@ class GeminiDockService:
             finished_at=finished_at, model=model, reconcile=reconcile,
         )
 
-    def _reconcile_result(self, row: dict) -> None:
+    def _reconcile_result(self, row: dict) -> bool:
         if not row.get('cwd') or not row.get('result_path') or self.db.read_only:
-            return
+            return False
         root, path = Path(row['cwd']), Path(row['result_path'])
 
         def result_signature() -> tuple[int, int] | None:
@@ -1454,22 +1455,25 @@ class GeminiDockService:
         try:
             signature = result_signature()
             if signature is None:
-                return
+                return False
             time.sleep(self._RESULT_STABILITY_DELAY)
             if result_signature() != signature:
-                return
+                return False
             reply, error, _, read = _read_result_file_checked(path, root_dir=root, expected_signature=signature)
         except (OSError, ValueError):
-            return
+            return False
         if error or not read or not reply or not _has_done_marker(reply):
-            return
+            return False
         with self._state_lock:
             saved, _ = self._commit_reply(
                 row['task_id'], reply_text=reply, reply_source='result_file', summary=_summarize_reply(reply),
                 finished_at=utc_now(), reconcile=True,
             )
         if saved:
-            self._log_event(row['task_id'], 'reconciled', previous_status=row.get('status', ''), reply_chars=len(reply))
+            prev = str(row.get('status') or '')
+            self._log_event(row['task_id'], 'reconciled', previous_status=prev, reply_chars=len(reply))
+            return prev not in ('queued', 'running')
+        return False
 
     def get_task_status(self, task_id: str) -> dict:
         if not isinstance(task_id, str) or not task_id.strip():
@@ -1479,6 +1483,7 @@ class GeminiDockService:
                 'error_code': 'invalid_task_id',
                 'error_message': '请提供非空的任务 ID。',
             }
+        reconciled = False
         row = self.db.get_dock_task(task_id.strip())
         if row:
             reconcile = _can_reconcile_result_row(row)
@@ -1486,7 +1491,7 @@ class GeminiDockService:
                 row['status'] == 'cancelled' and not row.get('finished_at')
             )
             if reconcile:
-                self._reconcile_result(row)
+                reconciled = self._reconcile_result(row)
             if live:
                 self._reap_stale_dock_tasks()
             if reconcile or live:
@@ -1520,6 +1525,8 @@ class GeminiDockService:
             out.pop('ambiguous', None)
         out['host_commands'] = bool(out.get('host_commands', 1))
         out['found'] = True
+        if reconciled and row['status'] == 'completed':
+            out['reconciled'] = True
         out['stop_confirmed'] = _dock_stop_confirmed(row)
         _flag_missing_uia_result(out)
         _attach_result_progress(out)
@@ -2234,10 +2241,10 @@ class GeminiDockService:
         channel = resolved_cwd / CHANNEL_SUBDIR
         last_receipt = _latest_receipt_mtime(channel) if mounted else None
         deferred_checks = 0
-        watch_state = {'has_partial': False, 'last_growth': time.monotonic()}
+        watch_state = {'has_partial': False, 'last_growth': time.monotonic(), 'size': 0}
         stable_candidate = ''
         stable_hits = 0
-        continue_nudges = 0
+        nudge_state = {'total': 0, 'no_progress': 0, 'last_size': 0}
         norm_base = ' '.join(baseline_reply.split())
 
         def defer_check() -> bool:
@@ -2306,10 +2313,11 @@ class GeminiDockService:
                         return self._end_wait(active_entry, finish)
                     return self._ensure_cancelled_stopped(active_entry, self._finish_if_blocked(session, other_tab, finish))
                 if not expired and watch_state['has_partial']:
-                    nudge_out, continue_nudges = self._maybe_nudge_incomplete_result(
+                    nudge_out = self._maybe_nudge_incomplete_result(
                         state=state, active_entry=active_entry, resolved_cwd=resolved_cwd, result_path=result_path,
-                        session=session, continue_nudges=continue_nudges, combined_cancel=combined_cancel,
-                        heartbeat=heartbeat, cancelled=cancelled, deadline=deadline, finish=finish,
+                        session=session, nudge_state=nudge_state, current_size=watch_state['size'],
+                        combined_cancel=combined_cancel, heartbeat=heartbeat, cancelled=cancelled,
+                        deadline=deadline, finish=finish,
                     )
                     if nudge_out:
                         return nudge_out
@@ -2356,34 +2364,42 @@ class GeminiDockService:
 
     def _maybe_nudge_incomplete_result(
         self, *, state: dict, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
-        continue_nudges: int, combined_cancel: threading.Event | _CombinedCancelEvent,
+        nudge_state: dict, current_size: int, combined_cancel: threading.Event | _CombinedCancelEvent,
         heartbeat: Callable[[], bool], cancelled: Callable[[], bool], deadline: float, finish: Callable[..., dict],
-    ) -> tuple[dict | None, int]:
+    ) -> dict | None:
         idle = state.get('ok') is not False and not state.get('error') and state.get('busy') is False
         action_count = state.get('response_action_count')
         has_actions = bool(state.get('has_response_actions')) or (type(action_count) is int and action_count > 0)
         if not (idle and has_actions):
-            return None, continue_nudges
-        if continue_nudges >= _MAX_CONTINUE_NUDGES:
+            return None
+        if current_size > nudge_state['last_size']:
+            nudge_state['no_progress'] = 0
+        if nudge_state['no_progress'] >= _MAX_NO_PROGRESS_NUDGES or nudge_state['total'] >= _MAX_TOTAL_NUDGES:
             return finish(
                 'failed', error_code='missing_done_marker', stop_confirmed=True,
                 error_message=(
-                    f'任务已停止生成且经 {continue_nudges} 次续推后仍未在 result.md 末尾写入独立 DONE，'
+                    f'任务已停止生成且经 {nudge_state["total"]} 次续推'
+                    f'（连续无进展 {nudge_state["no_progress"]} 次）后仍未在 result.md 末尾写入独立 DONE，'
                     f'请检查 {result_path}。'
                 ),
-            ), continue_nudges
+            )
         nudge_res = self._send_continue_nudge(
             active_entry, resolved_cwd, result_path, session, combined_cancel, heartbeat, cancelled, deadline,
         )
         if nudge_res.get('cancelled') or nudge_res.get('error') == 'cancelled' or cancelled():
-            return self._end_wait(active_entry, finish), continue_nudges
+            return self._end_wait(active_entry, finish)
         if _is_blocked_state(nudge_res):
             blocked = self._finish_if_blocked(session, nudge_res, finish)
-            return self._ensure_cancelled_stopped(active_entry, blocked), continue_nudges
+            return self._ensure_cancelled_stopped(active_entry, blocked)
         if nudge_res.get('ok'):
-            continue_nudges += 1
-            self._log_event(active_entry['task_id'], 'continue_nudge', nudge=continue_nudges)
-        return None, continue_nudges
+            nudge_state['total'] += 1
+            nudge_state['no_progress'] += 1
+            nudge_state['last_size'] = current_size
+            self._log_event(
+                active_entry['task_id'], 'continue_nudge',
+                nudge=nudge_state['total'], no_progress=nudge_state['no_progress'], result_bytes=current_size,
+            )
+        return None
 
     def _send_continue_nudge(
         self, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
@@ -2575,6 +2591,7 @@ class GeminiDockService:
             result = check_result(expired=expired)
             if watch_state is not None:
                 watch_state['has_partial'] = (not file_missing) and (last_signature is not None)
+                watch_state['size'] = last_signature[0] if watch_state['has_partial'] and last_signature else 0
             no_usable_file = last_signature is None or last_signature == incomplete_signature
             return result, no_usable_file, file_missing
 

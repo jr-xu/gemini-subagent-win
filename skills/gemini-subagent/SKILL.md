@@ -15,7 +15,7 @@ description: >-
 
 # Gemini Subagent
 
-Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server. Each task briefly borrows the window (~5s) to submit in Task Mode (default `model: "neon"`), restores the view, and detects completion once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2x and UIA chat fallback when no file is created).
+Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server. Each task briefly borrows the window (~5s) to submit in Task Mode (default `model: "neon"`), restores the view, and detects completion once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2 no-progress / 4 total and UIA chat fallback when no file is created).
 
 **Token-offloading first**: Keep the host an ultra-thin control plane and final gate. Move heavy reading, adversarial verification, and synthesis to `gemini.app`. Never pre-read large files, ingest bulky intermediate reports, or spawn host LLM agents for polling, slice verification, synthesis, or automatic local fallback. Skip delegation only for trivial 1-step lookups, exact tiny edits, or local-only tools/credentials/pushes.
 

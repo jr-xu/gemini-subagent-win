@@ -258,7 +258,8 @@ class TestDockService(IsolatedBusTestCase):
         Path(running['result_path']).write_bytes(b'late answer\nDONE\n')
         done = self.svc.get_task_status(tid)
         self.assertEqual((done['status'], done['reply_text'], done['turns']), ('completed', 'late answer\nDONE', 1))
-        self.assertEqual(self.svc.get_task_status(tid), done)
+        self.assertIs(done.get('reconciled'), True)
+        self.assertEqual(self.svc.get_task_status(tid), {k: v for k, v in done.items() if k != 'reconciled'})
 
     def test_reaped_local_task_does_not_block_followup_before_watcher_exits(self):
         self.svc._DISK_POLL_INTERVAL = 0.01
@@ -1395,7 +1396,8 @@ class TestDockService(IsolatedBusTestCase):
         self.assertTrue(done['ok'])
         self.assertEqual((done['status'], done['reply_source'], done['turns']), ('completed', 'result_file', 1))
         self.assertEqual((done['reply_text'], done['error_code'], done['error_message']), ('Approved report\nDONE', '', ''))
-        self.assertEqual(self.svc.get_task_status(tid), done)
+        self.assertIs(done.get('reconciled'), True)
+        self.assertEqual(self.svc.get_task_status(tid), {k: v for k, v in done.items() if k != 'reconciled'})
 
     def test_status_reconciles_results_arriving_after_startup_reaps_tasks(self):
         for tid, status, pid, heartbeat in (
@@ -1424,7 +1426,8 @@ class TestDockService(IsolatedBusTestCase):
                     self.assertEqual((done['status'], done['turns']), ('completed', 3))
                     self.assertEqual((done['reply_source'], done['reply_text']), ('result_file', 'late reply\nDONE'))
                     self.assertEqual((done['error_code'], done['error_message']), ('', ''))
-                    self.assertEqual(restarted.get_task_status(tid), done)
+                    self.assertIs(done.get('reconciled'), True)
+                    self.assertEqual(restarted.get_task_status(tid), {k: v for k, v in done.items() if k != 'reconciled'})
             reap.assert_not_called()
 
     def test_status_reconciles_only_safe_late_result_after_timeout(self):
@@ -1449,7 +1452,8 @@ class TestDockService(IsolatedBusTestCase):
         done = self.svc.get_task_status('late')
         self.assertEqual((done['status'], done['turns'], done['error_code']), ('completed', 1, ''))
         self.assertEqual((done['reply_source'], done['reply_text']), ('result_file', 'late reply\nDONE'))
-        self.assertEqual(self.svc.get_task_status('late'), done)
+        self.assertIs(done.get('reconciled'), True)
+        self.assertEqual(self.svc.get_task_status('late'), {k: v for k, v in done.items() if k != 'reconciled'})
 
     def test_status_preserves_explicit_interruption_even_if_reason_changes_during_reconciliation(self):
         path = self.proj / 'result.md'
@@ -1546,8 +1550,12 @@ class TestDockService(IsolatedBusTestCase):
             self.assertEqual((done['error_code'], done['error_message']), ('', ''))
             self.assertTrue(done['finished_at'])
             self.assertFalse(self.svc._find_busy_session_task('disk'))
+            if status == 'cancelled':
+                self.assertIs(done.get('reconciled'), True)
+            else:
+                self.assertNotIn('reconciled', done)
             path.unlink()
-            self.assertEqual(self.svc.get_task_status(tid), done)
+            self.assertEqual(self.svc.get_task_status(tid), {k: v for k, v in done.items() if k != 'reconciled'})
 
         path.write_bytes(b'late result\nDONE\n')
         self.db.create_dock_task(dict(task_id='confirmed', session_id='disk', status='cancelled',
@@ -3044,7 +3052,9 @@ class TestDockService(IsolatedBusTestCase):
         reconciled = svc.get_task_status(failed['task_id'])
         self.assertTrue(reconciled['ok'])
         self.assertEqual(reconciled['status'], 'completed')
+        self.assertIs(reconciled.get('reconciled'), True)
         self.assertEqual(reconciled['reply_text'], 'partial without done\nDONE')
+        self.assertNotIn('reconciled', svc.get_task_status(failed['task_id']))
 
         # 4. Idle auto-nudge succeeds when Gemini appends DONE on nudge #1.
         driver2 = FakeFastSubmitDriver()
@@ -3081,6 +3091,31 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual((timed['status'], timed['error_code']), ('timed_out', 'timed_out'))
         self.assertEqual(timed.get('result_has_done'), False)
         self.assertGreater(timed.get('result_bytes', 0), 0)
+
+        # 6. Byte growth between nudges resets no-progress budget up to _MAX_TOTAL_NUDGES (4).
+        driver4 = FakeFastSubmitDriver()
+        driver4.mounted = True
+        holder4: list[Path] = []
+
+        def on_sub4(rec):
+            n = len(driver4.fast_submits)
+            if n == 1:
+                holder4.append(rec['result_path'])
+                rec['result_path'].write_text('chapter 1\n', encoding='utf-8')
+            else:
+                prev = holder4[0].read_text(encoding='utf-8')
+                holder4[0].write_text(f'{prev}chapter {n}\n', encoding='utf-8')
+
+        driver4.on_fast_submit = on_sub4
+        driver4.next_inspect_conv['*'] = {'ok': True, 'busy': False, 'has_response_actions': True, 'last_reply': 'chat'}
+        svc4 = dock_mod.GeminiDockService(db=self.db, driver=driver4, cfg=self.cfg)
+        svc4._DISK_POLL_INTERVAL = 15.0
+        svc4._MOUNTED_HEALTH_CHECK_AFTER = 15.0
+        svc4._MOUNTED_HEALTH_RECHECK_INTERVAL = 15.0
+        capped = svc4.run_task('growing chapters', cwd=str(self.proj), wait=True, timeout=2000.0, cancel_event=threading.Event())
+        self.assertEqual((capped['status'], capped['error_code']), ('failed', 'missing_done_marker'))
+        # 1 initial submit + 4 nudges (each followed by byte growth resetting no_progress) = 5 fast_submits total.
+        self.assertEqual(len(driver4.fast_submits), 5)
 
     def test_recursion_guard_blocks_run_task_and_followup(self):
         with mock.patch.dict(os.environ, {cfg_mod.ENV_IN_HOST_COMMAND: '1'}, clear=False):
