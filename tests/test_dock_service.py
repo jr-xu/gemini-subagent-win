@@ -231,6 +231,85 @@ class TestDockService(IsolatedBusTestCase):
             self.assertFalse(self.svc.cancel_task('retry')['cancelled'])
         self.assertEqual(stop.call_args_list, [mock.call('target777')] * 2)
 
+    def test_cancel_after_watcher_stop_confirms_without_second_stop(self):
+        self.db.create_dock_task(dict(task_id='stopped', status='running'))
+        entry = dict(task_id='stopped', conversation_id='conv123', submitted=True, cancel_event=threading.Event())
+        self.svc._active_tasks['stopped'] = entry
+        self.svc._stop_once(entry)
+        self.assertTrue(entry['stop_dispatched'])
+        self.assertEqual(self.db.get_dock_task('stopped')['status'], 'running')
+        self.assertTrue(self.svc.cancel_task('stopped')['stop_confirmed'])
+        row = self.svc.get_task_status('stopped')
+        self.assertEqual((row['status'], row['stop_confirmed']), ('cancelled', True))
+        self.assertTrue(row['finished_at'])
+        self.assertEqual(self.driver.stop_conv_calls, ['conv123'])
+
+    def test_watcher_stop_confirms_cancellation_written_during_driver_call(self):
+        self.db.create_dock_task(dict(task_id='stopping', status='running'))
+        other = self.enterContext(db_mod.BusDB(self.db.path))
+        stop = self.driver.stop_conversation
+
+        def cancel_during_stop(*args, **kwargs):
+            other.update_dock_task('stopping', expected_status='running', status='cancelled', finished_at='')
+            return stop(*args, **kwargs)
+
+        with mock.patch.object(self.driver, 'stop_conversation', side_effect=cancel_during_stop):
+            self.svc._stop_once(dict(task_id='stopping', conversation_id='conv123'))
+        row = other.get_dock_task('stopping')
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertTrue(row['finished_at'])
+        self.assertFalse(other.list_active_dock_tasks())
+
+    def test_queued_followup_does_not_supersede_targeted_stop(self):
+        self.db.create_dock_session(dict(session_id='session', conversation_id='conv123'))
+        self.db.create_dock_task(dict(task_id='current', session_id='session', status='running'))
+        self.db.create_dock_task(dict(task_id='next', session_id='session', status='queued'))
+        self.svc._active_tasks['next'] = dict(task_id='next', session_id='session', status='queued')
+        result = self.svc.cancel_task('current')
+        self.assertTrue(result['stop_confirmed'], result)
+        self.assertEqual(self.driver.stop_conv_calls, ['conv123'])
+        self.assertEqual(self.db.get_dock_task('next')['status'], 'queued')
+
+    def test_cancel_stale_active_entry_reports_actual_terminal_status(self):
+        for status, submitted in (('completed', True), ('failed', False)):
+            with self.subTest(status=status):
+                tid = 'stale-' + status
+                self.db.create_dock_task(dict(task_id=tid, status=status, finished_at=cfg_mod.utc_now()))
+                self.svc._active_tasks[tid] = dict(
+                    task_id=tid, status='running', submitted=submitted,
+                    conversation_id='conv123', cancel_event=threading.Event(),
+                )
+                result = self.svc.cancel_task(tid)
+                self.assertTrue(result['ok'] and result['stop_confirmed'], result)
+                self.assertFalse(result['cancelled'])
+                self.assertEqual((result['task_id'], result['status']), (tid, status))
+                self.assertIn(status, result['message'])
+        self.assertFalse(self.driver.stop_conv_calls)
+
+    def test_cancel_reports_completion_that_wins_before_or_during_stop(self):
+        def finish_and_stop(*args, **kwargs):
+            self.svc._commit_reply(tid, reply_text='done', reply_source='result_file', summary='done',
+                                   finished_at=cfg_mod.utc_now(), reconcile=True)
+            return stop(*args, **kwargs)
+
+        for method in ('_stop_task_under_lock', '_stop_driver_locked'):
+            stop = getattr(self.svc, method)
+            with mock.patch.object(self.svc, method, side_effect=finish_and_stop):
+                for local in (True, False):
+                    with self.subTest(local=local, method=method):
+                        tid = f'race-{local}-{method}'
+                        self.db.create_dock_session(dict(session_id=tid, conversation_id=tid))
+                        self.db.create_dock_task(dict(task_id=tid, session_id=tid, status='running'))
+                        if local:
+                            self.svc._active_tasks[tid] = dict(task_id=tid, submitted=True, conversation_id=tid,
+                                                               cancel_event=threading.Event())
+                        result = self.svc.cancel_task(tid)
+                        self.assertTrue(result['ok'] and result['stop_confirmed'], result)
+                        self.assertFalse(result['cancelled'])
+                        self.assertEqual((result['task_id'], result['status']), (tid, 'completed'))
+                        self.assertEqual(self.db.get_dock_task(tid)['reply_text'], 'done')
+                        self.assertEqual(tid in self.driver.stop_conv_calls, method == '_stop_driver_locked')
+
     def test_four_stops_share_bounded_lock_budgets_and_individual_deadlines(self):
         tids = [f'stop{i}' for i in range(4)]
         for tid in tids:
@@ -939,6 +1018,49 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertFalse(self.svc._watchers)
         self.assertEqual(self.driver.stop_conv_calls, [out['conversation_id']])
 
+    def test_status_reconciles_result_after_approval_watcher_exits(self):
+        self.driver.on_fast_submit = None
+        self.driver.mounted = False
+        self.driver.next_inspect_conv['*'] = dict(ok=True, needs_approval=True)
+        self.svc._UNMOUNTED_APPROVAL_CHECK_AFTER = 0
+        self.addCleanup(self.svc.cancel_task)
+        running = self.svc.run_task('review', cwd=str(self.proj), wait=False)
+        tid = running['task_id']
+        self.svc.join_watchers(timeout=3)
+        self.assertNotIn(tid, self.svc._watchers)
+        blocked = self.svc.get_task_status(tid)
+        self.assertEqual((blocked['status'], blocked['turns']), ('needs_approval', 0))
+        self.assertTrue(blocked['error_code'] and blocked['error_message'])
+
+        Path(running['result_path']).write_text('Approved report', encoding='utf-8')
+        done = self.svc.get_task_status(tid)
+        self.assertTrue(done['ok'])
+        self.assertEqual((done['status'], done['reply_source'], done['turns']), ('completed', 'result_file', 1))
+        self.assertEqual((done['reply_text'], done['error_code'], done['error_message']), ('Approved report', '', ''))
+        self.assertEqual(self.svc.get_task_status(tid), done)
+
+    def test_status_defers_changed_result_until_next_stable_poll(self):
+        path = self.proj / 'result.md'
+        self.db.create_dock_task(dict(task_id='writing', status='running', cwd=str(self.proj), result_path=str(path)))
+        path.write_bytes(b'partial')
+        with (
+            mock.patch.object(dock_mod, 'time', wraps=time) as clock,
+            mock.patch.object(dock_mod, '_read_result_file_checked', wraps=dock_mod._read_result_file_checked) as read,
+        ):
+            clock.sleep.side_effect = lambda _: path.write_bytes(b'complete report')
+            self.assertEqual(self.svc.get_task_status('writing')['status'], 'running')
+            clock.sleep.assert_called_once_with(0.15)
+            read.assert_not_called()
+            st = path.lstat()
+            clock.sleep.side_effect = lambda _: os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            self.assertEqual(self.svc.get_task_status('writing')['status'], 'running')
+            read.assert_not_called()
+            clock.sleep.side_effect = None
+            done = self.svc.get_task_status('writing')
+            st = path.lstat()
+            read.assert_called_once_with(path, root_dir=self.proj, expected_signature=(st.st_size, st.st_mtime_ns))
+        self.assertEqual((done['status'], done['reply_text']), ('completed', 'complete report'))
+
     def test_status_and_watcher_race_commits_one_turn_and_releases_session(self):
         self.addCleanup(self.svc.cancel_task)
         other_db = self.enterContext(db_mod.BusDB(self.db.path))
@@ -949,7 +1071,7 @@ class TestDockService(IsolatedBusTestCase):
 
         def read_then_pause(*args, **kwargs):
             result = original(*args, **kwargs)
-            if kwargs.get('expected_signature'):
+            if not watcher_read.is_set():
                 watcher_read.set()
                 release.wait(5)
             else:
@@ -1025,6 +1147,8 @@ class TestDockService(IsolatedBusTestCase):
         outside.write_bytes(b'not in the project')
         self.db.update_dock_task('pending', result_path=str(outside))
         self.assertEqual(self.svc.get_task_status('pending')['status'], 'running')
+        path.write_bytes(b'valid')
+        self.db.update_dock_task('pending', result_path=str(path))
         for error in (OSError, ValueError, FileNotFoundError):
             with mock.patch.object(dock_mod, '_read_result_file_checked', side_effect=error):
                 self.assertEqual(self.svc.get_task_status('pending')['status'], 'running')
@@ -1101,6 +1225,7 @@ class TestDockService(IsolatedBusTestCase):
         record = self.driver.fast_submits[-1]
         for text in (record['text'], record['prompt_path'].read_text(encoding='utf-8')):
             self.assertIn(prompt, text)
+            self.assertIn('Only when the task requires running host commands', text)
             self.assertIn(str(folder / 'prompt.md'), text)
             self.assertIn(str(folder / 'result.md'), text)
             for sub in ('in', 'out'):
@@ -1131,6 +1256,23 @@ class TestDockService(IsolatedBusTestCase):
                     self.assertEqual(text, dock_mod._render_inline_bus_message(
                         self.proj, prompt_path, result_path, prompt,
                     ))
+
+    def test_legacy_submit_selects_pointer_only_for_mounted_folder(self):
+        PollClock(self)
+        original = self.driver.fast_submit_task
+
+        def legacy_submit(text, *, new_conversation, conversation_id, model, return_to_original):
+            return original(text, new_conversation=new_conversation, conversation_id=conversation_id,
+                            model=model, return_to_original=return_to_original)
+
+        with mock.patch.object(self.driver, 'fast_submit_task', legacy_submit):
+            for mounted in (True, False):
+                self.driver.mounted = mounted
+                result = self.svc.run_task('x' * 6001 + 'TAIL', cwd=str(self.proj))
+                self.assertTrue(result['ok'], result)
+                text = self.driver.fast_submits[-1]['text']
+                self.assertEqual(f"`view_file` on `{result['prompt_path']}`" in text, mounted)
+                self.assertEqual(text.endswith('TAIL'), not mounted)
 
     def test_large_prompt_waits_for_locked_driver_and_preserves_inline_fallback(self):
         PollClock(self)
@@ -1228,8 +1370,10 @@ class TestDockService(IsolatedBusTestCase):
             'url': 'https://gemini.google.com/app/unrelated999',
             'conversation_id': 'unrelated999',
         }
-        r_fail = self.svc.run_task('Will fail send', cwd=str(self.proj))
+        r_fail = self.svc.run_task('Will fail send', cwd=str(self.proj), new_chat=True)
         self.assertFalse(r_fail['ok'])
+        self.assertIn('等待完成', r_fail['error_message'])
+        self.assertNotIn('新建会话', r_fail['error_message'])
         self.assertEqual(r_fail['conversation_id'], '')
         sess_fail = self.db.get_dock_session(r_fail['session_id'])
         self.assertEqual(sess_fail['conversation_id'], '')

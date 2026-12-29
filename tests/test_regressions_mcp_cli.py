@@ -1182,7 +1182,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
             # Stray sensitive fields must never leak through service output.
             'last_reply': 'SECRET_REPLY', 'reply_text': 'SECRET_BODY', 'input_text': 'SECRET_DRAFT',
         }
-        with mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=raw) as diag:
+        with mock.patch.object(self.driver, 'diagnose_uia', return_value=raw) as diag:
             res = self.service.diagnose_uia()
         diag.assert_called_once()
         self.assertTrue(res['ok'])
@@ -1195,7 +1195,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         # Minimized no-doc snapshot without error remains ok=True with alive=True, iconic=True.
         with mock.patch.object(
-            self.driver, 'diagnose_uia', create=True,
+            self.driver, 'diagnose_uia',
             return_value={'ok': False, 'has_doc': False, 'iconic': True, 'window_visible': False},
         ):
             minimized = self.service.diagnose_uia()
@@ -1206,7 +1206,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         # Driver error and exception both map to ok=False with structured error_code.
         with mock.patch.object(
-            self.driver, 'diagnose_uia', create=True,
+            self.driver, 'diagnose_uia',
             return_value={'ok': False, 'alive': False, 'error': 'dock_not_running', 'message': '未运行'},
         ):
             not_running = self.service.diagnose_uia()
@@ -1214,7 +1214,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertFalse(not_running['alive'])
         self.assertEqual((not_running['error_code'], not_running['error_message']), ('dock_not_running', '未运行'))
 
-        with mock.patch.object(self.driver, 'diagnose_uia', create=True, side_effect=RuntimeError('boom')):
+        with mock.patch.object(self.driver, 'diagnose_uia', side_effect=RuntimeError('boom')):
             failed = self.service.diagnose_uia()
         self.assertFalse(failed['ok'])
         self.assertEqual(failed['error_code'], 'diagnose_failed')
@@ -1222,7 +1222,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         # Config error fails closed without invoking driver.
         bad_svc = dock.GeminiDockService(db=self.db, driver=self.driver, cfg={'_config_error': 'broken config'})
-        with mock.patch.object(self.driver, 'diagnose_uia', create=True) as diag_bad:
+        with mock.patch.object(self.driver, 'diagnose_uia') as diag_bad:
             cfg_res = bad_svc.diagnose_uia()
         self.assertFalse(cfg_res['ok'])
         self.assertEqual(cfg_res['error_code'], 'config_error')
@@ -1230,7 +1230,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
     def test_diagnose_uia_reports_borrow_in_progress_on_inprocess_and_cross_process_locks(self):
         with (
-            mock.patch.object(self.driver, 'diagnose_uia', create=True) as diag,
+            mock.patch.object(self.driver, 'diagnose_uia') as diag,
             self.service._dispatch_lock,
         ):
             res_local = self.service.diagnose_uia()
@@ -1242,7 +1242,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         other = dock.GeminiDockService(db=self.db, driver=self.driver, cfg={'max_timeout': 120})
         other._BORROW_PROBE_TIMEOUT = 0.02
         with (
-            mock.patch.object(self.driver, 'diagnose_uia', create=True) as diag_xproc,
+            mock.patch.object(self.driver, 'diagnose_uia') as diag_xproc,
             cfg.single_instance_lock(self.service._dock_lock_path()),
         ):
             res_xproc = other.diagnose_uia()
@@ -1266,7 +1266,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         # 1. Healthy default smoke_check (test_cloak=False) skips cloak and never mutates chats.
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=diag_ok),
+            mock.patch.object(self.driver, 'diagnose_uia', return_value=diag_ok),
             mock.patch.object(self.driver, 'temporary_primary_cloak', wraps=self.driver.temporary_primary_cloak) as cloak,
         ):
             res = self.service.smoke_check(test_cloak=False)
@@ -1283,7 +1283,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         # 2. test_cloak=True runs clean temporary_primary_cloak roundtrip and verifies is_primary_cloaked is False.
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=diag_ok),
+            mock.patch.object(self.driver, 'diagnose_uia', return_value=diag_ok),
             mock.patch.object(self.driver, 'temporary_primary_cloak', wraps=self.driver.temporary_primary_cloak) as cloak,
         ):
             res_cloak = self.service.smoke_check(test_cloak=True)
@@ -1302,7 +1302,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=diag_ok),
+            mock.patch.object(self.driver, 'diagnose_uia', return_value=diag_ok),
             mock.patch.object(self.driver, 'temporary_primary_cloak', side_effect=stuck_cloak),
         ):
             try:
@@ -1315,7 +1315,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=diag_ok),
+            mock.patch.object(self.driver, 'diagnose_uia', return_value=diag_ok),
             mock.patch.object(
                 self.driver, 'temporary_primary_cloak',
                 return_value=nullcontext({'ok': True, 'cloaked': False, 'already_foreground': True}),
@@ -1328,7 +1328,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=diag_ok),
+            mock.patch.object(self.driver, 'diagnose_uia', return_value=diag_ok),
             mock.patch.object(self.driver, 'temporary_primary_cloak', side_effect=RuntimeError('cloak boom')),
         ):
             res_exc = self.service.smoke_check(test_cloak=True)
@@ -1339,7 +1339,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         # 4. Active borrow skips diagnose_uia & cloak_roundtrip without colliding.
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True) as diag_mock,
+            mock.patch.object(self.driver, 'diagnose_uia') as diag_mock,
             mock.patch.object(self.driver, 'temporary_primary_cloak') as cloak_mock,
             self.service._dispatch_lock,
         ):
@@ -1356,7 +1356,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
             mock.patch.object(dock, 'worker_is_alive', return_value=(False, {})),
             mock.patch.object(self.driver, 'inspect_state', return_value={'alive': False}),
             mock.patch.object(
-                self.driver, 'diagnose_uia', create=True,
+                self.driver, 'diagnose_uia',
                 return_value={'ok': False, 'alive': False, 'error': 'dock_not_running', 'message': '未运行'},
             ),
             mock.patch.object(self.driver, 'temporary_primary_cloak') as cloak_not_run,
@@ -1377,7 +1377,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         }
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=diag_missing),
+            mock.patch.object(self.driver, 'diagnose_uia', return_value=diag_missing),
         ):
             res_warn = self.service.smoke_check()
         self.assertTrue(res_warn['ok'])
@@ -1528,7 +1528,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         with (
             mock.patch.object(dock, 'worker_is_alive', return_value=(True, {})),
-            mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=diag_ok),
+            mock.patch.object(self.driver, 'diagnose_uia', return_value=diag_ok),
             mock.patch.object(self.driver, 'temporary_primary_cloak', side_effect=cloak_leaving_state_file),
         ):
             res = self.service.smoke_check(test_cloak=True)
@@ -2068,7 +2068,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
             }],
             'landmarks': {},
         }
-        with mock.patch.object(self.driver, 'diagnose_uia', create=True, return_value=raw_diag):
+        with mock.patch.object(self.driver, 'diagnose_uia', return_value=raw_diag):
             diag = self.service.diagnose_uia()
         self.assertEqual(diag['url'], 'https://gemini.google.com/app/diag1')
         self.assertEqual(diag['doc_candidates'], [{

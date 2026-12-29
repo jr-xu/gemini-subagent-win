@@ -444,7 +444,7 @@ class TestMCPServer(MCPCase):
                 args.update(options)
                 self.assertFalse(server.handle_request(msg)['result']['isError'])
                 self.assertIs(fn.call_args.kwargs['wait'], options.get('wait', True))
-        for term in ('stop_confirmed', 'result.md'):
+        for term in ('stop_confirmed', 'result.md', 'queued', 'running', 'needs_approval', 'unconfirmed cancelled'):
             self.assertIn(term, definitions['gemini_task_status']['description'])
 
     def test_async_mcp_detaches_finished_rpc_and_joins_watchers_on_eof(self):

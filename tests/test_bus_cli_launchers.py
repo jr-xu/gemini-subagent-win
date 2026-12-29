@@ -1696,7 +1696,7 @@ class Windows(unittest.TestCase):
         # 1. A2-03: cmd_doctor checks _check_reparse_targets_safe on allowed_roots before is_dir()
         #    and checks assert_real_dir_ancestors(WORKER_LOG.parent) before WORKER_LOG.lstat()
         ok_acl = lambda d: {'ok': True, 'path': str(d), 'warnings': [], 'remediation': ''}
-        cfg_mod.save_config({'allowed_roots': [str(self.proj_a)]})
+        cfg_mod.save_config({'allowed_roots': [str(self.proj_a)], 'attached_projects': [str(self.proj_b)]})
         orig_is_dir = Path.is_dir
         probed_dirs: list[Path] = []
 
@@ -1707,14 +1707,18 @@ class Windows(unittest.TestCase):
         with (
             mock.patch.object(cli, 'check_dir_acl', side_effect=ok_acl),
             mock.patch.object(cfg_mod, 'check_app_root_acl', side_effect=ok_acl),
-            mock.patch.object(cli, '_check_reparse_targets_safe', return_value=(False, '拒绝 UNC 联接')),
+            mock.patch.object(cli, '_check_reparse_targets_safe', return_value=(False, '拒绝 UNC 联接')) as unsafe,
+            mock.patch.object(cfg_mod, '_check_reparse_targets_safe', unsafe),
             mock.patch.object(Path, 'is_dir', spy_is_dir),
         ):
             rc, out, err = self._cli('doctor', '--read-only', '--json')
         self.assertEqual(rc, 0, err)
         rep = json.loads(out)
         self.assertNotIn(self.proj_a, probed_dirs)
+        self.assertNotIn(self.proj_b, probed_dirs)
         self.assertTrue(any('allowed_roots' in w and '符号链接或联接' in w for w in rep['warnings']), rep['warnings'])
+        self.assertTrue(any('attached_projects' in w and str(self.proj_b) in w and '拒绝 UNC 联接' in w
+                            for w in rep['warnings']), rep['warnings'])
 
         # Junction STATE_DIR: doctor --read-only does not read victim worker.log size, and cmd_logs refuses it
         ext_state = self.tmp / 'ext_state_log'

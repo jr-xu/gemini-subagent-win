@@ -801,7 +801,10 @@ def cmd_doctor(args) -> int:
         warnings.append(f'allowed_roots 中包含不存在的目录: {invalid_allowed}')
     for project in cfg.get('attached_projects', []):
         directory = Path(project)
-        if _check_reparse_targets_safe(directory)[0] and not directory.is_dir():
+        safe_proj, reason = _check_reparse_targets_safe(directory)
+        if not safe_proj:
+            warnings.append(f'attached_projects 中包含不安全的符号链接或联接目录: {project} ({reason})')
+        elif not directory.is_dir():
             warnings.append(f'attached_projects 中的目录已不存在，可运行 gemini-bus.cmd detach "{project}"')
     warnings.extend(state_acl['warnings'])
     warnings.extend(bus_acl['warnings'])

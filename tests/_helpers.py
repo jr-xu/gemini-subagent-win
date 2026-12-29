@@ -523,15 +523,18 @@ class FakeFastSubmitDriver:
             'current_model': self.current_model, 'ui_mode': 'task',
         }
 
+    def diagnose_uia(self, timeout=15.0):
+        return {**self.inspect_state(), 'model_label': self.current_model, 'landmarks': {}, 'doc_candidates': []}
+
     @contextmanager
-    def temporary_primary_cloak(self, *, lease_seconds=None):
+    def temporary_primary_cloak(self, *, lease_seconds=None, deadline=None):
         self.is_primary_cloaked = True
         try:
             yield {'ok': True}
         finally:
             self.is_primary_cloaked = False
 
-    def emergency_uncloak_primary(self, *, force=False):
+    def emergency_uncloak_primary(self, *, force=False, deadline=None):
         self.calls.append(('emergency_uncloak_primary', force))
         recovered = self.is_primary_cloaked
         self.is_primary_cloaked = False
@@ -553,11 +556,14 @@ class FakeFastSubmitDriver:
         model: str = 'neon',
         return_to_original: bool = True,
         cwd=None,
+        pointer_text: str = '',
         cancel_event=None,
         deadline=None,
     ) -> dict:
         if cancel_event is not None and cancel_event.is_set():
             return {'ok': False, 'error': 'cancelled'}
+        if pointer_text and self.mounted:
+            text = pointer_text
         self.calls.append(('fast_submit_task', text, new_conversation, conversation_id, model))
         if self.next_fast_submit_result is not None:
             res = dict(self.next_fast_submit_result)
