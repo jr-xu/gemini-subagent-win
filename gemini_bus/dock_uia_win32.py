@@ -544,8 +544,9 @@ def _read_alpha(u32, style: int, target: int) -> int:
     ctypes.set_last_error(0)
     if u32.GetLayeredWindowAttributes(target, ctypes.byref(key), ctypes.byref(alpha), ctypes.byref(attrs)):
         return alpha.value if attrs.value & LWA_ALPHA else 255
-    # UpdateLayeredWindow windows have WS_EX_LAYERED without LWA attributes and fail with ERROR_INVALID_PARAMETER.
-    if ctypes.get_last_error() == ERROR_INVALID_PARAMETER and (style & CLOAK_MASK) != CLOAK_MASK:
+    # UpdateLayeredWindow windows have WS_EX_LAYERED without LWA attributes and fail with error 87 or 0 on Win11.
+    err = ctypes.get_last_error()
+    if err in (ERROR_INVALID_PARAMETER, 0) and (style & CLOAK_MASK) != CLOAK_MASK and u32.IsWindow(target):
         return 255
     return -1
 

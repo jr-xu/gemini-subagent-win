@@ -3684,6 +3684,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
         def get_lwa(h, _key, alpha_ptr, flags_ptr):
             if not layered_ok:
+                ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED
                 return 0
             alpha_ptr._obj.value = alpha_map.get(h, 255)
             flags_ptr._obj.value = 2  # LWA_ALPHA
@@ -4384,11 +4385,13 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
             def get_lwa(h, _col, alpha_ptr, flags_ptr):
                 if h == bad_alpha_anchor:
-                    return 0  # Failure -> read_alpha returns -1
+                    ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED -> read_alpha returns -1
+                    return 0
                 if h == target_hwnd:
                     ctypes.cast(alpha_ptr, ctypes.POINTER(ctypes.c_ubyte)).contents.value = 0
                     ctypes.cast(flags_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = 2
                     return 1
+                ctypes.set_last_error(5)
                 return 0
 
             u32.GetLayeredWindowAttributes.side_effect = get_lwa
@@ -5396,16 +5399,21 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
                     self.assertNotIn(('set_fg', 200), events)
                     self.assertIn(('set_fg', 300), events)
 
-        # CLOAK_MASK + ERROR_INVALID_PARAMETER must NOT be treated as visible (255).
-        u32_cloak = mock.MagicMock()
+        # Both ERROR_INVALID_PARAMETER (87) and Win11 error 0 are accepted only for live non-CLOAK_MASK windows.
+        for err_code in (win.ERROR_INVALID_PARAMETER, 0):
+            with self.subTest(err_code=err_code):
+                u32_cloak = mock.MagicMock()
+                u32_cloak.IsWindow.return_value = True
 
-        def fail_87(*_args):
-            ctypes.set_last_error(win.ERROR_INVALID_PARAMETER)
-            return 0
+                def fail_lwa(*_args, _code=err_code):
+                    ctypes.set_last_error(_code)
+                    return 0
 
-        u32_cloak.GetLayeredWindowAttributes.side_effect = fail_87
-        self.assertEqual(win._read_alpha(u32_cloak, WS_EX_LAYERED, 200), 255)
-        self.assertEqual(win._read_alpha(u32_cloak, CLOAK_MASK, 100), -1)
+                u32_cloak.GetLayeredWindowAttributes.side_effect = fail_lwa
+                self.assertEqual(win._read_alpha(u32_cloak, WS_EX_LAYERED, 200), 255)
+                self.assertEqual(win._read_alpha(u32_cloak, CLOAK_MASK, 100), -1)
+                u32_cloak.IsWindow.return_value = False
+                self.assertEqual(win._read_alpha(u32_cloak, WS_EX_LAYERED, 200), -1)
 
     def test_f09_modal_blocked_fails_fast_in_new_chat_and_post_send(self):
         modal = self._doc(modal_blocked=True, modal_buttons=['Confirm', 'Cancel'])
