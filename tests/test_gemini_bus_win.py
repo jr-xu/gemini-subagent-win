@@ -238,7 +238,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
                 self.assertIsNone(worker.db._conn)
                 self.assertEqual(cli.cmd_worker(None), 1)
                 self.assertIn(str(denied), err.getvalue())
-                self.assertIn('worker_start', worker_mod.WORKER_LOG.read_text(encoding='utf-8'))
+                self.assertIn('worker_start', cfg_mod.WORKER_LOG.read_text(encoding='utf-8'))
 
     def test_worker_closes_db_on_startup_interrupt_and_logs_unexpected_failure(self):
         worker = self._new_worker()
@@ -248,7 +248,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         self.assertIsNone(worker.db._conn)
         with mock.patch.object(cli, 'BusWorker', side_effect=RuntimeError('startup error')):
             self.assertEqual(self._cli('worker')[0], 1)
-        self.assertIn('startup error', worker_mod.WORKER_LOG.read_text(encoding='utf-8'))
+        self.assertIn('startup error', cfg_mod.WORKER_LOG.read_text(encoding='utf-8'))
 
     def test_f05_powershell_ast_has_no_injected_commands(self):
         scripts = [
@@ -2066,6 +2066,55 @@ flag.unlink()
             now += 305.0
             bw2._poll_once()
             prune.assert_called_once()
+
+    def test_f22_worker_init_defers_registry_and_tool_probing_until_reload(self):
+        with (
+            mock.patch.object(worker_mod, 'read_registry_path', return_value=['C:\\Tools']) as reg_mock,
+            mock.patch.object(worker_mod, 'detect_tools', return_value={'python': '3.14'}) as tools_mock,
+        ):
+            bw = self._new_worker()
+            reg_mock.assert_not_called()
+            tools_mock.assert_not_called()
+            self.assertEqual(bw._registry_path, [])
+            self.assertEqual(bw._tools, {})
+            self.assertEqual(bw._env_refreshed_at, '')
+            bw._reload_channels(force=True)
+            reg_mock.assert_called_once()
+            tools_mock.assert_called_once_with(registry_path=['C:\\Tools'])
+            self.assertEqual(bw._registry_path, ['C:\\Tools'])
+            self.assertEqual(bw._tools, {'python': '3.14'})
+            self.assertTrue(bw._env_refreshed_at)
+
+    def test_f23_log_worker_error_pins_dir_rejects_junction_and_follows_config_mod(self):
+        # 1. Dynamic _config_mod.WORKER_LOG override is honored and pins parent dir.
+        alt_dir = self.tmp / 'alt_state'
+        alt_log = alt_dir / 'custom_worker.log'
+        with (
+            mock.patch.object(cfg_mod, 'WORKER_LOG', alt_log),
+            mock.patch.object(worker_mod, 'pin_dir_handles', wraps=worker_mod.pin_dir_handles) as pin_spy,
+        ):
+            worker_mod.log_worker_error('custom_stage', RuntimeError('custom_boom'))
+        pin_spy.assert_called_once()
+        self.assertIn('custom_stage: RuntimeError: custom_boom', alt_log.read_text(encoding='utf-8'))
+
+        # 2. Junctioned parent dir is rejected before opening WORKER_LOG.
+        real_victim = self.tmp / 'victim_dir'
+        real_victim.mkdir()
+        j_parent = self.tmp / 'j_state'
+        self._mk_junction(j_parent, real_victim)
+        with mock.patch.object(cfg_mod, 'WORKER_LOG', j_parent / 'worker.log'):
+            worker_mod.log_worker_error('junction_stage', RuntimeError('should_not_write'))
+        self.assertFalse((real_victim / 'worker.log').exists())
+
+        # 3. Rotation target that is a junction is rejected instead of replaced.
+        rot_dir = self.tmp / 'rot_state'
+        rot_dir.mkdir()
+        rot_log = rot_dir / 'worker.log'
+        rot_log.write_bytes(b'x' * (1024 * 1024))
+        self._mk_junction(rot_dir / 'worker.log.1', real_victim)
+        with mock.patch.object(cfg_mod, 'WORKER_LOG', rot_log):
+            worker_mod.log_worker_error('rot_stage', RuntimeError('blocked_rotate'))
+        self.assertEqual(rot_log.stat().st_size, 1024 * 1024)
 
 if __name__ == '__main__':
     unittest.main()

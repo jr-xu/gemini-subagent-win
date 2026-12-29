@@ -19,12 +19,6 @@ from . import __version__
 from . import config as _config_mod
 from .config import (
     CHANNEL_SUBDIR,
-    CONFIG_FILE,
-    DB_FILE,
-    PID_FILE,
-    REFRESH_ENV_FILE,
-    STOP_FILE,
-    WORKER_LOG,
     _check_reparse_targets_safe,
     _is_real_dir,
     _strip_extended_prefix,
@@ -66,29 +60,39 @@ _WORKER_LOG_LOCK = threading.Lock()
 def log_worker_error(stage: str, exc: BaseException) -> None:
     try:
         with _WORKER_LOG_LOCK:
-            WORKER_LOG.parent.mkdir(parents=True, exist_ok=True)
-            if os.path.lexists(WORKER_LOG):
-                st = WORKER_LOG.lstat()
-                if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+            log_path = Path(_config_mod.WORKER_LOG)
+            parent = ensure_real_dir(log_path.parent)
+            log_path = parent / log_path.name
+            with ExitStack() as pins:
+                if not pin_dir_handles((parent,), pins):
                     return
-                if st.st_size >= 1024 * 1024:
-                    retry_fs(WORKER_LOG.replace, WORKER_LOG.with_name(WORKER_LOG.name + '.1'))
-            with WORKER_LOG.open('a', encoding='utf-8', newline='\n') as f:
-                f.write(f'[{utc_now()}] {stage}: {type(exc).__name__}: {exc}\n')
-                if exc.__traceback__ is not None:
-                    tb = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()
-                else:
-                    tb = traceback.format_exc().rstrip()
-                    if tb == 'NoneType: None':
-                        tb = ''
-                f.write((tb + '\n\n') if tb else '\n')
+                if os.path.lexists(log_path):
+                    st = log_path.lstat()
+                    if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                        return
+                    if st.st_size >= 1024 * 1024:
+                        rotated = log_path.with_name(log_path.name + '.1')
+                        if os.path.lexists(rotated):
+                            rst = rotated.lstat()
+                            if is_name_surrogate_reparse(rst) or not stat.S_ISREG(rst.st_mode):
+                                return
+                        retry_fs(log_path.replace, rotated)
+                with log_path.open('a', encoding='utf-8', newline='\n') as f:
+                    f.write(f'[{utc_now()}] {stage}: {type(exc).__name__}: {exc}\n')
+                    if exc.__traceback__ is not None:
+                        tb = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()
+                    else:
+                        tb = traceback.format_exc().rstrip()
+                        if tb == 'NoneType: None':
+                            tb = ''
+                    f.write((tb + '\n\n') if tb else '\n')
     except Exception:
         pass
 
 
 def _config_signature() -> tuple[int, int, int, int] | None:
     try:
-        st = CONFIG_FILE.lstat()
+        st = _config_mod.CONFIG_FILE.lstat()
     except OSError:
         return None
     if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
@@ -113,9 +117,9 @@ class BusWorker:
         self._pending_publish: dict[str, tuple[set[Path], int, float]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._main_thread: threading.Thread | None = None
-        self._registry_path = read_registry_path()
-        self._env_refreshed_at = utc_now()
-        self._tools = detect_tools(registry_path=self._registry_path)
+        self._registry_path: list[str] = []
+        self._env_refreshed_at = ''
+        self._tools: dict = {}
         self._channels: list[Path] = []
         self._synced_channels: set[str] = set()
         self._pending_bad: dict[str, tuple[int, int, float]] = {}
@@ -134,7 +138,7 @@ class BusWorker:
         self._instance_token = secrets.token_hex(8)
         self._started_at_utc = ''
         self._holding_worker_lock = False
-        self.db = BusDB(DB_FILE, defer_open=True)
+        self.db = BusDB(_config_mod.DB_FILE, defer_open=True)
 
     @property
     def cfg(self) -> dict:
@@ -167,7 +171,7 @@ class BusWorker:
 
     def _stop_file_targets_me(self) -> bool:
         try:
-            data = retry_fs(load_json, STOP_FILE, 16384)
+            data = retry_fs(load_json, _config_mod.STOP_FILE, 16384)
         except FileNotFoundError:
             return False
         except PermissionError:
@@ -200,7 +204,7 @@ class BusWorker:
             return False
         try:
             try:
-                st = REFRESH_ENV_FILE.lstat()
+                st = _config_mod.REFRESH_ENV_FILE.lstat()
             except FileNotFoundError:
                 return False
             if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
@@ -208,7 +212,7 @@ class BusWorker:
             # Deleting the request acknowledges that the refreshed state is visible.
             self.refresh_environment()
             self._publish_state(alive=True)
-            if not safe_unlink_real_file(REFRESH_ENV_FILE, expected_dir=_config_mod.STATE_DIR):
+            if not safe_unlink_real_file(_config_mod.REFRESH_ENV_FILE, expected_dir=_config_mod.STATE_DIR):
                 raise OSError('无法安全移除刷新请求')
         except (OSError, ValueError) as exc:
             self._refresh_retry_at = time.monotonic() + 5.0
@@ -287,7 +291,7 @@ class BusWorker:
         if not self._started_at_utc:
             self._started_at_utc = utc_now()
         atomic_write_pinned(
-            PID_FILE,
+            _config_mod.PID_FILE,
             {'pid': os.getpid(), 'token': self._instance_token, 'started_at': self._started_at_utc},
             pin_dirs=(_config_mod.STATE_DIR,),
         )
@@ -296,7 +300,7 @@ class BusWorker:
         if not self._holding_worker_lock or self.is_stopping():
             return
         with suppress(OSError, ValueError):
-            if not os.path.lexists(PID_FILE):
+            if not os.path.lexists(_config_mod.PID_FILE):
                 self._write_pid_file()
 
     def _write_channel_out(self, dest: Path, filename: str, payload: dict) -> bool:
@@ -657,18 +661,19 @@ class BusWorker:
 
     def _discard_stale_stop(self, start_wall_ns: int) -> None:
         with suppress(OSError):
-            st = STOP_FILE.lstat()
+            stop_file = _config_mod.STOP_FILE
+            st = stop_file.lstat()
             if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
                 return
             # A fresh untargeted request can predate startup by one coarse NTFS tick.
             stale = st.st_mtime_ns < start_wall_ns - 50_000_000
             with suppress(ValueError, RecursionError):
-                data = load_json(STOP_FILE, 16384)
+                data = load_json(stop_file, 16384)
                 token = data.get('target_token') if isinstance(data, dict) else None
                 if isinstance(token, str) and token:
                     stale = token != self._instance_token
-            if stale and os.path.samestat(st, STOP_FILE.lstat()):
-                safe_unlink_real_file(STOP_FILE, expected_dir=_config_mod.STATE_DIR)
+            if stale and os.path.samestat(st, stop_file.lstat()):
+                safe_unlink_real_file(stop_file, expected_dir=_config_mod.STATE_DIR)
 
     def run_forever(self) -> None:
         """Run as the single-instance foreground daemon (holds worker.lock)."""
@@ -699,8 +704,8 @@ class BusWorker:
                         self.stop(timeout=15.0)
                     finally:
                         if self._stop_file_targets_me():
-                            safe_unlink_real_file(STOP_FILE, expected_dir=_config_mod.STATE_DIR)
-                        safe_unlink_real_file(PID_FILE, expected_dir=_config_mod.STATE_DIR)
+                            safe_unlink_real_file(_config_mod.STOP_FILE, expected_dir=_config_mod.STATE_DIR)
+                        safe_unlink_real_file(_config_mod.PID_FILE, expected_dir=_config_mod.STATE_DIR)
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
@@ -1371,14 +1376,15 @@ class BusWorker:
                         error_message=cancel_reason if res['status'] == 'cancelled' else '',
                     )
 
-            with self._lock:
-                self._active.pop(tid, None)
             try:
                 db_updated = self._update_task_terminal(tid, **terminal_fields)
             except Exception as db_exc:
                 log_worker_error(f'terminal_db:{tid}', db_exc)
                 with self._lock:
                     self._orphan_running_ids.add(tid)
+            else:
+                with self._lock:
+                    self._active.pop(tid, None)
         finally:
             if db_updated:
                 try:
@@ -1412,24 +1418,39 @@ class BusWorker:
         msg = f"工作区已被隔离 ({quarantined['reason']})，已取消排队任务。"
         self._cancel_pending(tid, 'workspace_quarantined', msg)
 
-    def _start_pending_locked(self, row: dict) -> bool:
+    def _launch_reserved_pending(self, row: dict) -> bool:
         tid = row['id']
-        self._active[tid] = {
-            'workspace_key': row['workspace_key'], 'cwd': row['cwd'], 'channel_dir': row['channel_dir'],
-            'cancelled': False, 'proc': None, 'job': None,
-        }
         marked_running = False
         try:
+            # The previous owner may have quarantined this workspace before leaving _active.
+            quarantined = self._find_quarantine(row['workspace_key'])
+            if quarantined is not None:
+                with self._lock:
+                    self._active.pop(tid, None)
+                self._cancel_quarantined(tid, quarantined)
+                return False
             marked_running = self.db.update(tid, expected_status='pending', status='running', started_at=utc_now())
             if not marked_running:
-                self._active.pop(tid, None)
+                with self._lock:
+                    self._active.pop(tid, None)
                 return False
-            t = threading.Thread(target=self._execute_task, args=(row,), name=f'gemini-exec-{tid}', daemon=True)
-            self._threads[tid] = t
-            t.start()
+            with self._lock:
+                if self._stop_event.is_set():
+                    self._active.pop(tid, None)
+                    stop_abort = True
+                else:
+                    t = threading.Thread(target=self._execute_task, args=(row,), name=f'gemini-exec-{tid}', daemon=True)
+                    self._threads[tid] = t
+                    t.start()
+                    stop_abort = False
+            if stop_abort:
+                with suppress(Exception):
+                    self.db.update(tid, expected_status='running', status='pending', started_at='')
+                return False
         except Exception:
-            self._active.pop(tid, None)
-            self._threads.pop(tid, None)
+            with self._lock:
+                self._active.pop(tid, None)
+                self._threads.pop(tid, None)
             if marked_running:
                 with suppress(Exception):
                     self.db.update(tid, expected_status='running', status='pending', started_at='')
@@ -1444,8 +1465,11 @@ class BusWorker:
                 return False
             cfg_snap = self.cfg.copy()
             queue_ttl = cfg_snap['queue_ttl']
-            pending = self.db.by_status('pending')
-            self._has_pending_hint = bool(pending)
+            self._has_pending_hint = False
+        pending = self.db.by_status('pending')
+        if pending:
+            with self._lock:
+                self._has_pending_hint = True
         launched = False
         blocked_workspaces: list[str] = []
         now_utc = dt.datetime.now(dt.timezone.utc)
@@ -1482,13 +1506,12 @@ class BusWorker:
                     # A waiting parent must also block newer tasks in its other children.
                     blocked_workspaces.append(key)
                     continue
-                # The previous owner may have quarantined this workspace before leaving _active.
-                quarantined = self._find_quarantine(key)
-                if quarantined is None:
-                    if self._start_pending_locked(row):
-                        launched = True
-                    continue
-            self._cancel_quarantined(tid, quarantined)
+                self._active[tid] = {
+                    'workspace_key': key, 'cwd': row['cwd'], 'channel_dir': row['channel_dir'],
+                    'cancelled': False, 'proc': None, 'job': None,
+                }
+            if self._launch_reserved_pending(row):
+                launched = True
         return launched
 
     def _prune_old(self) -> None:

@@ -840,14 +840,15 @@ def run_task_process(
                     if local_drain_error and not stats['drain_error']:
                         stats['drain_error'] = local_drain_error
 
+            read_error = ''
             try:
                 while not drain_abort.is_set():
                     try:
                         chunk = read_fn(4096)
-                    except (OSError, ValueError):
-                        if drain_abort.is_set():
-                            break
-                        raise
+                    except (OSError, ValueError) as exc:
+                        if not drain_abort.is_set():
+                            read_error = f'{type(exc).__name__}: {exc}'
+                        break
                     if not chunk:
                         break
                     decoded = ansi_carry + decoder.decode(chunk, final=False)
@@ -855,6 +856,14 @@ def run_task_process(
                     _emit(ready)
                 tail = ansi_carry + decoder.decode(b'', final=True)
                 _emit(tail, final=True)
+                if read_error:
+                    local_capped = True
+                    if not local_drain_error:
+                        local_drain_error = read_error
+                    with stats_lock:
+                        stats['capped'] = True
+                        if not stats['drain_error']:
+                            stats['drain_error'] = local_drain_error
             finally:
                 with suppress(OSError, ValueError, RuntimeError):
                     proc.stdout.close()
@@ -918,6 +927,9 @@ def run_task_process(
             if forced:
                 reader.join(timeout=3.0)
             elif reader.is_alive():
+                reader.join(timeout=2.0)
+            if active_n == 0 and reader.is_alive():
+                # Job accounting verified zero live processes; allow extra flush grace for transient AV/disk stalls.
                 reader.join(timeout=2.0)
         else:
             # Without an assigned Job Object, descendants that close stdout cannot be verified dead.

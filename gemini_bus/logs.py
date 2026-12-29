@@ -674,6 +674,7 @@ def read_log_slice(
 def _read_log_slice(f, start_line, end_line, search, context_lines, max_chars, cursor):
     max_chars = max(1, int(max_chars))
     if cursor:
+        max_chars = min(max_chars, max(1, MAX_SUMMARY_BYTES // 4))
         parsed = parse_cursor(cursor)
         if parsed is None:
             return {'error': 'invalid_cursor', 'message': f'无效游标格式 (应为 b:<offset>:<line>): {cursor}'}

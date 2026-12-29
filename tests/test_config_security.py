@@ -2148,6 +2148,90 @@ class TestConfigSecurity(IsolatedBusTestCase):
         sddl.assert_called_once_with(target, sid)
         self.assertTrue(cfg_mod.check_dir_acl(target, check_read=True)['ok'])
 
+    def test_f04_central_bus_acl_covers_quarantined_in_and_keeps_lock_in_state(self):
+        qdir = self.bus / 'quarantined-in'
+        qdir.mkdir(parents=True, exist_ok=True)
+        qfile = qdir / 'old.json'
+        qfile.write_text('{"id":"old"}\n', encoding='utf-8')
+        icacls = str(Path(CMD).with_name('icacls.exe'))
+        subprocess.run([icacls, str(qfile), '/grant', '*S-1-1-0:R'],
+                       capture_output=True, check=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertIn(qdir, cfg_mod._private_dir_key_subdirs(self.bus))
+        report = cfg_mod.check_dir_acl(self.bus)
+        self.assertFalse(report['ok'])
+        self.assertIn(str(qfile), '\n'.join(report['warnings']))
+        with mock.patch.object(cfg_mod, 'purge_helper_cache_files', wraps=cfg_mod.purge_helper_cache_files) as purge:
+            res = cfg_mod.ensure_private_dir_acl(self.bus)
+            purge.assert_not_called()
+        self.assertTrue(res['ok'] and res['tightened'], res)
+        self.assertFalse((self.bus / 'helper_compile.lock').exists())
+        self.assertTrue((self.state / 'helper_compile.lock').is_file())
+        self.assertTrue(cfg_mod.check_dir_acl(self.bus)['ok'])
+
+    def test_f05_startup_pythonw_acl_allows_non_surrogate_reparse_runtime_dll(self):
+        py_dir = self.tmp / 'py_wof'
+        py_dir.mkdir()
+        pyw = py_dir / 'pythonw.exe'
+        dll = py_dir / 'python314.dll'
+        pyw.touch()
+        dll.touch()
+        real_scandir = os.scandir
+
+        class _FakeEntry:
+            def __init__(self, path: Path, tag: int):
+                self.name = path.name
+                self.path = str(path)
+                self._tag = tag
+
+            def stat(self, *, follow_symlinks=True):
+                base = Path(self.path).lstat()
+                return mock.Mock(
+                    st_mode=base.st_mode,
+                    st_file_attributes=base.st_file_attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                    st_reparse_tag=self._tag,
+                )
+
+        def fake_scandir(path):
+            if Path(path) == py_dir:
+                return contextlib.nullcontext([_FakeEntry(dll, current_tag)])
+            return real_scandir(path)
+
+        with (
+            mock.patch.object(startup_mod, '_check_ancestor_dirs_write_acl', return_value=[]),
+            mock.patch.object(startup_mod, 'check_dir_acl', return_value={'ok': True, 'warnings': [], 'remediation': ''}),
+            mock.patch.object(startup_mod, '_check_file_write_acl', return_value={'ok': True, 'warnings': [], 'remediation': ''}),
+            mock.patch.object(os, 'scandir', side_effect=fake_scandir),
+        ):
+            current_tag = 0x80000017  # IO_REPARSE_TAG_WOF (CompactOS, non-surrogate)
+            self.assertTrue(self.real_check_startup_pythonw_acl(pyw)['ok'])
+            current_tag = 0xA000000C  # IO_REPARSE_TAG_SYMLINK (name surrogate)
+            res = self.real_check_startup_pythonw_acl(pyw)
+            self.assertFalse(res['ok'])
+            self.assertIn(str(dll), '\n'.join(res['warnings']))
+
+    def test_f06_ensure_real_dir_normalizes_relative_dotdot_and_extended_paths(self):
+        # 1. Relative path under a junctioned CWD rejects the ancestor junction before mkdir.
+        target = self.tmp / 'j_target'
+        target.mkdir()
+        link = self.tmp / 'j_cwd'
+        self._mk_junction(link, target)
+        with contextlib.chdir(link):
+            with self.assertRaises(ValueError):
+                cfg_mod.ensure_real_dir(Path('sub/leaf'))
+        self.assertFalse((target / 'sub').exists())
+
+        # 2. Path with missing/.. normalizes first and never creates the missing component.
+        dotdot = self.tmp / 'never_created' / '..' / 'actual_dir'
+        created = cfg_mod.ensure_real_dir(dotdot)
+        self.assertEqual(created, self.tmp / 'actual_dir')
+        self.assertTrue(created.is_dir())
+        self.assertFalse((self.tmp / 'never_created').exists())
+
+        # 3. Extended-length prefix is stripped and normalized.
+        ext = cfg_mod.ensure_real_dir(Path('\\\\?\\' + str(self.tmp / 'ext_dir')))
+        self.assertEqual(ext, self.tmp / 'ext_dir')
+        self.assertTrue(ext.is_dir())
+
 
 if __name__ == '__main__':
     unittest.main()

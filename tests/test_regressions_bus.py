@@ -866,7 +866,7 @@ class TestQueue(IsolatedBusTestCase):
             return False
 
         self.bw.external_stop = mock.Mock(side_effect=external_stop)
-        with mock.patch.object(self.bw, '_start_pending_locked') as start:
+        with mock.patch.object(self.bw, '_launch_reserved_pending') as start:
             self.assertFalse(self.bw._schedule_pending())
             self.bw.external_stop.assert_called_once()
             start.assert_not_called()
@@ -973,12 +973,14 @@ class TestQueue(IsolatedBusTestCase):
         result = dict(status='completed', exit_code=0, elapsed=1, log_bytes=0, log_capped=False, output_lines=0)
         commit = self.bw._update_task_terminal
         active_at_commit = []
+        active_at_phase = {}
 
         def update(tid, **fields):
             active_at_commit.append(tid in self.bw._active)
             return commit(tid, **fields)
 
         def cancel(phase):
+            active_at_phase[phase] = 'finished' in self.bw._active
             self.bw._handle_cancel(self.bus, {'target_id': 'finished'}, self.bus / 'in' / f'{phase}.json')
 
         with (
@@ -988,9 +990,22 @@ class TestQueue(IsolatedBusTestCase):
             mock.patch.object(worker, 'send_completion_notification', side_effect=lambda *args: cancel('notify')),
         ):
             self.bw._execute_task(row)
-        self.assertEqual(active_at_commit, [False])
+        self.assertEqual(active_at_commit, [True])
+        self.assertEqual(active_at_phase, {'publish': False, 'notify': False})
         for phase in ('publish', 'notify'):
             self.assertEqual(cfg.load_json(self.bus / 'out' / f'{phase}.json')['status'], 'completed')
+
+        # If _update_task_terminal raises, finally still clears _active and records orphan.
+        err_row = make_task_row(self.bus, self.proj, 'commit-err', status='running')
+        self.db.insert(err_row)
+        self.bw._active['commit-err'] = dict(err_row)
+        with (
+            mock.patch.object(worker, 'run_task_process', return_value=result),
+            mock.patch.object(self.bw, '_update_task_terminal', side_effect=sqlite3.OperationalError('locked')),
+        ):
+            self.bw._execute_task(err_row)
+        self.assertNotIn('commit-err', self.bw._active)
+        self.assertIn('commit-err', self.bw._orphan_running_ids)
 
     def test_locked_cancel_emits_only_once_across_polls(self):
         self.bw._reload_channels(force=True)
@@ -1576,7 +1591,7 @@ class TestQueue(IsolatedBusTestCase):
             self.db.insert(row)
         with (
             mock.patch.object(self.db, 'by_status', return_value=rows),
-            mock.patch.object(self.bw, '_start_pending_locked') as start,
+            mock.patch.object(self.bw, '_launch_reserved_pending') as start,
         ):
             self.assertFalse(self.bw._schedule_pending())
             start.assert_not_called()
@@ -1609,6 +1624,80 @@ class TestQueue(IsolatedBusTestCase):
         self.assertEqual((expired['status'], expired['error_code']), ('cancelled', 'queue_ttl_expired'))
         self.assertTrue(expired['error_message'])
         self.assertEqual(db.format_task_result(expired)['message'], expired['error_message'])
+
+    def test_f15_schedule_pending_db_io_is_unlocked_and_rolls_back_reservation(self):
+        # 1. by_status, _find_quarantine, and db.update run without holding self._lock,
+        # while the workspace slot is reserved in _active during launch DB writes.
+        row = make_task_row(self.bus, self.proj, 'unlocked-io')
+        self.db.insert(row)
+        lock_states: dict[str, list[bool]] = {'by_status': [], 'quarantine': [], 'update': []}
+        reserved_during_update: list[bool] = []
+        orig_by_status = self.db.by_status
+        orig_find_q = self.bw._find_quarantine
+        orig_update = self.db.update
+
+        def spy_by_status(status):
+            lock_states['by_status'].append(self.bw._lock._is_owned())
+            return orig_by_status(status)
+
+        def spy_find_q(key):
+            lock_states['quarantine'].append(self.bw._lock._is_owned())
+            return orig_find_q(key)
+
+        def spy_update(tid, **fields):
+            lock_states['update'].append(self.bw._lock._is_owned())
+            reserved_during_update.append(tid in self.bw._active)
+            return orig_update(tid, **fields)
+
+        with (
+            mock.patch.object(self.db, 'by_status', side_effect=spy_by_status),
+            mock.patch.object(self.bw, '_find_quarantine', side_effect=spy_find_q),
+            mock.patch.object(self.db, 'update', side_effect=spy_update),
+            mock.patch.object(threading.Thread, 'start'),
+        ):
+            self.assertTrue(self.bw._schedule_pending())
+        self.assertEqual(lock_states['by_status'], [False])
+        self.assertTrue(lock_states['quarantine'] and all(not owned for owned in lock_states['quarantine']))
+        self.assertEqual(lock_states['update'], [False])
+        self.assertEqual(reserved_during_update, [True])
+        self.bw._active.clear()
+        self.bw._threads.clear()
+
+        # 2. Late quarantine detected after slot reservation rolls back _active and cancels task.
+        row_q = make_task_row(self.bus, self.proj, 'late-q')
+        self.db.insert(row_q)
+        q_info = {'workspace_key': row_q['workspace_key'], 'cwd': row_q['cwd'], 'task_id': 'prev', 'reason': 'stuck'}
+        q_calls = iter([None, q_info])
+        with mock.patch.object(self.bw, '_find_quarantine', side_effect=lambda _k: next(q_calls)):
+            self.assertFalse(self.bw._schedule_pending())
+        self.assertNotIn('late-q', self.bw._active)
+        self.assertEqual(self.db.get('late-q')['error_code'], 'workspace_quarantined')
+
+        # 3. DB update failure or concurrent stop_event rolls back _active (and running->pending on stop).
+        row_err = make_task_row(self.bus, self.proj, 'db-err')
+        self.db.insert(row_err)
+        with (
+            mock.patch.object(self.db, 'update', side_effect=sqlite3.OperationalError('db locked')),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            self.bw._schedule_pending()
+        self.assertNotIn('db-err', self.bw._active)
+        self.assertEqual(self.db.get('db-err')['status'], 'pending')
+
+        def set_stop_on_update(tid, **fields):
+            ok = orig_update(tid, **fields)
+            if fields.get('status') == 'running':
+                self.bw._stop_event.set()
+            return ok
+
+        with (
+            mock.patch.object(self.db, 'update', side_effect=set_stop_on_update),
+            mock.patch.object(threading.Thread, 'start') as start_t,
+        ):
+            self.assertFalse(self.bw._schedule_pending())
+        start_t.assert_not_called()
+        self.assertNotIn('db-err', self.bw._active)
+        self.assertEqual(self.db.get('db-err')['status'], 'pending')
 
     def test_log_worker_error_1mib_rotation_and_thread_safety(self):
         cfg.WORKER_LOG.write_bytes(b'x' * (1024 * 1024))
@@ -2932,6 +3021,77 @@ class TestPersistenceAndExecution(IsolatedBusTestCase):
         self.assertIn('日志写盘失败', done['summary'])
         self.assertIn('drain:drain-worker', cfg.WORKER_LOG.read_text(encoding='utf-8'))
 
+    def test_f16_drain_pipe_read_error_flushes_tail_and_records_drain_error(self):
+        row = make_task_row(self.bus, self.tmp, 'pipe-read-err')
+        log = Path(row['log_path'])
+
+        class _BrokenPipe(io.BytesIO):
+            def __init__(self):
+                super().__init__()
+                self._step = 0
+
+            def read1(self, size):
+                self._step += 1
+                if self._step == 1:
+                    # Trailing incomplete 2-of-3 UTF-8 sequence must flush as U+FFFD on error.
+                    return b'prefix \xe4\xb8'
+                raise OSError(109, 'Broken pipe')
+
+        proc = mock.Mock(stdout=_BrokenPipe(), returncode=0)
+        proc.poll.return_value = 0
+        fake_job = mock.Mock()
+        fake_job.active_processes.return_value = 0
+        with (
+            mock.patch.object(executor, 'create_kill_job', return_value=fake_job),
+            mock.patch.object(executor, 'build_argv', return_value=(['test'], {})),
+            mock.patch.object(executor, '_spawn_task_process', return_value=(proc, True)),
+        ):
+            res = executor.run_task_process(row, log, 8192, mock.Mock(), lambda: False)
+        self.assertEqual((res['status'], res['exit_code']), ('completed', 0))
+        self.assertTrue(res['log_capped'])
+        self.assertIn('Broken pipe', res['drain_error'])
+        self.assertEqual(log.read_text(encoding='utf-8'), 'prefix \ufffd')
+        self.assertTrue(proc.stdout.closed)
+
+    def test_f20_zero_active_job_grants_extra_flush_grace_without_false_quarantine(self):
+        row = make_task_row(self.bus, self.tmp, 'av-stall')
+        log = Path(row['log_path'])
+        proc = mock.Mock(stdout=io.BytesIO(b'ok\n'), returncode=0)
+        proc.poll.return_value = 0
+        fake_job = mock.Mock()
+        fake_job.active_processes.return_value = 0
+        real_thread = threading.Thread
+        join_calls: list[float | None] = []
+
+        def _slow_flush_reader(**kwargs):
+            inner = real_thread(**kwargs)
+            wrapper = mock.Mock(wraps=inner)
+
+            def fake_join(timeout=None):
+                join_calls.append(timeout)
+                inner.join(timeout=2.0)
+
+            def fake_is_alive():
+                # Alive through initial 1.0s + 2.0s joins, finishes during the extra flush grace join.
+                return len(join_calls) < 3
+
+            wrapper.join.side_effect = fake_join
+            wrapper.is_alive.side_effect = fake_is_alive
+            return wrapper
+
+        with (
+            mock.patch.object(executor, 'create_kill_job', return_value=fake_job),
+            mock.patch.object(executor, 'build_argv', return_value=(['test'], {})),
+            mock.patch.object(executor, '_spawn_task_process', return_value=(proc, True)),
+            mock.patch.object(executor.threading, 'Thread', side_effect=_slow_flush_reader),
+            mock.patch.object(executor._kernel32, 'CancelSynchronousIo') as cancel_io,
+        ):
+            res = executor.run_task_process(row, log, 8192, mock.Mock(), lambda: False)
+        self.assertEqual(join_calls, [1.0, 2.0, 2.0])
+        self.assertIs(res['termination_verified'], True)
+        cancel_io.assert_not_called()
+        self.assertTrue(proc.stdout.closed)
+
 
 class TestLogBounds(IsolatedBusTestCase):
     def test_summary_anchor_range_and_next_read(self):
@@ -3257,6 +3417,37 @@ class TestLogBounds(IsolatedBusTestCase):
             jlogs / 'leak.log', 0, 'completed', secret_file.stat().st_size, False,
         )
         self.assertEqual((summary, next_read, truncated, readable), ('', None, False, 0))
+
+    def test_f21_cursor_mode_bounds_excessive_max_chars(self):
+        path = self.tmp / 'cursor_cap.log'
+        path.write_bytes(b'hello world\n')
+        real_open = logs._open_regular_log
+        read_sizes: list[int] = []
+
+        class _SpyFile:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def seek(self, pos):
+                return self._inner.seek(pos)
+
+            def read(self, n=-1):
+                read_sizes.append(n)
+                return self._inner.read(n)
+
+        with mock.patch.object(logs, '_open_regular_log', side_effect=lambda p: _SpyFile(real_open(p))):
+            res = logs.read_log_slice(path, cursor='b:0:1', max_chars=10**12)
+        self.assertEqual(res['content'], 'hello world\n')
+        self.assertEqual(read_sizes, [logs.MAX_SUMMARY_BYTES])
 
 
 class TestStartupRegistryHelpers(IsolatedBusTestCase):

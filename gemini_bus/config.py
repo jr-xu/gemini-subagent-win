@@ -402,7 +402,7 @@ def assert_real_dir_ancestors(path: Path | str) -> Path:
 
 def ensure_real_dir(path: Path) -> Path:
     """Create directory safely while rejecting any pre-existing symlink/junction along the path."""
-    path = Path(path)
+    path = Path(os.path.abspath(_strip_extended_prefix(path)))
     # Check every existing component from root downward BEFORE calling mkdir
     cur = Path(path.anchor) if path.anchor else Path('.')
     for part in path.parts[1:] if path.anchor else path.parts:
@@ -1615,7 +1615,7 @@ def _private_dir_key_subdirs(target: Path) -> list[Path]:
     if normalized == _normalized_dir(STATE_DIR):
         names = ('tmp',)
     elif normalized == _normalized_dir(CENTRAL_BUS_DIR):
-        names = ('in', 'out', 'logs')
+        names = ('in', 'out', 'logs', 'quarantined-in')
     else:
         return []
     return [sub for name in names if os.path.lexists(sub := target / name)]
@@ -2185,7 +2185,11 @@ def ensure_private_dir_acl(target_dir: Path) -> dict:
 
         # Keep the directory pinned until the lock is released. Another writer may
         # have repaired the ACL and rebuilt the cache while we waited.
-        lock_path = target / 'helper_compile.lock'
+        is_central_bus = (
+            _normalized_dir(target) == _normalized_dir(CENTRAL_BUS_DIR)
+            and _normalized_dir(target) != _normalized_dir(STATE_DIR)
+        )
+        lock_path = (STATE_DIR if is_central_bus else target) / 'helper_compile.lock'
         try:
             pins.enter_context(single_instance_lock(lock_path, exclusive=True, retry_timeout=5.0))
         except (BusBusy, OSError, ValueError) as exc:
@@ -2216,7 +2220,7 @@ def ensure_private_dir_acl(target_dir: Path) -> dict:
                 if failure not in recheck['warnings']:
                     recheck['warnings'].append(failure)
         did_tighten = tightened and recheck['ok']
-        if did_tighten:
+        if did_tighten and not is_central_bus:
             with suppress(OSError, ValueError):
                 purge_helper_cache_files(target)
         return {**recheck, 'tightened': did_tighten}

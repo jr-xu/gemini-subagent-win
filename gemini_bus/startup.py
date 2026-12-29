@@ -96,7 +96,7 @@ def check_startup_pythonw_acl(pyw_path: Path) -> dict:
                 if not entry.name.casefold().endswith(('.dll', '.pyd')):
                     continue
                 st = entry.stat(follow_symlinks=False)
-                if getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or not stat.S_ISREG(st.st_mode):
+                if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
                     warnings_list.append(f'{entry.path}: 运行库不能是重解析点或非普通文件')
                     continue
                 checks.append(_check_file_write_acl(Path(entry.path)))
