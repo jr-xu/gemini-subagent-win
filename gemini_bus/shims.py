@@ -69,7 +69,7 @@ def render_instructions(is_project_channel: bool = False) -> str:
 
 
 def _is_project_channel(channel_dir: Path) -> bool:
-    if channel_dir.name != CHANNEL_SUBDIR:
+    if channel_dir.name.casefold() != CHANNEL_SUBDIR.casefold():
         return False
     central = _strip_extended_prefix(_config_mod.CENTRAL_BUS_DIR.resolve(strict=False))
     return _strip_extended_prefix(channel_dir.resolve(strict=False)).casefold() != central.casefold()
@@ -161,12 +161,20 @@ def quarantine_preexisting_requests(channel_dir: Path, *, write_receipts: bool =
     return quarantined
 
 
+def _is_channel_file(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return not is_name_surrogate_reparse(st) and stat.S_ISREG(st.st_mode)
+
+
 def sync_channel(channel_dir: Path, *, quarantine_preexisting: bool | None = None) -> Path:
     """Initialize a file queue and refresh its instructions."""
     channel_dir = ensure_real_dir(channel_dir)
     for sub in ('in', 'out', 'logs'):
         ensure_real_dir(channel_dir / sub)
-    was_uninitialized = not (channel_dir / 'INSTRUCTIONS.md').is_file() or not (channel_dir / 'state.json').is_file()
+    was_uninitialized = not all(_is_channel_file(channel_dir / name) for name in ('INSTRUCTIONS.md', 'state.json'))
     is_local = _is_project_channel(channel_dir)
     if is_local and (quarantine_preexisting is True or (quarantine_preexisting is None and was_uninitialized)):
         quarantine_preexisting_requests(channel_dir)
