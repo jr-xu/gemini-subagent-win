@@ -11,7 +11,7 @@ description: >-
 
 # Gemini Subagent
 
-Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server. Each task briefly borrows the window (~5s) to submit in Task Mode, restores the view, and detects completion once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2 no-progress / 4 total and UIA chat fallback when no file is created).
+Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server (or CLI fallback when MCP is unavailable). Each task briefly borrows the window (~5s) to submit in Task Mode, restores the view, and detects completion strictly once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2 no-progress / 4 total when `result.md` is missing or lacks `DONE`).
 
 **Token-offloading first**: Keep the host an ultra-thin control plane and final gate. Move heavy reading, adversarial verification, and synthesis to `gemini.app`. Never pre-read large files, ingest bulky intermediate reports, or spawn host LLM agents for polling, slice verification, synthesis, or automatic local fallback. Skip delegation only for trivial 1-step lookups, exact tiny edits, or local-only tools/credentials/pushes.
 
@@ -48,8 +48,8 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
    - **Zero-copy handoff & synthesis**: Verify Stage N `result.md` on disk (completed, non-empty, `<= 2 MiB`) and pass its `result_path` directly in Stage N+1's prompt (`view_file`) without ingesting bulky reports. Pass `<= 2–3` verified reports (`<= 35 KB` total) per synthesis pass, tree-reducing in rounds when larger, skipping repo re-reads, into one final `result.md` with a `< 8 KB` digest.
 
 6. **Recover, validate & host final gate**:
-   - **RPC timeout/disconnect recovery**: Call `gemini_list_sessions(cwd=...)` -> `gemini_task_status(task_id)` (omits `reply_text` by default and auto-reconciles `queued`, `running`, `needs_approval`, `timed_out`, unconfirmed `cancelled`, and reaped `interrupted` tasks) or CLI `dock wait --json` / `dock task-status <id> --json`. Pass `include_reply: true` only for chat-only `uia` replies with no `result.md`.
-   - **Untrusted output validation**: Even on `status: "completed"`, inspect `reply_source`, `result_file_missing`, and `reply_chars`. If `result.md` is missing or `reply_source: "uia"`, inspect `reply_text` (`include_reply: true`) for error stubs or bridge failures (“device unreachable” / “设备不可达”). Read only the top digest (< 8 KB) or targeted sections from `result_path` and confirm requested artifacts / trailing `DONE`.
+   - **RPC timeout/disconnect recovery**: Call `gemini_list_sessions(cwd=...)` -> `gemini_task_status(task_id)` (omits `reply_text` by default and auto-reconciles `queued`, `running`, `needs_approval`, `timed_out`, unconfirmed `cancelled`, `ambiguous`/`missing_done_marker` `failed`, and reaped `interrupted` tasks) or CLI `dock wait --json` / `dock task-status <id> --json`. Pass `include_reply: true` only when shell/file access is unavailable and you need a short `result.md` inline.
+   - **Untrusted output validation**: Even on `status: "completed"`, read only the top digest (< 8 KB) or targeted sections from `result_path` to confirm requested artifacts, trailing `DONE`, and absence of error/bridge-failure stubs (“device unreachable” / “设备不可达”).
    - **Final host gate**: Inspect `git status` / `git diff` and run host tests locally for edits; spot-check only P0/P1 and disputed `file:line` snippets for reviews. Report a concise summary with `session_id` and `conversation_url`.
 
 7. **Follow up & cancel**:
@@ -57,7 +57,14 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
    - **Cancel**: Call `gemini_cancel_task(task_id=...)` once and wait for terminal status — never spam parallel cancels. Omitting `task_id` cancels **all** active tasks in the current MCP server, so only omit it when explicitly intended.
 
 8. **Safety & primary protection**:
-   - Never auto-approve `关联文件夹`, bypass `needs_login`, overwrite user drafts, drive Gemini Desktop UI or scrape `gemini.google.com` directly, kill Primary Gemini Desktop, edit `%APPDATA%\Gemini\settings.json`, or invoke `gemini-subagent` recursively. Use `<install-dir>\gemini-bus.cmd dock ...` only when MCP is unavailable.
+   - Never auto-approve `关联文件夹`, bypass `needs_login`, overwrite user drafts, drive Gemini Desktop UI or scrape `gemini.google.com` directly, kill Primary Gemini Desktop, edit `%APPDATA%\Gemini\settings.json`, or invoke `gemini-subagent` recursively.
+
+9. **CLI fallback (when MCP is unavailable)**:
+   - Follow the exact same rules via `python.exe -I -B -X utf8 <install-dir>\gemini_bus\run.py dock ...` (or `<install-dir>\gemini-bus.cmd dock ...`; direct `python.exe` avoids `cmd.exe` metacharacter parsing) and always pass briefs via `--prompt-file <utf8-path>` with `--json`:
+     - `gemini_dock_info` → `dock status --json`; `gemini_list_sessions` → `dock sessions --cwd <cwd> --json`
+     - `gemini_run_task` → `dock run --detach --prompt-file <brief.md> --cwd <cwd> --new-chat --timeout 1200 --request-id <id> [--no-host-commands] --json` (~5s fast-return `task_id` via a per-task detached watcher; pass `--omit-reply` on synchronous runs without `--detach`)
+     - `gemini_followup` → `dock followup --detach <session_id> --prompt-file <brief.md> --request-id <id> --json`
+     - Wait / status / cancel → `dock wait <task_id...> [--any] --timeout 900 --json` (re-run with shorter `--timeout` if the host shell has short command limits), `dock task-status <task_id> --json`, `dock cancel <task_id> --json`.
 
 ## Error Recovery Reference
 

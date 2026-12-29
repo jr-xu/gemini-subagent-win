@@ -734,18 +734,6 @@ def _inspect_result_tail(path: Path, *, root_dir: Path | None = None, check_done
         return 0, False
 
 
-def _flag_missing_uia_result(out: dict) -> None:
-    if out.get('status') != 'completed' or out.get('reply_source') != 'uia':
-        return
-    if out.get('result_path'):
-        path = Path(out['result_path'])
-        root = Path(out['cwd']) if out.get('cwd') else None
-        with suppress(OSError, ValueError):
-            if _read_result_file_checked(path, root_dir=root)[0]:
-                return
-    out['result_file_missing'] = True
-
-
 def _attach_result_progress(out: dict) -> None:
     status = out.get('status')
     if status == 'completed':
@@ -1536,7 +1524,6 @@ class GeminiDockService:
         if reconciled and row['status'] == 'completed':
             out['reconciled'] = True
         out['stop_confirmed'] = _dock_stop_confirmed(row)
-        _flag_missing_uia_result(out)
         _attach_result_progress(out)
         _attach_event_log_path(out, self.db.path.parent)
         out['ok'] = row['status'] not in ('failed', 'timed_out', 'needs_login', 'needs_approval', 'cancelled', 'interrupted')
@@ -2060,6 +2047,105 @@ class GeminiDockService:
                 'error_message': f'无法在 {task.cwd} 中准备 {CHANNEL_SUBDIR} 任务文件。{exc}',
             }
 
+    def _preflight_task(
+        self,
+        prompt: str,
+        *,
+        cwd: str = '',
+        session_id: str = '',
+        new_chat: bool = False,
+        timeout: float | None = None,
+        model: str = '',
+        host_commands: bool = True,
+        request_id: str = '',
+    ) -> tuple[dict | None, dict | None]:
+        inputs = self._validate_task_inputs(
+            prompt, model, timeout, host_commands=host_commands, request_id=request_id,
+        )
+        if isinstance(inputs, dict):
+            return inputs, None
+        blocked, block_reason = check_recursion_guard(cwd)
+        if blocked:
+            return {'ok': False, 'status': 'failed', 'error_code': 'recursion_blocked', 'error_message': block_reason}, None
+        explicit_model, eff_timeout, clean_req_id = inputs
+        cfg = self._refresh_cfg()
+        if cfg_err := _config_error_message(cfg):
+            return {'ok': False, 'status': 'failed', 'error_code': 'config_error', 'error_message': cfg_err}, None
+        max_timeout = float(cfg.get('max_timeout', 3600))
+
+        raw_session_id = (session_id or '').strip()
+        is_new_session = bool(new_chat) or not raw_session_id
+        existing_session: dict | None = None
+        if not is_new_session:
+            existing_session = self.db.get_dock_session(raw_session_id)
+            if existing_session is None:
+                return {
+                    'ok': False, 'status': 'failed', 'session_id': raw_session_id,
+                    'error_code': 'session_not_found', 'error_message': f'未找到 Dock 会话 {raw_session_id}',
+                }, None
+
+        try:
+            eff_model = explicit_model or normalize_dock_model((existing_session or {}).get('model'))
+        except ValueError:
+            eff_model = DEFAULT_DOCK_MODEL
+
+        resolved_cwd, err = self._resolve_task_cwd(cwd, existing_session, cfg)
+        if resolved_cwd is None:
+            return {'ok': False, 'status': 'failed', 'cwd': cwd, 'error_code': 'invalid_cwd', 'error_message': err}, None
+        blocked, block_reason = check_recursion_guard(resolved_cwd)
+        if blocked:
+            return {'ok': False, 'status': 'failed', 'error_code': 'recursion_blocked', 'error_message': block_reason}, None
+
+        request_sha = _compute_request_sha(
+            is_followup=not is_new_session, session_id=raw_session_id, new_chat=bool(new_chat),
+            cwd=resolved_cwd, model=eff_model, host_commands=host_commands, prompt=prompt,
+        ) if clean_req_id else ''
+        if replay := self._replay_request_id(clean_req_id, request_sha):
+            return replay, None
+
+        eff_timeout = (
+            min(float(cfg.get('dock_task_timeout', 300)), max_timeout)
+            if timeout is None else max(0.1, min(eff_timeout, max_timeout))
+        )
+        if existing_session is not None:
+            existing_url = str(existing_session.get('conversation_url') or '')
+            existing_conv_id = str(existing_session.get('conversation_id') or _extract_conversation_id(existing_url))
+            if busy_task := self._find_busy_session_task(
+                existing_session['session_id'], existing_conv_id, include_queued=True,
+            ):
+                return {
+                    'ok': False, 'status': 'failed', 'session_id': existing_session['session_id'],
+                    'conversation_id': existing_conv_id, 'conversation_url': existing_url,
+                    'error_code': 'session_busy', 'error_message': _session_busy_message(busy_task),
+                }, None
+
+        return None, {
+            'explicit_model': explicit_model, 'eff_model': eff_model, 'eff_timeout': eff_timeout,
+            'clean_req_id': clean_req_id, 'request_sha': request_sha, 'resolved_cwd': resolved_cwd,
+            'is_new_session': is_new_session, 'existing_session': existing_session,
+        }
+
+    def preflight_detached_task(
+        self,
+        prompt: str,
+        *,
+        cwd: str = '',
+        session_id: str = '',
+        new_chat: bool = False,
+        timeout: float | None = None,
+        model: str = '',
+        host_commands: bool = True,
+        request_id: str = '',
+    ) -> dict | None:
+        """Validate inputs and check idempotent replay/conflict before spawning a detached CLI watcher."""
+        if not new_chat and session_id is not None and not isinstance(session_id, str):
+            return {'ok': False, 'status': 'failed', 'error_code': 'invalid_session_id', 'error_message': '请提供非空的会话 ID。'}
+        early, _ = self._preflight_task(
+            prompt, cwd=cwd, session_id=session_id, new_chat=new_chat, timeout=timeout,
+            model=model, host_commands=host_commands, request_id=request_id,
+        )
+        return early
+
     def run_task(
         self,
         prompt: str,
@@ -2075,71 +2161,26 @@ class GeminiDockService:
         cancel_event: threading.Event | None = None,
         on_task_created: Callable[[str], None] | None = None,
     ) -> dict:
-        inputs = self._validate_task_inputs(
-            prompt, model, timeout, host_commands=host_commands, request_id=request_id,
+        early, pre = self._preflight_task(
+            prompt, cwd=cwd, session_id=session_id, new_chat=new_chat, timeout=timeout,
+            model=model, host_commands=host_commands, request_id=request_id,
         )
-        if isinstance(inputs, dict):
-            return inputs
-        blocked, block_reason = check_recursion_guard(cwd)
-        if blocked:
-            return {'ok': False, 'status': 'failed', 'error_code': 'recursion_blocked', 'error_message': block_reason}
-        explicit_model, eff_timeout, clean_req_id = inputs
-        cfg = self._refresh_cfg()
-        if cfg_err := _config_error_message(cfg):
-            return {'ok': False, 'status': 'failed', 'error_code': 'config_error', 'error_message': cfg_err}
-        max_timeout = float(cfg.get('max_timeout', 3600))
+        if early is not None or pre is None:
+            return early or {'ok': False, 'status': 'failed', 'error_code': 'preflight_failed', 'error_message': '任务预检失败。'}
 
-        raw_session_id = (session_id or '').strip()
-        is_new_session = bool(new_chat) or not raw_session_id
-        existing_session: dict | None = None
-        if not is_new_session:
-            existing_session = self.db.get_dock_session(raw_session_id)
-            if existing_session is None:
-                return {
-                    'ok': False, 'status': 'failed', 'session_id': raw_session_id,
-                    'error_code': 'session_not_found', 'error_message': f'未找到 Dock 会话 {raw_session_id}',
-                }
-
-        try:
-            eff_model = explicit_model or normalize_dock_model((existing_session or {}).get('model'))
-        except ValueError:
-            eff_model = DEFAULT_DOCK_MODEL
-
-        resolved_cwd, err = self._resolve_task_cwd(cwd, existing_session, cfg)
-        if resolved_cwd is None:
-            return {'ok': False, 'status': 'failed', 'cwd': cwd, 'error_code': 'invalid_cwd', 'error_message': err}
-        blocked, block_reason = check_recursion_guard(resolved_cwd)
-        if blocked:
-            return {'ok': False, 'status': 'failed', 'error_code': 'recursion_blocked', 'error_message': block_reason}
-
-        request_sha = _compute_request_sha(
-            is_followup=not is_new_session, session_id=raw_session_id, new_chat=bool(new_chat),
-            cwd=resolved_cwd, model=eff_model, host_commands=host_commands, prompt=prompt,
-        ) if clean_req_id else ''
-        if replay := self._replay_request_id(clean_req_id, request_sha):
-            return replay
-
-        eff_timeout = (
-            min(float(cfg.get('dock_task_timeout', 300)), max_timeout)
-            if timeout is None else max(0.1, min(eff_timeout, max_timeout))
-        )
         now_epoch = int(time.time())
         task_id = f'dock_{now_epoch}_{secrets.token_hex(4)}'
+        is_new_session = pre['is_new_session']
+        existing_session = pre['existing_session']
         cur_session_id = f'sess_{now_epoch}_{secrets.token_hex(4)}' if is_new_session else existing_session['session_id']
-        if existing_session is not None:
-            existing_url = str(existing_session.get('conversation_url') or '')
-            existing_conv_id = str(existing_session.get('conversation_id') or _extract_conversation_id(existing_url))
-            if busy_task := self._find_busy_session_task(cur_session_id, existing_conv_id, include_queued=True):
-                return {
-                    'ok': False, 'status': 'failed', 'session_id': cur_session_id,
-                    'conversation_id': existing_conv_id, 'conversation_url': existing_url,
-                    'error_code': 'session_busy', 'error_message': _session_busy_message(busy_task),
-                }
+        resolved_cwd = pre['resolved_cwd']
+        eff_model = pre['eff_model']
+        eff_timeout = pre['eff_timeout']
 
         task = _DockTask(
             self, task_id, resolved_cwd, session_id=cur_session_id, existing_session=existing_session,
-            model=eff_model, explicit_model=explicit_model, timeout=eff_timeout, cancel_event=cancel_event,
-            host_commands=host_commands, request_id=clean_req_id, request_sha=request_sha,
+            model=eff_model, explicit_model=pre['explicit_model'], timeout=eff_timeout, cancel_event=cancel_event,
+            host_commands=host_commands, request_id=pre['clean_req_id'], request_sha=pre['request_sha'],
         )
         outbound_text, pointer_text, prep_err = self._prepare_task_outbound(task, prompt, eff_timeout)
         if prep_err is not None:
@@ -2240,24 +2281,20 @@ class GeminiDockService:
     def _wait_for_result(
         self, *, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
         timeout: float, deadline: float, heartbeat: Callable[[], bool], is_followup: bool,
-        baseline_reply: str, baseline_resp_count: int | None, baseline_response_action_count: int | None,
         combined_cancel: threading.Event | _CombinedCancelEvent, cancelled: Callable[[], bool],
         finish: Callable[..., dict], folder_bound: bool | None = None,
     ) -> dict:
-        """Wait for the submitted conversation without keeping the UI reserved."""
+        """Wait for a stable result.md ending with DONE without keeping the UI reserved."""
         mounted = self._resolve_wait_mounted(is_followup, folder_bound, resolved_cwd)
         channel = resolved_cwd / CHANNEL_SUBDIR
         last_receipt = _latest_receipt_mtime(channel) if mounted else None
         deferred_checks = 0
         watch_state = {'has_partial': False, 'last_growth': time.monotonic(), 'size': 0}
-        stable_candidate = ''
-        stable_hits = 0
         nudge_state = {'total': 0, 'no_progress': 0, 'last_size': 0}
-        norm_base = ' '.join(baseline_reply.split())
 
         def defer_check() -> bool:
             nonlocal last_receipt, deferred_checks
-            if not mounted or stable_candidate or deferred_checks >= 1:
+            if not mounted or deferred_checks >= 1:
                 return False
             if watch_state['has_partial'] and 0.0 <= time.monotonic() - watch_state['last_growth'] <= 30.0:
                 deferred_checks += 1
@@ -2286,9 +2323,8 @@ class GeminiDockService:
             )
             return inspected, None, self._ensure_cancelled_stopped(active_entry, blocked)
 
-        def completed(text: str, source: str, *, response_truncated: bool = False) -> dict:
-            out = finish('completed', reply_text=text, reply_source=source, increment_turn=True,
-                         response_truncated=response_truncated)
+        def completed(text: str, source: str) -> dict:
+            out = finish('completed', reply_text=text, reply_source=source, increment_turn=True)
             return self._ensure_cancelled_stopped(active_entry, out)
 
         check_file = self._watch_result_file(
@@ -2311,68 +2347,41 @@ class GeminiDockService:
                 next_check = now + recheck
                 check_due = False
             if expired or check_due:
-                state, other_tab, early, expired, file_missing = self._inspect_and_recheck(
+                state, other_tab, early, expired, _ = self._inspect_and_recheck(
                     run_inspection, check_file, expired, deadline,
                 )
                 if early:
                     return early
-                if expired and other_tab:
-                    if cancelled():
-                        return self._end_wait(active_entry, finish)
-                    return self._ensure_cancelled_stopped(active_entry, self._finish_if_blocked(session, other_tab, finish))
-                if not expired and watch_state['has_partial']:
-                    nudge_out = self._maybe_nudge_incomplete_result(
-                        state=state, active_entry=active_entry, resolved_cwd=resolved_cwd, result_path=result_path,
-                        session=session, nudge_state=nudge_state, current_size=watch_state['size'],
-                        combined_cancel=combined_cancel, heartbeat=heartbeat, cancelled=cancelled,
-                        deadline=deadline, finish=finish,
+                if expired:
+                    if other_tab:
+                        if cancelled():
+                            return self._end_wait(active_entry, finish)
+                        return self._ensure_cancelled_stopped(
+                            active_entry, self._finish_if_blocked(session, other_tab, finish),
+                        )
+                    stopped = self._stop_once(active_entry)
+                    if state.get('url'):
+                        self._sync_session_identity(
+                            session, conv_id=active_entry['conversation_id'], conv_url=str(state['url']),
+                        )
+                    return finish(
+                        'timed_out', error_code='timed_out', stop_confirmed=stopped,
+                        error_message=_format_timeout_message(timeout, session.get('conversation_url', '')),
                     )
-                    if nudge_out:
-                        return nudge_out
-                result, stable_candidate, stable_hits = self._check_uia_reply(
-                    state=state, file_missing=file_missing, expired=expired, has_partial=watch_state['has_partial'],
-                    is_followup=is_followup, norm_base=norm_base, baseline_resp_count=baseline_resp_count,
-                    baseline_response_action_count=baseline_response_action_count, stable_candidate=stable_candidate,
-                    stable_hits=stable_hits, active_entry=active_entry, session=session, timeout=timeout,
-                    completed=completed, finish=finish,
+                nudge_out = self._maybe_nudge_incomplete_result(
+                    state=state, active_entry=active_entry, resolved_cwd=resolved_cwd, result_path=result_path,
+                    session=session, nudge_state=nudge_state, current_size=watch_state['size'],
+                    has_partial=watch_state['has_partial'], combined_cancel=combined_cancel, heartbeat=heartbeat,
+                    cancelled=cancelled, deadline=deadline, finish=finish,
                 )
-                if result:
-                    return result
-                next_check = time.monotonic() + (min(recheck, 10.0) if stable_candidate else recheck)
+                if nudge_out:
+                    return nudge_out
+                next_check = time.monotonic() + recheck
             combined_cancel.wait(max(0.0, min(self._DISK_POLL_INTERVAL, deadline - time.monotonic())))
-
-    def _check_uia_reply(
-        self, *, state: dict, file_missing: bool, expired: bool, has_partial: bool, is_followup: bool, norm_base: str,
-        baseline_resp_count: int | None, baseline_response_action_count: int | None, stable_candidate: str,
-        stable_hits: int, active_entry: dict, session: dict, timeout: float, completed: Callable, finish: Callable,
-    ) -> tuple[dict | None, str, int]:
-        reply, action_grew, has_int_counts, count_grew = self._uia_reply(
-            state, is_followup, norm_base, baseline_resp_count, baseline_response_action_count,
-        )
-        candidate = reply if file_missing else ''
-        stable_hits = stable_hits + 1 if candidate and candidate == stable_candidate else int(bool(candidate))
-        stable_candidate = candidate
-        if expired:
-            followup_action_ok = (
-                not is_followup or action_grew or (not has_int_counts and bool(norm_base or count_grew))
-                or stable_hits >= 3
-            )
-            if reply and not has_partial and followup_action_ok:
-                return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated'))), stable_candidate, stable_hits
-            stopped = self._stop_once(active_entry)
-            if state.get('url'):
-                self._sync_session_identity(session, conv_id=active_entry['conversation_id'], conv_url=str(state['url']))
-            return finish(
-                'timed_out', error_code='timed_out', stop_confirmed=stopped,
-                error_message=_format_timeout_message(timeout, session.get('conversation_url', '')),
-            ), stable_candidate, stable_hits
-        if stable_hits >= (2 if action_grew or not has_int_counts else 3):
-            return completed(reply, 'uia', response_truncated=bool(state.get('response_truncated'))), stable_candidate, stable_hits
-        return None, stable_candidate, stable_hits
 
     def _maybe_nudge_incomplete_result(
         self, *, state: dict, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
-        nudge_state: dict, current_size: int, combined_cancel: threading.Event | _CombinedCancelEvent,
+        nudge_state: dict, current_size: int, has_partial: bool, combined_cancel: threading.Event | _CombinedCancelEvent,
         heartbeat: Callable[[], bool], cancelled: Callable[[], bool], deadline: float, finish: Callable[..., dict],
     ) -> dict | None:
         idle = state.get('ok') is not False and not state.get('error') and state.get('busy') is False
@@ -2383,16 +2392,18 @@ class GeminiDockService:
         if current_size > nudge_state['last_size']:
             nudge_state['no_progress'] = 0
         if nudge_state['no_progress'] >= _MAX_NO_PROGRESS_NUDGES or nudge_state['total'] >= _MAX_TOTAL_NUDGES:
+            detail = '仍未在 result.md 末尾写入独立 DONE' if has_partial else '仍未创建并写入带独立 DONE 的 result.md'
             return finish(
                 'failed', error_code='missing_done_marker', stop_confirmed=True,
                 error_message=(
                     f'任务已停止生成且经 {nudge_state["total"]} 次续推'
-                    f'（连续无进展 {nudge_state["no_progress"]} 次）后仍未在 result.md 末尾写入独立 DONE，'
+                    f'（连续无进展 {nudge_state["no_progress"]} 次）后{detail}，'
                     f'请检查 {result_path}。'
                 ),
             )
         nudge_res = self._send_continue_nudge(
-            active_entry, resolved_cwd, result_path, session, combined_cancel, heartbeat, cancelled, deadline,
+            active_entry, resolved_cwd, result_path, session, has_partial,
+            combined_cancel, heartbeat, cancelled, deadline,
         )
         if nudge_res.get('cancelled') or nudge_res.get('error') == 'cancelled' or cancelled():
             return self._end_wait(active_entry, finish)
@@ -2410,7 +2421,7 @@ class GeminiDockService:
         return None
 
     def _send_continue_nudge(
-        self, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict,
+        self, active_entry: dict, resolved_cwd: Path, result_path: Path, session: dict, has_partial: bool,
         combined_cancel: threading.Event | _CombinedCancelEvent, heartbeat: Callable[[], bool],
         cancelled: Callable[[], bool], deadline: float,
     ) -> dict:
@@ -2423,6 +2434,9 @@ class GeminiDockService:
             return {}
         nudge_text = (
             f'[Continue] Continue completing any remaining items, preserve existing progress in `{result_path}`, '
+            'and append a standalone `DONE` on the final line only when completely finished.'
+            if has_partial else
+            f'[Continue] Write the complete task result to `{result_path}` '
             'and append a standalone `DONE` on the final line only when completely finished.'
         )
         lock_timeout = min(25.0, remaining)
@@ -2495,35 +2509,6 @@ class GeminiDockService:
             if not result:
                 result, _, file_missing = check_file(True)
         return state, other_tab, result, expired, file_missing
-
-    @staticmethod
-    def _uia_reply(
-        state: dict, is_followup: bool, norm_base: str, baseline_resp_count: int | None,
-        baseline_response_action_count: int | None,
-    ) -> tuple[str, bool, bool, bool]:
-        idle = state.get('ok') is not False and not state.get('error') and state.get('busy') is False
-        reply = str(state.get('last_reply') or '').strip()
-        reply_changed = bool(norm_base) and ' '.join(reply.split()) != norm_base
-        cur_rc = state.get('resp_count')
-        has_resp_counts = type(cur_rc) is int and type(baseline_resp_count) is int
-        count_grew = has_resp_counts and cur_rc > baseline_resp_count
-
-        action_count = state.get('response_action_count')
-        has_actions = bool(state.get('has_response_actions')) or (type(action_count) is int and action_count > 0)
-        has_int_counts = type(action_count) is int and type(baseline_response_action_count) is int
-        action_grew = has_int_counts and action_count > baseline_response_action_count
-
-        followup_changed = bool(reply)
-        if is_followup:
-            if norm_base:
-                followup_changed = reply_changed or count_grew or action_grew
-            elif has_resp_counts or has_int_counts:
-                followup_changed = count_grew or action_grew
-            else:
-                followup_changed = False
-
-        uia_ready = bool(reply) and idle and followup_changed and has_actions
-        return (reply if uia_ready else ''), action_grew, has_int_counts, count_grew
 
     def _watch_result_file(
         self, active_entry: dict, resolved_cwd: Path, result_path: Path, combined_cancel: threading.Event | _CombinedCancelEvent,
@@ -2709,7 +2694,6 @@ class GeminiDockService:
         status: str,
         reply_text: str = '',
         reply_source: str = '',
-        response_truncated: bool = False,
         error_code: str = '',
         error_message: str = '',
         increment_turn: bool = False,
@@ -2791,7 +2775,7 @@ class GeminiDockService:
             task_id=task_id, session=session, eff_model=eff_model, cwd=cwd, prompt_path=prompt_path,
             result_path=result_path, host_commands=host_commands, request_id=request_id, status=status,
             reply_source=reply_source, summary=summary, reply_text=reply_text, finished_at=finished_at,
-            send_invoked_at=send_invoked_at, ambiguous=eff_ambiguous, response_truncated=response_truncated,
+            send_invoked_at=send_invoked_at, ambiguous=eff_ambiguous,
             borrow_seconds=borrow_seconds, blocked_url=blocked_url, approval_buttons=approval_buttons,
             error_code=error_code, error_message=error_message,
         )
@@ -2800,7 +2784,7 @@ class GeminiDockService:
         self, *, task_id: str, session: dict, eff_model: str, cwd: Path | str | None, prompt_path: Path | None,
         result_path: Path | None, host_commands: bool, request_id: str, status: str, reply_source: str,
         summary: str, reply_text: str, finished_at: str, send_invoked_at: str, ambiguous: bool,
-        response_truncated: bool, borrow_seconds: float | None, blocked_url: str, approval_buttons: list | None,
+        borrow_seconds: float | None, blocked_url: str, approval_buttons: list | None,
         error_code: str, error_message: str,
     ) -> dict:
         ok = status == 'completed'
@@ -2817,8 +2801,6 @@ class GeminiDockService:
             out['send_invoked_at'] = send_invoked_at
         if ambiguous and not ok:
             out['ambiguous'] = True
-        if response_truncated and ok:
-            out['response_truncated'] = True
         if borrow_seconds is not None:
             out['borrow_seconds'] = borrow_seconds
         if error_code == 'window_blocked_by_approval':
@@ -2833,7 +2815,6 @@ class GeminiDockService:
             out[status] = True
         if status in DOCK_STOP_STATUSES:
             out['stop_confirmed'] = _dock_stop_confirmed(out)
-        _flag_missing_uia_result(out)
         _attach_result_progress(out)
         self._log_event(
             task_id, 'task_finished', status=status, error_code=error_code, reply_source=reply_source,
@@ -3099,13 +3080,9 @@ class _DockTask:
             return self._send_failed(submit_res, stop_confirmed=svc._stop_once(self.entry))
 
         def watch() -> dict:
-            raw_brc = submit_res.get('baseline_resp_count')
             return svc._wait_for_result(
                 active_entry=self.entry, resolved_cwd=self.cwd, result_path=self.result_path, session=self.session,
                 timeout=self.timeout, deadline=self.deadline, heartbeat=self.heartbeat, is_followup=not need_new_conv,
-                baseline_reply=str(submit_res.get('baseline_reply') or ''),
-                baseline_resp_count=raw_brc if type(raw_brc) is int else None,
-                baseline_response_action_count=submit_res.get('baseline_response_action_count'),
                 combined_cancel=self.combined_cancel, cancelled=self.cancelled, finish=self.finish,
                 folder_bound=submit_res.get('folder_bound'),
             )
@@ -3262,7 +3239,9 @@ class _DockTask:
             was_submitted = res.get('submitted') is True or (
                 valid_id and (res.get('ok') or (interrupted and res.get('submitted', True)))
             )
-            self.send_invoked_at = str(res.get('send_invoked_at') or self.send_invoked_at)
+            self.send_invoked_at = str(
+                res.get('send_invoked_at') or self.send_invoked_at or (utc_now() if was_submitted else '')
+            )
             self.ambiguous = bool(res.get('ambiguous')) or self.ambiguous
             if self.send_invoked_at:
                 with suppress(Exception):

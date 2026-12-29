@@ -680,42 +680,40 @@ class TestDockService(IsolatedBusTestCase):
             smoke = self.svc.smoke_check()
             self.assertTrue(any('modal_blocked' in w for w in smoke['warnings']), smoke['warnings'])
 
-    def test_early_uia_fallback_requires_two_fresh_stable_idle_polls(self):
-        first = self.svc.run_task('first', cwd=str(self.proj))
+    def test_missing_result_file_triggers_idle_auto_nudge_and_never_uses_uia_fallback(self):
+        PollClock(self)
+        first = self.svc.run_task('first', cwd=str(self.proj), cancel_event=threading.Event())
         self.assertNotIn('result_file_missing', first)
         self.driver.on_fast_submit = None
-        self.svc._MOUNTED_HEALTH_CHECK_AFTER = self.svc._MOUNTED_HEALTH_RECHECK_INTERVAL = 0
-        candidate = dict(ok=True, busy=False, has_response_actions=True, response_action_count=2, last_reply='result')
-        states = [
-            dict(candidate, response_action_count=1, last_reply='tool pause'),
-            dict(candidate, response_action_count=1, last_reply='tool pause'),
-            candidate, dict(candidate, busy=True), candidate, dict(candidate, last_reply='changed'),
-            candidate, candidate,
-        ]
-        with mock.patch.object(self.driver, 'inspect_conversation', side_effect=states) as visit:
-            result = self.svc.followup(first['session_id'], 'second', timeout=3)
-        self.assertEqual(visit.call_count, len(states))
-        self.assertEqual((result['reply_text'], result['reply_source']), ('result', 'uia'))
-        self.assertFalse(Path(result['result_path']).exists())
-        self.assertTrue(result['result_file_missing'])
-        self.assertTrue(self.svc.get_task_status(result['task_id'])['result_file_missing'])
+        self.svc._DISK_POLL_INTERVAL = 15.0
+        self.svc._MOUNTED_HEALTH_CHECK_AFTER = 15.0
+        self.svc._MOUNTED_HEALTH_RECHECK_INTERVAL = 15.0
+        self.driver.next_inspect_conv['*'] = dict(
+            ok=True, busy=False, has_response_actions=True, response_action_count=2, last_reply='chat only error stub',
+        )
+        failed = self.svc.followup(first['session_id'], 'second', timeout=500, cancel_event=threading.Event())
+        self.assertFalse(failed['ok'])
+        self.assertEqual((failed['status'], failed['error_code']), ('failed', 'missing_done_marker'))
+        self.assertNotIn('result_bytes', failed)
+        self.assertNotIn('result_file_missing', failed)
+        self.assertFalse(Path(failed['result_path']).exists())
+        # Initial followup + 2 automatic [Continue] nudges asking to write result.md.
+        self.assertTrue(self.driver.fast_submits[-1]['text'].startswith('[Continue] Write the complete task result to '))
+        self.assertTrue(self.driver.fast_submits[-2]['text'].startswith('[Continue] Write the complete task result to '))
+        # Writing result.md + DONE on nudge #1 recovers cleanly.
+        target_holder: list[Path] = []
+        submits_before = len(self.driver.fast_submits)
 
-    def test_uia_result_file_flag_tracks_file_validity_without_replacing_reply(self):
-        path = self.proj / 'result.md'
-        self.db.create_dock_task(dict(task_id='uia', status='completed', cwd=str(self.proj),
-                                      reply_source='uia', reply_text='uia reply'))
-        self.assertTrue(self.svc.get_task_status('uia')['result_file_missing'])
-        self.db.update_dock_task('uia', result_path=str(path))
-        for data in (b'', b' \r\n', b'answer'):
-            path.write_bytes(data)
-            status = self.svc.get_task_status('uia')
-            self.assertEqual('result_file_missing' in status, not data.strip())
-            self.assertEqual(status['reply_text'], 'uia reply')
-        path.unlink()
-        path.mkdir()
-        self.assertTrue(self.svc.get_task_status('uia')['result_file_missing'])
-        self.db.update_dock_task('uia', reply_source='result_file')
-        self.assertNotIn('result_file_missing', self.svc.get_task_status('uia'))
+        def write_on_nudge(rec):
+            if len(self.driver.fast_submits) == submits_before + 1:
+                target_holder.append(rec['result_path'])
+            else:
+                target_holder[0].write_text('nudged result\nDONE\n', encoding='utf-8')
+
+        self.driver.on_fast_submit = write_on_nudge
+        ok = self.svc.followup(first['session_id'], 'third', timeout=500, cancel_event=threading.Event())
+        self.assertTrue(ok['ok'], ok)
+        self.assertEqual((ok['status'], ok['reply_source'], ok['reply_text']), ('completed', 'result_file', 'nudged result\nDONE'))
 
     def test_f17_cancel_lock_timeout_allows_retry_before_finalizing(self):
         drv = FakeFastSubmitDriver()
@@ -881,7 +879,7 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertEqual(result['status'], 'timed_out', result)
                 self.assertEqual(visits, expected)
 
-    def test_boolean_action_fallback_finishes_before_timeout_and_yields_to_disk(self):
+    def test_result_file_only_completes_on_disk_and_nudges_when_missing(self):
         for write_result in (False, True):
             elapsed = 0
             visits = []
@@ -893,13 +891,11 @@ class TestDockService(IsolatedBusTestCase):
 
             def inspect(*args, **kwargs):
                 visits.append(elapsed)
-                if len(visits) == 1:
-                    # Receipt activity must not delay confirmation of a UIA candidate.
-                    (self.proj / cfg_mod.CHANNEL_SUBDIR / 'out' / f'{write_result}.json').touch()
                 if write_result and len(visits) == 2:
-                    self.driver.fast_submits[-1]['result_path'].write_text('disk\nDONE\n', encoding='utf-8')
+                    self.driver.fast_submits[0]['result_path'].write_text('disk\nDONE\n', encoding='utf-8')
                 return {'ok': True, 'busy': False, 'last_reply': 'stable', 'has_response_actions': True}
 
+            self.driver.fast_submits.clear()
             self.driver.on_fast_submit = None
             self.svc._DISK_POLL_INTERVAL = 5.0
             with (
@@ -910,9 +906,13 @@ class TestDockService(IsolatedBusTestCase):
             ):
                 clock.monotonic.side_effect = lambda: 100 + elapsed
                 result = self.svc.run_task('wait', cwd=str(self.proj), timeout=300, cancel_event=threading.Event())
-            self.assertEqual(visits, [75, 85])
-            self.assertEqual(result['reply_source'], 'result_file' if write_result else 'uia')
-            self.assertEqual(result['reply_text'], 'disk\nDONE' if write_result else 'stable')
+            if write_result:
+                self.assertEqual(visits, [75, 165])
+                self.assertEqual((result['status'], result['reply_source'], result['reply_text']),
+                                 ('completed', 'result_file', 'disk\nDONE'))
+            else:
+                self.assertEqual(visits, [75, 165, 255])
+                self.assertEqual((result['status'], result['error_code']), ('failed', 'missing_done_marker'))
 
     def test_deadline_rechecks_result_after_interval_and_reports_persistent_approval(self):
         clock = PollClock(self)
@@ -1353,19 +1353,23 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(self.driver.stop_conv_calls, [failed['conversation_id'], running['conversation_id']])
         self.assertFalse(self.svc.has_active_tasks())
 
-    def test_async_watch_checks_approval_uia_and_stops_at_deadline(self):
+    def test_async_watch_checks_approval_result_file_and_stops_at_deadline(self):
         self.driver.on_fast_submit = None
         self.driver.mounted = False
         self.svc._UNMOUNTED_APPROVAL_CHECK_AFTER = 0
         self.svc._UNMOUNTED_APPROVAL_RECHECK_INTERVAL = 0
         self.addCleanup(self.svc.cancel_task)
-        for status, inspection in (
-            ('needs_approval', dict(needs_approval=True)),
-            ('completed', dict(busy=False, last_reply='UI reply', response_count=1, response_action_count=1)),
-            ('timed_out', dict(busy=True)),
+        for status, inspection, write_file in (
+            ('needs_approval', dict(needs_approval=True), False),
+            ('completed', dict(busy=True), True),
+            ('timed_out', dict(busy=True), False),
         ):
             with self.subTest(status=status):
                 self.driver.next_inspect_conv['*'] = dict(ok=True, **inspection)
+                self.driver.on_fast_submit = (
+                    (lambda rec: rec['result_path'].write_text('FILE reply\nDONE\n', encoding='utf-8'))
+                    if write_file else None
+                )
                 out = self.svc.run_task('watch', cwd=str(self.proj), wait=False, timeout=0.5)
                 self.assertEqual(out['status'], 'running')
                 self.svc.join_watchers(timeout=3)
@@ -1373,7 +1377,7 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertEqual(row['status'], status, row)
                 self.assertTrue(row['stop_confirmed'])
                 if status == 'completed':
-                    self.assertEqual((row['reply_text'], row['reply_source']), ('UI reply', 'uia'))
+                    self.assertEqual((row['reply_text'], row['reply_source']), ('FILE reply\nDONE', 'result_file'))
                 self.assertFalse(self.svc._watchers)
         self.assertEqual(self.driver.stop_conv_calls, [out['conversation_id']])
 
@@ -2295,7 +2299,7 @@ class TestDockService(IsolatedBusTestCase):
         self.assertIn('允许', r_app['error_message'])
         self.assertIn(r_app['conversation_id'], r_app['error_message'])
 
-        # 2. Timeout UIA fallback when Gemini answered in chat (not busy and last_reply non-empty)
+        # 2. Timeout without result.md never completes from UIA chat text (stops and returns timed_out).
         drv.mounted = True
         drv.stop_conv_calls.clear()
         drv.next_inspect_conv['*'] = {
@@ -2303,17 +2307,16 @@ class TestDockService(IsolatedBusTestCase):
             'busy': False, 'has_response_actions': True,
             'needs_login': False,
             'needs_approval': False,
-            'last_reply': 'ANSWERED_IN_UIA_FALLBACK',
+            'last_reply': 'ANSWERED_IN_CHAT_ONLY',
         }
-        r_uia = svc.run_task('UIA fallback test', cwd=str(self.proj), new_chat=True, timeout=0.12, cancel_event=threading.Event())
-        self.assertTrue(r_uia['ok'])
-        self.assertEqual(r_uia['status'], 'completed')
-        self.assertEqual(r_uia['reply_source'], 'uia')
-        self.assertEqual(r_uia['reply_text'], 'ANSWERED_IN_UIA_FALLBACK')
-        self.assertEqual(r_uia['turns'], 1)
-        self.assertEqual(drv.stop_conv_calls, [])
+        r_no_file = svc.run_task('No result file timeout', cwd=str(self.proj), new_chat=True, timeout=0.12, cancel_event=threading.Event())
+        self.assertFalse(r_no_file['ok'])
+        self.assertEqual((r_no_file['status'], r_no_file['error_code']), ('timed_out', 'timed_out'))
+        self.assertEqual(r_no_file['turns'], 0)
+        self.assertEqual(drv.stop_conv_calls, [r_no_file['conversation_id']])
 
         # 3. Timeout while still busy calls stop_conversation and returns timed_out
+        drv.stop_conv_calls.clear()
         drv.next_inspect_conv['*'] = {
             'ok': True,
             'busy': True,
@@ -2378,7 +2381,7 @@ class TestDockService(IsolatedBusTestCase):
         db_m1.create_dock_task({'task_id': 't_mode', 'session_id': 's_mig', 'status': 'completed', 'model': 'neon', 'mode': 'task'})
         self.assertEqual(db_m2.get_dock_task('t_mode')['mode'], 'task')
 
-    def test_p0_4_followup_uia_fallback_rejects_stale_baseline_and_accepts_new_reply(self):
+    def test_followup_requires_result_file_and_never_accepts_chat_only_reply(self):
         clock = PollClock(self)
         drv = FakeFastSubmitDriver()
         svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
@@ -2386,7 +2389,6 @@ class TestDockService(IsolatedBusTestCase):
         svc._UNMOUNTED_APPROVAL_CHECK_AFTER = 0.04
         svc._MOUNTED_HEALTH_CHECK_AFTER = 0.04
 
-        # Turn 1 completes via result_file and leaves a short chat reply in UI
         def on_turn1(rec: dict) -> None:
             drv.last_replies[rec['conv_id']] = 'PREVIOUS_TURN_REPLY'
             rec['result_path'].write_text('TURN1_FILE_RESULT\nDONE\n', encoding='utf-8')
@@ -2398,53 +2400,25 @@ class TestDockService(IsolatedBusTestCase):
         sess_id = r1['session_id']
         conv_id = r1['conversation_id']
 
-        # Turn 2 follow-up: no result.md written; UIA returns busy=False with STALE last_reply == baseline_reply
-        # and resp_count == baseline_resp_count -> MUST reject as timed_out (never false completed!)
+        # Turn 2 follow-up: no result.md written, even with fresh chat reply -> MUST NOT complete via UIA!
         drv.on_fast_submit = None
         drv.next_inspect_conv[conv_id] = {
-            'ok': True,
-            'busy': False, 'has_response_actions': True,
-            'needs_login': False,
-            'needs_approval': False,
-            'last_reply': 'PREVIOUS_TURN_REPLY',
-            'resp_count': 1,
+            'ok': True, 'busy': False, 'has_response_actions': True,
+            'needs_login': False, 'needs_approval': False,
+            'last_reply': 'GENUINE_TURN2_CHAT_ONLY', 'resp_count': 2,
         }
-        r2_stale = svc.followup(sess_id, 'Follow-up expecting stale rejection', timeout=0.14, cancel_event=threading.Event())
-        self.assertFalse(r2_stale['ok'])
-        self.assertEqual(r2_stale['status'], 'timed_out')
-        self.assertEqual(r2_stale['error_code'], 'timed_out')
+        r2_no_file = svc.followup(sess_id, 'Follow-up without result file', timeout=0.14, cancel_event=threading.Event())
+        self.assertFalse(r2_no_file['ok'])
+        self.assertEqual((r2_no_file['status'], r2_no_file['error_code']), ('timed_out', 'timed_out'))
         self.assertEqual(self.db.get_dock_session(sess_id)['turns'], 1)
 
-        # Turn 2 retry: genuine new reply text (different from baseline) -> accepted on expiry!
-        drv.next_inspect_conv[conv_id] = {
-            'ok': True,
-            'busy': False, 'has_response_actions': True,
-            'needs_login': False,
-            'needs_approval': False,
-            'last_reply': 'GENUINE_TURN2_REPLY',
-            'resp_count': 2,
-        }
-        r2_ok = svc.followup(sess_id, 'Follow-up expecting real reply', timeout=0.14, cancel_event=threading.Event())
+        # Turn 2 succeeds only when result.md + DONE is written on disk.
+        drv.on_fast_submit = lambda rec: rec['result_path'].write_text('TURN2_FILE_RESULT\nDONE\n', encoding='utf-8')
+        r2_ok = svc.followup(sess_id, 'Follow-up with result file', timeout=2.0, cancel_event=threading.Event())
         self.assertTrue(r2_ok['ok'])
-        self.assertEqual(r2_ok['status'], 'completed')
-        self.assertEqual(r2_ok['reply_source'], 'uia')
-        self.assertEqual(r2_ok['reply_text'], 'GENUINE_TURN2_REPLY')
-        self.assertEqual(r2_ok['turns'], 2)
-
-        # Mid-run unmounted check with busy=False does NOT falsely complete early before deadline
-        drv.mounted = False
-        drv.next_inspect_conv['*'] = {
-            'ok': True,
-            'busy': False, 'has_response_actions': True,
-            'needs_login': False,
-            'needs_approval': False,
-            'last_reply': 'TRANSIENT_MID_TOOL_TEXT',
-            'resp_count': 1,
-        }
-        t_start = clock.now
-        r_mid = svc.run_task('Do not early complete', cwd=str(self.proj), new_chat=True, timeout=0.25, cancel_event=threading.Event())
-        self.assertGreaterEqual(clock.now - t_start, 0.20)
-        self.assertTrue(r_mid['ok'])
+        self.assertEqual((r2_ok['status'], r2_ok['reply_source'], r2_ok['reply_text'], r2_ok['turns']),
+                         ('completed', 'result_file', 'TURN2_FILE_RESULT\nDONE', 2))
+        self.assertGreaterEqual(clock.now, 100.0)
 
     def test_session_busy_approval_identity_and_cas(self):
         drv = FakeFastSubmitDriver()
@@ -2871,35 +2845,31 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertEqual(out['status'], expected_status)
                 self.assertEqual(self.db.get_dock_session(sid)['turns'], expected_turns)
 
-    def test_f24_flag_missing_uia_result_delegates_reparse_check(self):
-        # 1. Non-surrogate reparse point (e.g., CompactOS/WOF) must not be rejected before _read_result_file_checked.
+    def test_f24_inspect_result_tail_allows_wof_and_rejects_junction(self):
+        # 1. Non-surrogate reparse point (e.g., CompactOS/WOF) is allowed by _inspect_result_tail.
         path = self.proj / 'wof_result.md'
-        path.write_text('VALID_WOF_REPLY', encoding='utf-8')
+        path.write_text('VALID_WOF_REPLY\nDONE\n', encoding='utf-8')
         real_stat = path.lstat()
         wof_stat = mock.Mock(
             st_mode=real_stat.st_mode,
             st_size=real_stat.st_size,
             st_mtime_ns=real_stat.st_mtime_ns,
+            st_ino=real_stat.st_ino,
+            st_dev=real_stat.st_dev,
             st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
             st_reparse_tag=0x80000017,
         )
-        out = dict(status='completed', reply_source='uia', cwd=str(self.proj), result_path=str(path))
-        with (
-            mock.patch.object(Path, 'lstat', return_value=wof_stat),
-            mock.patch.object(dock_mod, '_read_result_file_checked', return_value=('VALID_WOF_REPLY', '', '', True)) as read_fn,
-        ):
-            dock_mod._flag_missing_uia_result(out)
-        read_fn.assert_called_once_with(path, root_dir=self.proj)
-        self.assertNotIn('result_file_missing', out)
+        orig_lstat = Path.lstat
+        with mock.patch.object(Path, 'lstat', lambda p: wof_stat if p == path else orig_lstat(p)):
+            size, has_done = dock_mod._inspect_result_tail(path, root_dir=self.proj)
+        self.assertEqual((size, has_done), (real_stat.st_size, True))
 
-        # 2. Real name-surrogate reparse point (directory junction) is still flagged missing.
+        # 2. Real name-surrogate reparse point (directory junction) is rejected.
         target = self.tmp / 'f24_junc_target'
         target.mkdir()
         junc = self.proj / 'junc_result.md'
         self._mk_junction(junc, target)
-        out_junc = dict(status='completed', reply_source='uia', cwd=str(self.proj), result_path=str(junc))
-        dock_mod._flag_missing_uia_result(out_junc)
-        self.assertTrue(out_junc.get('result_file_missing'))
+        self.assertEqual(dock_mod._inspect_result_tail(junc, root_dir=self.proj), (0, False))
 
     def test_host_commands_false_skips_worker_watch_and_command_instructions(self):
         svc = dock_mod.GeminiDockService(driver=self.driver, db=self.db, cfg=None)

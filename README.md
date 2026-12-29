@@ -26,7 +26,7 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 
 ## Task Mode 与会话
 
-提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。`result.md` 支持增量追加，仅在连续两次轮询内容稳定且末行为独立 `DONE` 时判定完成；若已写入非空内容但尚未写 `DONE` 且界面空闲，程序会自动在同一会话中催促续写（连续无进展最多 2 次、有字节增长时累计最多 4 次，仍缺失则标记 `missing_done_marker` 并支持后续迟到 `DONE` 自动对账且标记 `reconciled: true`）。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执及 `result.md` 活跃增长做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。仅在未落盘 `result.md` 时，程序会在连续 2 次（动作栏计数增长或无整型计数）或 3 次（虚拟化动作栏计数不变）稳定空闲检查后返回界面回复（`reply_source: "uia"`）。
+提交任务时，程序通过 Windows UI 自动化操作主窗口。每个任务的指令和答复分别放在 `<cwd>/.gemini-bus/dock/<task_id>/prompt.md` 和 `result.md`。新会话对已授权目录会自动通过 `folder-chip` 绑定工作区；超过 6,000 字符的提示词在确认绑定后发送轻量指针令 Gemini 直接读取 `prompt.md`（未绑定时自动回退发送完整正文）。不同对话可以并发等待结果，默认模型 `neon`，默认等待 300 秒。`result.md` 支持增量追加，严格仅在连续两次轮询内容稳定且末行为独立 `DONE` 时判定完成（无 UIA 聊天文本兜底）；若尚未创建 `result.md` 或已写入非空内容但尚未写 `DONE` 且界面空闲，程序会自动在同一会话中催促落盘/续写（连续无进展最多 2 次、有字节增长时累计最多 4 次，仍缺失则标记 `missing_done_marker` 并支持后续迟到 `DONE` 自动对账且标记 `reconciled: true`）。已绑定目录按 75 秒/90 秒低频巡检并结合 `.gemini-bus/out/` 新回执及 `result.md` 活跃增长做有上限节流（未绑定仍按 15 秒/25 秒快速探查授权）。
 
 ```powershell
 .\gemini-bus.cmd dock run "检查构建失败的原因" --cwd "<project-dir>" --timeout 300 --json
@@ -39,7 +39,7 @@ CLI 和 MCP 仅通过已登录的 **Gemini Desktop 主实例** 使用 **Task Mod
 .\gemini-bus.cmd dock smoke --json
 ```
 
-`dock run` 默认新建会话，`--new-chat` 强制新开独立对话，`--session-id` 可继续已有会话，均需提供 `--cwd`。`followup` 沿用会话的项目目录和模型。两者都支持按次指定模型、`--timeout`（秒）和 `--json`。运行 `.\gemini-bus.cmd dock run --help` 查看完整选项。 `dock task-status <task_id>` 查询进度和结果；`dock wait <task_id...> [--any] [--timeout 900] --json` 用于零 token 后台等待异步任务到达终态并自动对账（省略 `reply_text`），`--interval` 设置本地轮询间隔（秒，默认 5）。省略 `dock cancel` 的任务 ID 只会列出活动任务。`dock diagnose-uia --json` 用于只读诊断主窗口的 UIA 文档与控件地标结构，不修改界面，也不输出对话或草稿正文；`dock smoke --json` 执行非破坏性真机冒烟体检（汇总状态与地标，不新建或发送对话；附加 `--test-cloak` 可额外验证一次无损隐身借用/恢复往返）。
+`dock run` 默认新建会话，`--new-chat` 强制新开独立对话，`--session-id` 可继续已有会话，均需提供 `--cwd`。`followup` 沿用会话的项目目录和模型。两者都支持按次指定模型、`--timeout`（秒）、`--omit-reply`（省略 `reply_text` 仅返摘要与 `result_path`）、`--detach`（拉起单任务短命后台子进程约 5 秒快返 `task_id`，供无 MCP 代理配合 `dock wait` 并发扇出）和 `--json`。运行 `.\gemini-bus.cmd dock run --help` 查看完整选项。 `dock task-status <task_id>` 查询进度和结果；`dock wait <task_id...> [--any] [--timeout 900] --json` 用于零 token 后台等待异步任务到达终态并自动对账（省略 `reply_text`），`--interval` 设置本地轮询间隔（秒，默认 5）。省略 `dock cancel` 的任务 ID 只会列出活动任务。`dock diagnose-uia --json` 用于只读诊断主窗口的 UIA 文档与控件地标结构，不修改界面，也不输出对话或草稿正文；`dock smoke --json` 执行非破坏性真机冒烟体检（汇总状态与地标，不新建或发送对话；附加 `--test-cloak` 可额外验证一次无损隐身借用/恢复往返）。
 
 `dock run` 和 `dock followup` 都支持用 `--prompt-file <path>` 读取 UTF-8 文件，或用 `--prompt-file -` 从标准输入读取 UTF-8 文本。使用该选项时，省略命令行中的提示词。
 
@@ -80,7 +80,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | --- | --- |
 | `gemini_run_task` | 在指定项目提交任务并快速返回，模型可选 `neon`、`carbon`、`helium` 或 `auto`，支持 `host_commands` 与 `request_id` 幂等重放 |
 | `gemini_followup` | 给出 `session_id` 和 `prompt`，在同一会话中追问并快速返回 |
-| `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、进度（`result_bytes`、`result_has_done`）与会话信息，支持 `wait_seconds`（0–165 秒）单次有界长轮询，并自动对账 `queued`/`running`/`needs_approval`/`timed_out`、未确认 `cancelled`、疑似发送失败/`missing_done_marker` 及被回收的 `interrupted` 任务的 `result.md`。默认省略 `reply_text`（保留摘要和字符数 `reply_chars`），仅需读界面兜底回复时传 `include_reply: true` |
+| `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、进度（活跃态 `result_bytes`，非成功终态 `result_bytes` + `result_has_done`）与会话信息，支持 `wait_seconds`（0–165 秒）单次有界长轮询，并自动对账 `queued`/`running`/`needs_approval`/`timed_out`、未确认 `cancelled`、疑似发送失败/`missing_done_marker` 及被回收的 `interrupted` 任务的 `result.md`。默认省略 `reply_text`（保留摘要和字符数 `reply_chars`），无 shell 需读短结果时可传 `include_reply: true` |
 | `gemini_list_sessions` | 列出会话、对话 ID 和 URL |
 | `gemini_dock_info` | 检查主实例、登录、目录授权、后台和活动任务 |
 | `gemini_cancel_task` | 按 `task_id` 取消任务。省略时会取消**当前 MCP 服务中的全部活动任务**。CLI 的 `dock cancel` 省略 ID 时只列出活动任务 |

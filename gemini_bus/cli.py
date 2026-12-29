@@ -1232,6 +1232,168 @@ class _DockTerminated(BaseException):
 
 
 _READ_ONLY_DOCK_ACTIONS = frozenset({'info', 'status', 'diagnose-uia', 'sessions', 'task-status', 'wait'})
+_DOCK_DETACH_DIR_NAME = 'dock_detached'
+_DOCK_DETACH_WAIT_SECONDS = 45.0
+
+
+def _spawn_detached_dock_child(argv: list[str]) -> subprocess.Popen:
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
+    last_exc: OSError | None = None
+    for creationflags in (flags | breakaway, flags):
+        try:
+            return subprocess.Popen(
+                argv,
+                cwd=str(_config_mod.APP_ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                close_fds=True,
+            )
+        except OSError as exc:
+            last_exc = exc
+            if getattr(exc, 'winerror', None) == 5 and creationflags != flags:
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _build_detached_dock_argv(
+    pyw: Path, action: str, prompt_file: Path, *, cwd: str, session_id: str, new_chat: bool,
+    timeout: float | None, model: str, host_commands: bool, request_id: str,
+) -> list[str]:
+    entry = _config_mod.APP_ROOT / 'gemini_bus' / 'run.py'
+    argv = [str(pyw), '-I', '-B', '-X', 'utf8', str(entry), 'dock', action]
+    if action == 'followup':
+        argv.append(session_id)
+    argv.extend(['--prompt-file', str(prompt_file), '--delete-prompt-file', '--request-id', request_id, '--omit-reply', '--json'])
+    if action == 'run':
+        argv.extend(['--cwd', cwd])
+        if session_id:
+            argv.extend(['--session-id', session_id])
+        if new_chat:
+            argv.append('--new-chat')
+    if timeout is not None:
+        argv.extend(['--timeout', str(timeout)])
+    if model:
+        argv.extend(['--model', model])
+    if not host_commands:
+        argv.append('--no-host-commands')
+    return argv
+
+
+def _poll_detached_dock_child(
+    svc, proc: subprocess.Popen, request_id: str, prompt_file: Path, detach_dir: Path,
+) -> dict:
+    watcher_pid = getattr(proc, 'pid', None)
+    deadline = time.monotonic() + _DOCK_DETACH_WAIT_SECONDS
+    row: dict | None = None
+
+    def ready_snap(task_row: dict) -> dict:
+        snap = _compact_dock_status(svc.get_task_status(task_row['task_id']))
+        snap.update(detached=True, watcher_pid=watcher_pid)
+        return snap
+
+    try:
+        while True:
+            row = svc.db.get_dock_task_by_request_id(request_id)
+            if row is not None and (
+                row.get('status') in DOCK_TERMINAL_STATUSES
+                or (row.get('status') == 'running' and bool(row.get('send_invoked_at')))
+            ):
+                return ready_snap(row)
+            exited = proc.poll()
+            if exited is not None:
+                row = svc.db.get_dock_task_by_request_id(request_id)
+                if row is not None:
+                    return ready_snap(row)
+                with suppress(OSError, ValueError):
+                    safe_unlink_real_file(prompt_file, expected_dir=detach_dir)
+                return {
+                    'ok': False, 'status': 'failed', 'request_id': request_id, 'watcher_pid': watcher_pid,
+                    'error_code': 'detach_child_exited', 'error_message': f'后台提交进程异常退出 (exit={exited})。',
+                }
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if row is not None:
+                    return ready_snap(row)
+                return {
+                    'ok': False, 'status': 'failed', 'request_id': request_id, 'watcher_pid': watcher_pid,
+                    'error_code': 'detach_timeout', 'error_message': '等待后台进程创建任务超时，请稍后通过 dock sessions 核对。',
+                }
+            time.sleep(min(0.1, remaining))
+    finally:
+        if isinstance(proc, _POPEN_TYPE) and proc.returncode is None:
+            threading.Thread(target=proc.wait, name='gemini-dock-detach-wait', daemon=True).start()
+
+
+def _dock_detach_run(svc, args, action: str) -> dict:
+    host_commands = not (getattr(args, 'no_host_commands', False) is True)
+    raw_req_id = str(getattr(args, 'request_id', '') or '').strip()
+    request_id = raw_req_id or f'cli_{int(time.time())}_{secrets.token_hex(4)}'
+    session_id = str(getattr(args, 'session_id', '') or '').strip()
+    new_chat = (getattr(args, 'new_chat', False) is True) if action == 'run' else False
+    cwd = str(getattr(args, 'cwd', '') or '') if action == 'run' else ''
+    timeout = getattr(args, 'timeout', None)
+    model = str(getattr(args, 'model', '') or '')
+    if action == 'followup' and not session_id:
+        return {'ok': False, 'status': 'failed', 'error_code': 'invalid_session_id', 'error_message': '请提供非空的会话 ID。'}
+    early = svc.preflight_detached_task(
+        args.prompt, cwd=cwd, session_id=session_id, new_chat=new_chat, timeout=timeout,
+        model=model, host_commands=host_commands, request_id=request_id,
+    )
+    if early is not None:
+        return _compact_dock_status(early)
+    pyw = discover_pythonw()
+    if pyw is None:
+        return {'ok': False, 'status': 'failed', 'error_code': 'python_not_found', 'error_message': '未找到可用的 Python 运行时。'}
+
+    detach_dir = _config_mod.STATE_DIR / _DOCK_DETACH_DIR_NAME
+    ensure_real_dir(detach_dir)
+    prompt_file = detach_dir / f'prompt_{int(time.time())}_{secrets.token_hex(6)}.md'
+    atomic_write_pinned(prompt_file, args.prompt, pin_dirs=(_config_mod.STATE_DIR, detach_dir))
+    argv = _build_detached_dock_argv(
+        pyw, action, prompt_file, cwd=cwd, session_id=session_id, new_chat=new_chat,
+        timeout=timeout, model=model, host_commands=host_commands, request_id=request_id,
+    )
+    try:
+        proc = _spawn_detached_dock_child(argv)
+    except OSError as exc:
+        with suppress(OSError, ValueError):
+            safe_unlink_real_file(prompt_file, expected_dir=detach_dir)
+        return {'ok': False, 'status': 'failed', 'error_code': 'detach_spawn_failed', 'error_message': f'启动后台任务进程失败: {exc}'}
+    return _poll_detached_dock_child(svc, proc, request_id, prompt_file, detach_dir)
+
+
+def _print_dock_task_result(out_res: dict, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(out_res, ensure_ascii=False, indent=2))
+        return 0 if out_res.get('ok') else 1
+    print(
+        f"task_id={out_res.get('task_id', '-')} session_id={out_res.get('session_id', '-')} "
+        f"status={out_res.get('status')} model={out_res.get('model') or '-'} "
+        f"conv={out_res.get('conversation_id') or '-'}"
+    )
+    if out_res.get('conversation_url'):
+        print(f"url={out_res['conversation_url']}")
+    if out_res.get('blocked_url'):
+        print(f"blocked_url={out_res['blocked_url']}")
+    if out_res.get('result_bytes') is not None:
+        line = f"result_bytes={out_res['result_bytes']}"
+        if 'result_has_done' in out_res:
+            line += f" has_done={bool(out_res['result_has_done'])}"
+        print(line)
+    if out_res.get('reply_text'):
+        print(out_res['reply_text'])
+    elif out_res.get('reply_omitted'):
+        print(f"reply_chars={out_res.get('reply_chars', 0)} result={out_res.get('result_path') or '-'}")
+        if out_res.get('summary'):
+            print(out_res['summary'])
+    if out_res.get('error_message') and not out_res.get('ok'):
+        print(out_res['error_message'], file=sys.stderr)
+    return 0 if out_res.get('ok') else 1
 
 
 def cmd_dock(args) -> int:
@@ -1248,6 +1410,11 @@ def cmd_dock(args) -> int:
                 args.prompt = _resolve_dock_prompt(args)
             except ValueError as exc:
                 return _emit_dock_error(as_json, 'invalid_dock_options', 'Dock 参数无效', exc)
+            if getattr(args, 'delete_prompt_file', False) is True and getattr(args, 'prompt_file', None):
+                with suppress(OSError, ValueError):
+                    safe_unlink_real_file(
+                        Path(args.prompt_file), expected_dir=_config_mod.STATE_DIR / _DOCK_DETACH_DIR_NAME,
+                    )
         if threading.current_thread() is threading.main_thread():
             for name in ('SIGTERM', 'SIGBREAK'):
                 sig = getattr(signal, name, None)
@@ -1257,7 +1424,12 @@ def cmd_dock(args) -> int:
         try:
             return _run_dock_action(svc, args, action, as_json)
         finally:
-            if action not in _READ_ONLY_DOCK_ACTIONS and (action != 'smoke' or getattr(args, 'test_cloak', False)):
+            detached_parent = action in ('run', 'followup') and getattr(args, 'detach', False) is True
+            if (
+                action not in _READ_ONLY_DOCK_ACTIONS
+                and not detached_parent
+                and (action != 'smoke' or getattr(args, 'test_cloak', False) is True)
+            ):
                 with suppress(Exception):
                     svc.emergency_uncloak()
             with suppress(sqlite3.Error):
@@ -1435,15 +1607,18 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
     if action == 'smoke':
         return _dock_smoke(svc.smoke_check(test_cloak=bool(getattr(args, 'test_cloak', False))), as_json)
     if action in ('run', 'followup', 'task-status'):
-        host_commands = not bool(getattr(args, 'no_host_commands', False))
+        host_commands = not (getattr(args, 'no_host_commands', False) is True)
         request_id = str(getattr(args, 'request_id', '') or '')
-        include_reply = bool(getattr(args, 'include_reply', False))
-        if action == 'run':
+        include_reply = getattr(args, 'include_reply', False) is True
+        omit_reply = getattr(args, 'omit_reply', False) is True
+        if action in ('run', 'followup') and getattr(args, 'detach', False) is True:
+            res = _dock_detach_run(svc, args, action)
+        elif action == 'run':
             res = svc.run_task(
                 args.prompt,
                 cwd=args.cwd,
                 session_id=getattr(args, 'session_id', ''),
-                new_chat=bool(getattr(args, 'new_chat', False)),
+                new_chat=getattr(args, 'new_chat', False) is True,
                 timeout=getattr(args, 'timeout', None),
                 model=getattr(args, 'model', ''),
                 host_commands=host_commands,
@@ -1460,33 +1635,9 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
                 host_commands=host_commands,
                 request_id=request_id,
             )
-        out_res = _compact_dock_status(res) if action == 'task-status' and not include_reply else res
-        if as_json:
-            print(json.dumps(out_res, ensure_ascii=False, indent=2))
-        else:
-            print(
-                f"task_id={out_res.get('task_id', '-')} session_id={out_res.get('session_id', '-')} "
-                f"status={out_res.get('status')} model={out_res.get('model') or '-'} "
-                f"conv={out_res.get('conversation_id') or '-'}"
-            )
-            if out_res.get('conversation_url'):
-                print(f"url={out_res['conversation_url']}")
-            if out_res.get('blocked_url'):
-                print(f"blocked_url={out_res['blocked_url']}")
-            if out_res.get('result_bytes') is not None:
-                line = f"result_bytes={out_res['result_bytes']}"
-                if 'result_has_done' in out_res:
-                    line += f" has_done={bool(out_res['result_has_done'])}"
-                print(line)
-            if out_res.get('reply_text'):
-                print(out_res['reply_text'])
-            elif action == 'task-status' and out_res.get('reply_omitted'):
-                print(f"reply_chars={out_res.get('reply_chars', 0)} result={out_res.get('result_path') or '-'}")
-                if out_res.get('summary'):
-                    print(out_res['summary'])
-            if out_res.get('error_message') and not out_res.get('ok'):
-                print(out_res['error_message'], file=sys.stderr)
-        return 0 if out_res.get('ok') else 1
+        compact = (action == 'task-status' and not include_reply) or (action in ('run', 'followup') and omit_reply)
+        out_res = _compact_dock_status(res) if compact else res
+        return _print_dock_task_result(out_res, as_json)
 
     if action == 'sessions':
         res = svc.list_sessions(limit=getattr(args, 'limit', 20), cwd=getattr(args, 'cwd', ''))
@@ -1599,7 +1750,6 @@ def _dock_wait(svc, args, as_json: bool) -> int:
                 f"  {item.get('task_id') or '-'}  status={item.get('status') or 'not_found'}  "
                 f"ok={bool(item.get('ok'))}  reply_chars={item.get('reply_chars', 0)}  "
                 f"result={item.get('result_path') or '-'}"
-                + ('  result_file_missing=True' if item.get('result_file_missing') else '')
             )
     return 0 if ok else 1
 
@@ -1706,6 +1856,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_drun.add_argument('--model', choices=['neon', 'carbon', 'helium', 'auto'], default='', help='Gemini 模型模式（默认 neon）')
     p_drun.add_argument('--no-host-commands', action='store_true', help='只读/禁用 .gemini-bus/in/ 宿主机命令队列')
     p_drun.add_argument('--request-id', default='', help='可选幂等键（1-128 字符）')
+    p_drun.add_argument('--detach', action='store_true', help='后台独立子进程提交并监听，约 5 秒快返 task_id（适合无 MCP 场景配合 dock wait）')
+    p_drun.add_argument('--omit-reply', action='store_true', help='省略 reply_text 正文，仅输出摘要、字符数与 result_path')
+    p_drun.add_argument('--delete-prompt-file', action='store_true', help=argparse.SUPPRESS)
     p_drun.add_argument('--json', action='store_true')
     p_drun.set_defaults(func=cmd_dock)
 
@@ -1717,6 +1870,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dfol.add_argument('--model', choices=['neon', 'carbon', 'helium', 'auto'], default='', help='可选覆盖会话模型模式（默认沿用会话模型，缺省 neon）')
     p_dfol.add_argument('--no-host-commands', action='store_true', help='只读/禁用 .gemini-bus/in/ 宿主机命令队列')
     p_dfol.add_argument('--request-id', default='', help='可选幂等键（1-128 字符）')
+    p_dfol.add_argument('--detach', action='store_true', help='后台独立子进程提交并监听，约 5 秒快返 task_id（适合无 MCP 场景配合 dock wait）')
+    p_dfol.add_argument('--omit-reply', action='store_true', help='省略 reply_text 正文，仅输出摘要、字符数与 result_path')
+    p_dfol.add_argument('--delete-prompt-file', action='store_true', help=argparse.SUPPRESS)
     p_dfol.add_argument('--json', action='store_true')
     p_dfol.set_defaults(func=cmd_dock)
 

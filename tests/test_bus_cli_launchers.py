@@ -2143,15 +2143,15 @@ class Windows(unittest.TestCase):
             early = dict(found=True, ok=False, task_id='early', **state)
             late = dict(found=True, ok=True, task_id='late', status='running')
             ready = dict(early, status='completed', ok=True, reply_source='result_file')
-            uia = dict(late, status='completed', reply_source='uia', result_file_missing=True, reply_text='ok')
+            done_late = dict(late, status='completed', reply_source='result_file', reply_text='ok\nDONE')
             svc = mock.Mock()
             with self.subTest(state=state), mock.patch.object(cli, '_build_dock_service', return_value=svc):
-                svc.get_task_status.side_effect = [early, late, ready, uia]
+                svc.get_task_status.side_effect = [early, late, ready, done_late]
                 rc, out, _ = self._cli('dock', 'wait', 'early', 'late', '--interval', '0.01', '--json')
                 self.assertEqual(rc, 0)
                 data = json.loads(out)
                 self.assertEqual(data['completed_count'], 2)
-                self.assertTrue(data['tasks'][1]['result_file_missing'])
+                self.assertEqual(data['tasks'][1]['reply_chars'], len('ok\nDONE'))
                 self.assertNotIn('reply_text', data['tasks'][1])
                 svc.get_task_status.side_effect = [early]
                 rc, out, _ = self._cli('dock', 'wait', 'early', '--json')
@@ -2248,6 +2248,198 @@ class Windows(unittest.TestCase):
             rc, out, _ = self._cli('dock', 'wait', '   ', '--json')
         self.assertEqual(rc, 1)
         self.assertEqual(json.loads(out)['error_code'], 'invalid_task_id')
+
+    def test_cli_dock_detach_and_omit_reply_workflow(self):
+        import gemini_bus.dock as dock_mod
+        from tests._helpers import FakeFastSubmitDriver
+
+        drv = FakeFastSubmitDriver()
+        drv.on_fast_submit = lambda rec: rec['result_path'].write_text('DETACH_OK\nDONE\n', encoding='utf-8')
+        cfg = cfg_mod.normalize_config({})
+        db_path = self.state / 'bus.db'
+        uncloak_calls: list[int] = []
+
+        def make_svc(_args=None):
+            s = dock_mod.GeminiDockService(db=db_mod.BusDB(db_path), driver=drv, cfg=cfg)
+            orig_uncloak = s.emergency_uncloak
+            s.emergency_uncloak = lambda: (uncloak_calls.append(1), orig_uncloak())[1]
+            return s
+
+        # 1. --omit-reply compacts JSON output on synchronous dock run and dock followup.
+        with mock.patch.object(cli, '_build_dock_service', side_effect=make_svc):
+            rc, out, _ = self._cli(
+                'dock', 'run', 'Sync compact', '--cwd', str(self.proj_a), '--new-chat', '--omit-reply', '--json',
+            )
+            self.assertEqual(rc, 0, out)
+            run_data = json.loads(out)
+            self.assertIs(run_data['reply_omitted'], True)
+            self.assertNotIn('reply_text', run_data)
+            self.assertEqual(run_data['reply_chars'], len('DETACH_OK\nDONE'))
+            rc2, out2, _ = self._cli(
+                'dock', 'followup', run_data['session_id'], 'Follow compact', '--omit-reply', '--json',
+            )
+            self.assertEqual(rc2, 0, out2)
+            fol_data = json.loads(out2)
+            self.assertIs(fol_data['reply_omitted'], True)
+            self.assertNotIn('reply_text', fol_data)
+
+        # 2. --detach runs preflight before spawning (invalid cwd / unknown session never spawn child).
+        with (
+            mock.patch.object(cli, '_build_dock_service', side_effect=make_svc),
+            mock.patch.object(cli, '_spawn_detached_dock_child', side_effect=AssertionError('must not spawn')),
+        ):
+            rc_bad, out_bad, _ = self._cli(
+                'dock', 'run', 'Bad cwd', '--cwd', str(self.tmp / 'missing_dir'), '--detach', '--json',
+            )
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(json.loads(out_bad)['error_code'], 'invalid_cwd')
+            rc_sess, out_sess, _ = self._cli(
+                'dock', 'followup', 'sess_missing', 'Hi', '--detach', '--json',
+            )
+            self.assertEqual(rc_sess, 1)
+            self.assertEqual(json.loads(out_sess)['error_code'], 'session_not_found')
+
+        # 3. --detach writes private prompt file, spawns child, skips parent emergency_uncloak, and returns once sent.
+        brief_path = self.tmp / 'brief.md'
+        brief_path.write_text('Task: Detach Audit\nLine 2 & | < >\n', encoding='utf-8')
+        spawned_argvs: list[list[str]] = []
+
+        class FakeProc:
+            def __init__(self, pid: int, on_poll):
+                self.pid = pid
+                self.returncode = None
+                self._on_poll = on_poll
+
+            def poll(self):
+                return self._on_poll(self)
+
+        def fake_spawn(argv):
+            spawned_argvs.append(list(argv))
+            req_idx = argv.index('--request-id') + 1
+            rid = argv[req_idx]
+            pfile = Path(argv[argv.index('--prompt-file') + 1])
+            self.assertEqual(pfile.parent.resolve(), (self.state / 'dock_detached').resolve())
+            prompt_raw = pfile.read_bytes().decode('utf-8-sig')
+            self.assertEqual(prompt_raw, brief_path.read_bytes().decode('utf-8-sig'))
+            self.assertIn('--delete-prompt-file', argv)
+            self.assertIn('--omit-reply', argv)
+            is_fol = 'followup' in argv
+            with db_mod.BusDB(db_path) as child_db:
+                if is_fol:
+                    sess_id = run_data['session_id']
+                else:
+                    sess = child_db.create_dock_session({
+                        'session_id': 'sess_det1', 'conversation_id': 'conv_det1',
+                        'conversation_url': 'https://gemini.google.com/app/conv_det1', 'cwd': str(self.proj_a),
+                    })
+                    sess_id = sess['session_id']
+                sha = dock_mod._compute_request_sha(
+                    is_followup=is_fol,
+                    session_id=sess_id if is_fol else '',
+                    new_chat='--new-chat' in argv,
+                    cwd=self.proj_a.resolve(),
+                    model='neon',
+                    host_commands='--no-host-commands' not in argv,
+                    prompt=prompt_raw,
+                )
+                child_db.create_dock_task({
+                    'task_id': f'dock_det_{len(spawned_argvs)}', 'session_id': sess_id,
+                    'status': 'running', 'cwd': str(self.proj_a), 'request_id': rid, 'request_sha': sha,
+                    'result_path': str(self.proj_a / '.gemini-bus' / 'dock' / f'dock_det_{len(spawned_argvs)}' / 'result.md'),
+                    'send_invoked_at': cfg_mod.utc_now(), 'owner_pid': os.getpid(), 'heartbeat_at': cfg_mod.utc_now(),
+                })
+            return FakeProc(43210, lambda _p: None)
+
+        uncloak_calls.clear()
+        with (
+            mock.patch.object(cli, '_build_dock_service', side_effect=make_svc),
+            mock.patch.object(cli, 'discover_pythonw', return_value=Path(sys.executable)),
+            mock.patch.object(cli, '_spawn_detached_dock_child', side_effect=fake_spawn),
+        ):
+            rc_det, out_det, _ = self._cli(
+                'dock', 'run', '--prompt-file', str(brief_path), '--cwd', str(self.proj_a),
+                '--new-chat', '--no-host-commands', '--request-id', 'det-req-1', '--detach', '--json',
+            )
+            self.assertEqual(rc_det, 0, out_det)
+            det_data = json.loads(out_det)
+            self.assertIs(det_data['detached'], True)
+            self.assertEqual(det_data['watcher_pid'], 43210)
+            self.assertEqual(det_data['status'], 'running')
+            self.assertEqual(det_data['task_id'], 'dock_det_1')
+            self.assertIn('--no-host-commands', spawned_argvs[0])
+            self.assertEqual(uncloak_calls, [])
+
+            # Replaying identical request_id returns idempotent_replay without spawning a second child.
+            rc_rep, out_rep, _ = self._cli(
+                'dock', 'run', '--prompt-file', str(brief_path), '--cwd', str(self.proj_a),
+                '--new-chat', '--no-host-commands', '--request-id', 'det-req-1', '--detach', '--json',
+            )
+            self.assertEqual(rc_rep, 0, out_rep)
+            rep_data = json.loads(out_rep)
+            self.assertIs(rep_data['idempotent_replay'], True)
+            self.assertEqual(rep_data['task_id'], 'dock_det_1')
+            self.assertEqual(len(spawned_argvs), 1)
+
+            # Conflicting prompt with same request_id fails before spawning.
+            rc_conf, out_conf, _ = self._cli(
+                'dock', 'run', 'Different prompt', '--cwd', str(self.proj_a),
+                '--new-chat', '--no-host-commands', '--request-id', 'det-req-1', '--detach', '--json',
+            )
+            self.assertEqual(rc_conf, 1)
+            self.assertEqual(json.loads(out_conf)['error_code'], 'request_id_conflict')
+            self.assertEqual(len(spawned_argvs), 1)
+
+            # followup --detach forwards session_id and waits for send_invoked_at.
+            rc_fd, out_fd, _ = self._cli(
+                'dock', 'followup', run_data['session_id'], '--prompt-file', str(brief_path),
+                '--request-id', 'det-fol-1', '--detach', '--json',
+            )
+            self.assertEqual(rc_fd, 0, out_fd)
+            fd_data = json.loads(out_fd)
+            self.assertIs(fd_data['detached'], True)
+            self.assertEqual(fd_data['task_id'], 'dock_det_2')
+            self.assertIn('followup', spawned_argvs[1])
+            self.assertIn(run_data['session_id'], spawned_argvs[1])
+
+        # 4. Early child exit before DB row creation cleans up temp prompt file and returns detach_child_exited.
+        created_pfiles: list[Path] = []
+
+        def dying_spawn(argv):
+            created_pfiles.append(Path(argv[argv.index('--prompt-file') + 1]))
+            return FakeProc(55555, lambda p: setattr(p, 'returncode', 2) or 2)
+
+        with (
+            mock.patch.object(cli, '_build_dock_service', side_effect=make_svc),
+            mock.patch.object(cli, 'discover_pythonw', return_value=Path(sys.executable)),
+            mock.patch.object(cli, '_spawn_detached_dock_child', side_effect=dying_spawn),
+        ):
+            rc_dead, out_dead, _ = self._cli(
+                'dock', 'run', 'Crash child', '--cwd', str(self.proj_a), '--new-chat', '--detach', '--json',
+            )
+        self.assertEqual(rc_dead, 1)
+        self.assertEqual(json.loads(out_dead)['error_code'], 'detach_child_exited')
+        self.assertFalse(created_pfiles[0].exists())
+
+        # 5. --delete-prompt-file unlinks files inside STATE_DIR/dock_detached but refuses external files.
+        detach_dir = self.state / 'dock_detached'
+        detach_dir.mkdir(parents=True, exist_ok=True)
+        priv_prompt = detach_dir / 'priv_once.md'
+        priv_prompt.write_text('Inside detached dir', encoding='utf-8')
+        ext_prompt = self.tmp / 'keep_me.md'
+        ext_prompt.write_text('Outside detached dir', encoding='utf-8')
+        with mock.patch.object(cli, '_build_dock_service', side_effect=make_svc):
+            rc_p, _, _ = self._cli(
+                'dock', 'run', '--prompt-file', str(priv_prompt), '--delete-prompt-file',
+                '--cwd', str(self.proj_a), '--new-chat', '--omit-reply', '--json',
+            )
+            self.assertEqual(rc_p, 0)
+            self.assertFalse(priv_prompt.exists())
+            rc_e, _, _ = self._cli(
+                'dock', 'run', '--prompt-file', str(ext_prompt), '--delete-prompt-file',
+                '--cwd', str(self.proj_a), '--new-chat', '--omit-reply', '--json',
+            )
+            self.assertEqual(rc_e, 0)
+            self.assertTrue(ext_prompt.exists())
 
 if __name__ == '__main__':
     unittest.main()

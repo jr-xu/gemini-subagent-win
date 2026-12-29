@@ -1129,7 +1129,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertEqual(truncated['status'], 'timed_out')
         self.assertEqual(self.driver.stop_conv_calls, [conv])
 
-        # Once response_action_count grows, expired follow-up completes cleanly even without UIA baseline text.
+        # Even when response_action_count grows in chat, without Turn 2 result.md + DONE it MUST time out.
         self.driver.stop_conv_calls.clear()
         self.driver.last_replies[conv] = ''
         count = len(self.driver.conversations[conv])
@@ -1137,9 +1137,9 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
             'ok': True, 'busy': False, 'has_response_actions': True,
             'resp_count': count + 1, 'response_action_count': count + 1, 'last_reply': 'Genuine turn 2 reply',
         }
-        ok = self.service.followup(first['session_id'], 'turn 2c', timeout=2, cancel_event=threading.Event())
-        self.assertEqual((ok['status'], ok['reply_source'], ok['reply_text']), ('completed', 'uia', 'Genuine turn 2 reply'))
-        self.assertEqual(self.driver.stop_conv_calls, [])
+        res = self.service.followup(first['session_id'], 'turn 2c', timeout=2, cancel_event=threading.Event())
+        self.assertEqual((res['status'], res['error_code']), ('timed_out', 'timed_out'))
+        self.assertEqual(self.driver.stop_conv_calls, [conv])
 
     def test_f05_post_submit_failure_stops_generation_and_handles_concurrent_cancel(self):
         # Case 1: ok=False with submitted=True & valid conv_id stops background generation after releasing locks.
@@ -1220,10 +1220,8 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         def inspect_conv(conv_id, *, return_to_original=True, cancel_event=None, deadline=None):
             seen_deadlines.append(deadline)
-            return {
-                'ok': True, 'busy': False, 'has_response_actions': True,
-                'response_action_count': 1, 'last_reply': 'RECOVERED_AT_FINAL_CHECK',
-            }
+            self.driver.fast_submits[-1]['result_path'].write_text('RECOVERED_AT_FINAL_CHECK\nDONE\n', encoding='utf-8')
+            return {'ok': True, 'busy': False, 'has_response_actions': True}
 
         with (
             mock.patch.object(dock, 'time', wraps=time) as clock,
@@ -1233,7 +1231,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         ):
             clock.monotonic.side_effect = lambda: now[0]
             res = self.service.run_task('near deadline', cwd=str(self.project), timeout=2.0, cancel_event=threading.Event())
-        self.assertEqual((res['status'], res['reply_text']), ('completed', 'RECOVERED_AT_FINAL_CHECK'))
+        self.assertEqual((res['status'], res['reply_text']), ('completed', 'RECOVERED_AT_FINAL_CHECK\nDONE'))
         self.assertEqual(seen_deadlines, [None])
 
     def test_f30_cross_process_cancel_waits_for_dock_lock_before_missing_conv_id(self):
@@ -1748,7 +1746,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertEqual(recover_calls[0], 1)
         self.assertEqual(fake_drv._init_cloak_recovery, {'ok': True, 'recovered': True})
 
-    def test_a3_08_followup_uia_fallback_accepts_action_grew_with_identical_reply(self):
+    def test_a3_08_followup_without_result_file_nudges_and_fails_missing_done_marker(self):
         PollClock(self)
         self.service._DISK_POLL_INTERVAL = 0.5
         self.service._MOUNTED_HEALTH_CHECK_AFTER = 0.0
@@ -1764,8 +1762,8 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
             'ok': True, 'busy': False, 'has_response_actions': True,
             'resp_count': count, 'response_action_count': count + 1, 'last_reply': 'Done.',
         }
-        res = self.service.followup(first['session_id'], 'turn 2', timeout=2, cancel_event=threading.Event())
-        self.assertEqual((res['status'], res['reply_source'], res['reply_text']), ('completed', 'uia', 'Done.'))
+        res = self.service.followup(first['session_id'], 'turn 2', timeout=10, cancel_event=threading.Event())
+        self.assertEqual((res['status'], res['error_code']), ('failed', 'missing_done_marker'))
         self.assertEqual(self.driver.stop_conv_calls, [])
 
     def test_a2_03_a2_04_ensure_bus_worker_running_rejects_stale_pid_and_handles_lock_errors(self):

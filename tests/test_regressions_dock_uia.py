@@ -3096,22 +3096,29 @@ with BusDB(Path(sys.argv[2])) as database:
         self.assertEqual(stale_res['status'], 'timed_out', stale_res)
         stop.assert_called()
 
-        # Once resp_count / response_action_count grows and text stabilizes, UIA completes cleanly.
+        # Writing result.md + DONE during follow-up completes cleanly via result_file.
         self.sent = False
         polls.clear()
+        created_follow: list[str] = []
 
-        def desktop_grew(command, *args, **kwargs):
-            if command == 'poll' and self.sent:
+        def desktop_writes_file(command, *args, **kwargs):
+            if command == 'poll' and self.sent and created_follow:
                 polls.append(self.current)
-                return self.doc(busy=len(polls) == 1, has_response_actions=True, response_action_count=2,
+                row = self.database.get_dock_task(created_follow[0])
+                if row and row.get('result_path'):
+                    Path(row['result_path']).write_text('fresh answer\nDONE\n', encoding='utf-8')
+                return self.doc(busy=False, has_response_actions=True, response_action_count=2,
                                 resp_count=1, last_reply='fresh answer')
             return original(command, *args, **kwargs)
 
-        self.helper.side_effect = desktop_grew
+        self.helper.side_effect = desktop_writes_file
         with mock.patch.object(uia, '_wait_or_cancel', side_effect=lambda _s, cancel_event=None: bool(cancel_event and cancel_event.is_set())):
-            result = self.service.followup(first['session_id'], 'followup', timeout=5, cancel_event=threading.Event())
+            result = self.service.followup(
+                first['session_id'], 'followup', timeout=5, cancel_event=threading.Event(),
+                on_task_created=created_follow.append,
+            )
         self.assertEqual(result['status'], 'completed', result)
-        self.assertEqual(result['reply_text'], 'fresh answer')
+        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'fresh answer\nDONE'))
         self.assertFalse(self.stops)
 
     def test_inspection_errors_fail_closed_before_navigation_or_send(self):
@@ -3226,7 +3233,7 @@ class TestDockBoundaries(IsolatedBusTestCase):
         self.assertNotIn(str(self.project), result['error_message'])
         self.assertIn('abc123', result['error_message'])
 
-    def test_virtualized_actions_require_changed_reply_and_completion(self):
+    def test_virtualized_actions_without_result_file_never_complete_from_chat(self):
         PollClock(self)
         self.service._DISK_POLL_INTERVAL = 10
         self.driver.on_fast_submit = lambda rec: rec['result_path'].write_bytes(b'old\nDONE\n')
@@ -3235,7 +3242,7 @@ class TestDockBoundaries(IsolatedBusTestCase):
         conv = first['conversation_id']
         self.driver.last_replies[conv] = 'old'
         count = len(self.driver.conversations[conv])
-        # Single expiry poll (timeout=3 -> stable_hits=1) with unchanged action count must NOT complete early.
+        # Without result.md + DONE, short timeout with chat text returns timed_out (never UIA completed).
         self.driver.next_inspect_conv[conv] = dict(
             ok=True, busy=False, last_reply='new', resp_count=count, has_response_actions=True,
             response_action_count=count, response_truncated=True,
@@ -3243,19 +3250,19 @@ class TestDockBoundaries(IsolatedBusTestCase):
         single_poll = self.service.followup(first['session_id'], 'follow up', timeout=3, cancel_event=threading.Event())
         self.assertEqual(single_poll['status'], 'timed_out', single_poll)
 
-        # Across enough idle polls (stable_hits >= 3), only changed text with actions completes.
-        for text, actions, expected in [('old', True, 'timed_out'), ('new', False, 'timed_out'), ('new', True, 'completed')]:
-            # A virtualized UI can keep both the response count and the action count fixed.
+        # Across long idle window: no actions -> timed_out; actions present -> 2 nudges -> missing_done_marker.
+        self.service._MOUNTED_HEALTH_CHECK_AFTER = 20.0
+        self.service._MOUNTED_HEALTH_RECHECK_INTERVAL = 20.0
+        for actions, expected in [(False, 'timed_out'), (True, 'failed')]:
             count = len(self.driver.conversations[conv])
             self.driver.next_inspect_conv[conv] = dict(
-                ok=True, busy=False, last_reply=text, resp_count=count, has_response_actions=actions,
+                ok=True, busy=False, last_reply='new', resp_count=count, has_response_actions=actions,
                 response_action_count=count if actions else 0, response_truncated=True,
             )
             result = self.service.followup(first['session_id'], 'follow up', timeout=120, cancel_event=threading.Event())
             self.assertEqual(result['status'], expected, result)
-        self.assertTrue(result['response_truncated'])
-        self.assertEqual(result['reply_text'], 'new')
-        self.assertEqual(self.driver.stop_conv_calls, [conv, conv, conv])
+            if expected == 'failed':
+                self.assertEqual(result['error_code'], 'missing_done_marker')
 
     def test_exception_after_submit_stops_once(self):
         with mock.patch.object(self.service, '_wait_for_result', side_effect=RuntimeError('failed to poll')):
