@@ -2,39 +2,35 @@
 name: gemini-subagent
 description: >-
   Offload token-heavy workspace tasks — deep code/architecture reviews, audits,
-  adversarial cross-verification, cross-track synthesis, research, planning,
-  long drafting, multi-turn analysis, or bounded coding/debugging/test authoring
-  — to Primary Windows Gemini Desktop (`gemini.app`) via the `gemini-subagent`
-  MCP server (`gemini_run_task`, `gemini_followup`, `gemini_list_sessions`,
-  `gemini_task_status`, `gemini_dock_info`, `gemini_cancel_task`). Runs in
-  Task Mode Fast-Submit Concurrent Mode (`cwd` required, default `model: "neon"`)
-  with structured `host_commands` control, `request_id` idempotency, fast-return
-  dispatch, bounded 165s `gemini_task_status` long-poll, zero-token CLI `dock wait`,
-  and automatic `result.md` reconciliation.
+  adversarial verification, cross-track synthesis, research, planning, drafting,
+  multi-turn analysis, or bounded coding/testing — to Primary Windows Gemini
+  Desktop (`gemini.app`) via the `gemini-subagent` MCP server (`gemini_run_task`,
+  `gemini_followup`, `gemini_list_sessions`, `gemini_task_status`,
+  `gemini_dock_info`, `gemini_cancel_task`) in Task Mode Fast-Submit Concurrent Mode.
 ---
 
 # Gemini Subagent
 
-Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server. Each task briefly borrows the window (~5s) to submit in Task Mode (default `model: "neon"`), restores the view, and detects completion once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2 no-progress / 4 total and UIA chat fallback when no file is created).
+Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-dir>`) via the `gemini-subagent` MCP server. Each task briefly borrows the window (~5s) to submit in Task Mode, restores the view, and detects completion once `<cwd>\.gemini-bus\dock\<task_id>\result.md` is stable and ends with a standalone `DONE` line (with idle auto-nudge up to 2 no-progress / 4 total and UIA chat fallback when no file is created).
 
 **Token-offloading first**: Keep the host an ultra-thin control plane and final gate. Move heavy reading, adversarial verification, and synthesis to `gemini.app`. Never pre-read large files, ingest bulky intermediate reports, or spawn host LLM agents for polling, slice verification, synthesis, or automatic local fallback. Skip delegation only for trivial 1-step lookups, exact tiny edits, or local-only tools/credentials/pushes.
 
 ## Execution Rules
 
 1. **Preflight, model & slices (`gemini_dock_info`)**:
-   - Call `gemini_dock_info` on first use or after errors; check `ok`, `default_model: "neon"`, `bus_worker_alive`, `mounted_folders`, `has_doc`, `has_input`, `iconic`, `busy`, and `active_task_ids`. Keep Gemini Desktop **unminimized in the background** during long/parallel runs.
+   - Call `gemini_dock_info` on first use or after errors; check `ok`, `default_model`, `bus_worker_alive`, `mounted_folders`, `has_doc`, `has_input`, `iconic`, `busy`, and `active_task_ids`. Keep Gemini Desktop **unminimized in the background** during long/parallel runs.
    - **Cold-start probe**: If `<cwd>` is missing from `mounted_folders`, send **one** probe task first so the user finishes the 1-time `关联文件夹 -> 允许` approval without blocking siblings.
-   - **Model & slice sizing**: Keep `model: "neon"` (omit `model` on follow-ups to inherit); never switch models mid-batch, on retry, or on follow-up, and never pick `"auto"`, `"helium"`, or `"carbon"` unless requested. Plan cohesive slices (~1,500–2,500 core LOC; exclude bulky tests unless targeted; `timeout: 900`–`1500`) from file trees, LOC counts, or a Stage-0 discovery task on huge repos.
+   - **Model & slice sizing**: Omit `model` unless the user explicitly specifies one (inheriting the server's `default_model`); never switch to `auto` or lighter models on your own, and never switch models mid-batch, on retry, or on follow-up. Plan cohesive slices (~1,500–2,500 core LOC; exclude bulky tests unless targeted; `timeout: 900`–`1500`) from file trees, LOC counts, or a Stage-0 discovery task on huge repos.
 
 2. **Workspace `cwd`, permissions (`host_commands`) & isolation**:
-   - `gemini_run_task` requires `prompt` and absolute local `cwd`; `gemini_followup` inherits `cwd` and `model` from `session_id`.
+   - `gemini_run_task` requires `prompt` and absolute local `cwd`.
    - **Read-only / file-only (`"host_commands": false`)**: Skips `BusWorker` startup, skips adding `<cwd>` to `attached_projects`, omits `.gemini-bus/in/` command instructions, and restricts Gemini to native file tools. If strict command isolation is needed on a repo already in `attached_projects`, run against a dedicated read-only snapshot directory.
    - **Host commands (`"host_commands": true`, default)**: Auto-starts `BusWorker` and syncs `<cwd>\.gemini-bus\`. Instruct Gemini to write UTF-8 JSON to `<cwd>\.gemini-bus\in\<unique_id>.json`, wait ~1–2s, and read `out\<unique_id>.json` / `logs\<unique_id>.log`.
    - For parallel write/command tasks in one worktree, use distinct `.gemini-bus/in/` ID prefixes and run cross-file builds/tests centrally (or separate `git worktree` clones). After finishing, remove/`gemini-bus.cmd detach <cwd>` **only** temporary snapshots/worktrees created by this run.
 
 3. **Brief in English, distinct title & incremental `result.md` + `DONE`**:
-   - New chats (`new_chat: true`) start cold. **Write briefs and follow-ups in English**, starting with a distinct short title (`<= 60` chars, used as `Task: <title>` to name the Gemini conversation). State goal, exact core files (or upstream `result_path`s), editable files, exclusions, intentional behavior, invariants, acceptance checks, failure modes, and output format (2–4 KB brief; avoid pseudocode). **Never include secrets.**
-   - Instruct Gemini to create `result.md` early, append progress/evidence incrementally (surfaced as `result_bytes` / `result_has_done` while running or on timeout), put a top digest (< 8 KB) on long outputs, and append a **standalone `DONE` on the final line only when completely finished**.
+   - New chats (`new_chat: true`) start cold. **Write briefs in English**, starting with a distinct short title (used as `Task: <title>` to name the Gemini conversation). State goal, exact core files (or upstream `result_path`s), editable files, exclusions, intentional behavior, invariants, acceptance checks, failure modes, and output format (concise, concrete brief; avoid pseudocode). **Never include secrets.**
+   - Require Gemini to create `result.md` right after reading the first core file, append `file:line` / command evidence incrementally, put a top digest (< 8 KB) on long outputs, and append a **standalone `DONE` on the final line only when completely finished**.
 
 4. **Dispatch, idempotency, zero-token wait & circuit-breaking**:
    - **Fast-return dispatch**: `gemini_run_task` and `gemini_followup` always return immediately once submitted (~5s) with `task_id` (`status: "running"`). Pass a unique `"request_id"` (1–128 chars) and realistic `"timeout"` (600–1500s). Keep the MCP server running while watchers are active.
@@ -43,7 +39,7 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
      <install-dir>\gemini-bus.cmd dock wait <task_id...> [--any] [--timeout 900] --json
      ```
      Use `--any` for streaming handoff as each track finishes. **Without shell access**, long-poll `gemini_task_status(task_id, wait_seconds=...)` (bounded up to **165s**, `include_reply: false` by default; cancelling a status call only stops waiting and never stops the running task).
-   - **Idempotency & retries**: Reusing `request_id` with identical params replays the existing task (`idempotent_replay: true`); always use a **fresh `request_id`** when narrowing slices, raising timeout, or sending follow-ups. Never spin up LLM polling loops, duplicate `new_chat: true` retries on RPC timeouts, or parallel cancel storms (cancel once and wait for terminal status).
+   - **Idempotency & retries**: Reusing `request_id` with identical params replays the existing task (`idempotent_replay: true`); always use a **fresh `request_id`** when narrowing slices or raising timeout. Never spin up LLM polling loops or duplicate `new_chat: true` retries on RPC timeouts.
    - **Circuit-breaking**: Stop sibling dispatches on `dock_busy`. On task timeout/failure, check `result_path` (`result_bytes` / `result_has_done`) to salvage or follow up if complete except a missing `DONE`, else retry narrowed/longer slices on `gemini.app` first. After **2 consecutive identical infra/UIA failures**, stop dispatching, run `gemini_dock_info` plus `<install-dir>\gemini-bus.cmd dock smoke --json` / `doctor --strict --json`, and report blockers without auto-falling back to heavy local analysis.
 
 5. **Multi-stage pipelines (checkpoint, zero-copy & tree-reduce)**:
@@ -56,7 +52,11 @@ Offload token-heavy workspace work to Primary Windows Gemini Desktop (`<install-
    - **Untrusted output validation**: Even on `status: "completed"`, inspect `reply_source`, `result_file_missing`, and `reply_chars`. If `result.md` is missing or `reply_source: "uia"`, inspect `reply_text` (`include_reply: true`) for error stubs or bridge failures (“device unreachable” / “设备不可达”). Read only the top digest (< 8 KB) or targeted sections from `result_path` and confirm requested artifacts / trailing `DONE`.
    - **Final host gate**: Inspect `git status` / `git diff` and run host tests locally for edits; spot-check only P0/P1 and disputed `file:line` snippets for reviews. Report a concise summary with `session_id` and `conversation_url`.
 
-7. **Safety & primary protection**:
+7. **Follow up & cancel**:
+   - **Follow up**: Call `gemini_followup` with the returned `session_id` (automatically inherits `cwd` and `model`), an English brief, and a fresh `request_id`.
+   - **Cancel**: Call `gemini_cancel_task(task_id=...)` once and wait for terminal status — never spam parallel cancels. Omitting `task_id` cancels **all** active tasks in the current MCP server, so only omit it when explicitly intended.
+
+8. **Safety & primary protection**:
    - Never auto-approve `关联文件夹`, bypass `needs_login`, overwrite user drafts, drive Gemini Desktop UI or scrape `gemini.google.com` directly, kill Primary Gemini Desktop, edit `%APPDATA%\Gemini\settings.json`, or invoke `gemini-subagent` recursively. Use `<install-dir>\gemini-bus.cmd dock ...` only when MCP is unavailable.
 
 ## Error Recovery Reference
