@@ -209,7 +209,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         self._mk_junction(link_pydir, pyw.parent)
         bad_pyws = [
             pyw.with_name('python.exe'),
-            Path(r'C:\Users\me\AppData\Local\Microsoft\WindowsApps\pythonw.exe'),
+            Path(r'C:\Users\user\AppData\Local\Microsoft\WindowsApps\pythonw.exe'),
             self.tmp / 'plugin_cli_shims/pythonw.exe',
             link_pydir / 'pythonw.exe',
         ]
@@ -468,7 +468,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         real_dummy.parent.mkdir(parents=True)
         real_dummy.write_bytes(b'MZ')
         for expanded in (
-            Path(r'C:\Users\me\AppData\Local\Microsoft\WindowsApps\pythonw.exe'),
+            Path(r'C:\Users\user\AppData\Local\Microsoft\WindowsApps\pythonw.exe'),
             self.tmp / 'plugin_cli_shims/pythonw.exe',
             venv_pyw,
             real_dummy.with_name('python.exe'),

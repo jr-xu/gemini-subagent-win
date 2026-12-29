@@ -1,8 +1,10 @@
 """Isolated Windows CLI subcommand and .cmd launcher regression tests."""
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import copy
 import io
 import json
 import os
@@ -13,8 +15,10 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import textwrap
 import threading
 import time
+import tomllib
 import unittest
 from unittest import mock
 
@@ -1526,6 +1530,114 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                         while cfg_mod.worker_is_alive()[0] and time.monotonic() < deadline:
                             time.sleep(0.05)
 
+    def test_verify_local_user_paths_and_placeholders(self):
+        win = 'C:\\Users\\'
+        home = '/home/'
+        for path in (
+            win + r'realname\foo', win + r'John Doe\foo', win + r'张三\foo', home + '张 三/foo',
+            win + 'realname', repr(win + 'realname'), '"/Users/' + 'realname"',
+            win + 'user123)', win + 'alice_real]', home + 'bob.smith ', home + 'example-2',
+        ):
+            with self.subTest(path=path):
+                self.assertRegex(path, verify_mod._LOCAL_USER_PATH_RE)
+        for name in ('user', 'username', 'your-user', 'your_user', 'youruser', 'example', 'alice', 'bob',
+                     '<user>', '{user}', '$USER', '%USERNAME%'):
+            with self.subTest(name=name):
+                for path in (win + name, win + name + r'\foo', home + name + '/bar', f'"{win}{name}"'):
+                    self.assertNotRegex(path, verify_mod._LOCAL_USER_PATH_RE)
+        for text in (win + '"', home + ' is a directory', home + 'user).', home + 'example.'):
+            self.assertNotRegex(text, verify_mod._LOCAL_USER_PATH_RE)
+
+    def test_verify_scans_user_paths_in_all_hygiene_files(self):
+        root = self.tmp / 'repo'
+        files = ('tests/sample.py', 'doc/guide.md', 'skills/demo/SKILL.md', '.github/workflows/ci.yml',
+                 'README.md', 'maxwell.toml')
+        for rel in files:
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'# /home/' + b'realname\n')
+        with mock.patch.object(verify_mod, 'REPO_ROOT', root):
+            self.assertCountEqual(verify_mod.step_hygiene(), [
+                f'{rel}: forbidden local user path literal' for rel in files
+            ])
+
+    def test_verify_without_dash_b_does_not_cache_runtime_imports(self):
+        root = self.tmp / 'repo'
+        runtime = root / 'gemini_bus'
+        runtime.mkdir(parents=True)
+        (root / 'scripts').mkdir()
+        shutil.copyfile(verify_mod.__file__, root / 'scripts' / 'verify.py')
+        (runtime / '__init__.py').touch()
+        for source in verify_mod.CS_FILES:
+            (runtime / source.name).touch()
+        # Stop at the first runtime import, before the verifier starts unittest discovery again.
+        (runtime / 'dock_uia_win32.py').write_bytes(
+            b'def _find_csc():\n    raise FileNotFoundError("reached compiler probe")\n'
+        )
+        env = os.environ.copy()
+        env.pop('PYTHONDONTWRITEBYTECODE', None)
+        env.pop('PYTHONPYCACHEPREFIX', None)
+        result = subprocess.run(
+            [sys.executable, '-X', 'utf8', 'scripts/verify.py'], cwd=root, env=env,
+            capture_output=True, encoding='utf-8', timeout=30,
+        )
+        self.assertIn('reached compiler probe', result.stderr, result)
+        self.assertFalse((runtime / '__pycache__').exists())
+
+    def test_verify_windll_ast_indirect_access(self):
+        for source in (
+            'from ctypes import *', 'c = ctypes; c.windll', "getattr(ctypes, 'windll')",
+            "builtins.getattr(c, 'windll', None)", "getattr(c, name='windll')",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse(source)), [1])
+        for source in ('ctypes.WinDLL', 'ct.WinDLL', "getattr(ctypes, 'WinDLL')", "obj.getattr(c, 'windll')"):
+            self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse(source)), [], source)
+
+    def test_verify_maxwell_ci_rejects_weakened_config(self):
+        workflow = (REPO_ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        step = workflow.split('Reject new baseline exemptions or loosened thresholds', 1)[1]
+        script = textwrap.dedent(step.split("@'\n", 1)[1].split("'@ | python", 1)[0])
+        gate = compile(ast.parse(script), 'ci.yml', 'exec')
+        baseline = (REPO_ROOT / '.maxwell_baseline.json').read_bytes()
+        config = (REPO_ROOT / 'maxwell.toml').read_bytes()
+        base = tomllib.loads(config.decode('utf-8'))
+
+        def run_gate(current=None):
+            with (
+                contextlib.chdir(REPO_ROOT),
+                mock.patch.dict(os.environ, BASE_REV='base'),
+                mock.patch.object(subprocess, 'check_output', side_effect=[baseline, config]),
+                mock.patch.object(tomllib, 'loads', side_effect=[base, current]) if current is not None
+                else contextlib.nullcontext(),
+            ):
+                exec(gate, {})
+
+        run_gate()
+        stricter = copy.deepcopy(base)
+        stricter['code']['dag']['gemini_bus.new_module'] = []
+        stricter['code']['max_cc'] -= 1
+        run_gate(stricter)
+        limits = base['docs']['line_limits']
+        path = next(iter(limits))
+        for section, field, value in (
+            ('baseline', 'file', 'other.json'),
+            ('docs', 'line_limits', {}), ('docs', 'line_limits', {**limits, path: limits[path] + 1}),
+            ('docs', 'line_limits', {**limits, path: 0}),
+            ('docs', 'check_links', False), ('docs', 'check_local_paths', False),
+            ('disk', 'check_git_garbage', False), ('main_gate', 'enabled', 1),
+            ('disk', 'build_limit_mb', 0), ('disk', 'max_tracked_file_kb', base['disk']['max_tracked_file_kb'] + 0.5),
+            ('code', 'forbidden_tokens', []), ('disk', 'pycache_roots', []),
+            ('main_gate', 'protected_files', []), ('docs', 'path_scan_extra', []),
+            ('code', 'skip_dirs', ['extra']), ('docs', 'skip_dirs', ['extra']), ('docs', 'allowed_md', ['extra.md']),
+        ):
+            with self.subTest(section=section, field=field, value=value):
+                current = copy.deepcopy(base)
+                current[section][field] = value
+                with self.assertRaises(SystemExit) as caught:
+                    run_gate(current)
+                self.assertIn(field, str(caught.exception))
+
     def test_a2_07_verify_script_temp_pyc_utf8_and_skip_gate(self):
         # 1. step_py_compile compiles into temp dir without writing __pycache__ in source tree
         sample_py = self.tmp / 'sample_mod.py'
@@ -1914,8 +2026,6 @@ class Windows(unittest.TestCase):
         self.assertEqual((dis_dir / 'calls.txt').read_text(encoding='ascii').splitlines(), ['stop', 'uninstall-startup'])
 
         # 3. A2-09: scripts/verify.py _has_ctypes_windll_ast catches aliased ctypes.windll imports
-        import ast
-
         self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse('import ctypes as ct\nx = ct.windll.kernel32\n')), [2])
         self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse('from ctypes import windll\n')), [1])
         self.assertEqual(verify_mod._has_ctypes_windll_ast(ast.parse('import ctypes.windll\n')), [1])

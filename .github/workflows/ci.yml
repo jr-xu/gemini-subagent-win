@@ -89,9 +89,35 @@ jobs:
           for section in ('docs', 'code', 'disk'):
               if base_cfg.get(section, {}).get('mode') == 'strict' and cur_cfg.get(section, {}).get('mode') != 'strict':
                   raise SystemExit(f'maxwell.toml weakened [{section}].mode from strict')
-          for field in ('max_cc', 'max_func_lines'):
-              bval = int(base_cfg.get('code', {}).get(field, 0))
-              cval = int(cur_cfg.get('code', {}).get(field, 0))
-              if bval > 0 and (cval <= 0 or cval > bval):
-                  raise SystemExit(f'maxwell.toml loosened [code].{field}: {bval} -> {cval}')
+          if base_cfg.get('baseline', {}).get('file') != cur_cfg.get('baseline', {}).get('file'):
+              raise SystemExit('maxwell.toml changed [baseline].file')
+          for path, bval in base_cfg.get('docs', {}).get('line_limits', {}).items():
+              cval = cur_cfg.get('docs', {}).get('line_limits', {}).get(path, 0)
+              if not 0 < cval <= bval:
+                  raise SystemExit(f'maxwell.toml loosened [docs.line_limits] {path}: {bval} -> {cval}')
+          for section, field in (
+              ('code', 'max_cc'), ('code', 'max_func_lines'),
+              ('disk', 'max_tracked_file_kb'), ('disk', 'build_limit_mb'),
+          ):
+              bval = base_cfg.get(section, {}).get(field, 0)
+              cval = cur_cfg.get(section, {}).get(field, 0)
+              if bval > 0 and not 0 < cval <= bval:
+                  raise SystemExit(f'maxwell.toml loosened [{section}].{field}: {bval} -> {cval}')
+          for section, field in (
+              ('docs', 'check_links'), ('docs', 'check_local_paths'),
+              ('disk', 'check_git_garbage'), ('main_gate', 'enabled'),
+          ):
+              if base_cfg.get(section, {}).get(field) is True and cur_cfg.get(section, {}).get(field) is not True:
+                  raise SystemExit(f'maxwell.toml weakened [{section}].{field}')
+          for section, field in (
+              ('code', 'forbidden_tokens'), ('disk', 'pycache_roots'),
+              ('main_gate', 'protected_files'), ('docs', 'path_scan_extra'),
+          ):
+              removed = set(base_cfg.get(section, {}).get(field, [])) - set(cur_cfg.get(section, {}).get(field, []))
+              if removed:
+                  raise SystemExit(f'maxwell.toml removed from [{section}].{field}: {sorted(removed)}')
+          for section, field in (('code', 'skip_dirs'), ('docs', 'skip_dirs'), ('docs', 'allowed_md')):
+              added = set(cur_cfg.get(section, {}).get(field, [])) - set(base_cfg.get(section, {}).get(field, []))
+              if added:
+                  raise SystemExit(f'maxwell.toml added to [{section}].{field}: {sorted(added)}')
           '@ | python -B -X utf8 -

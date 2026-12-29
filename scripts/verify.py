@@ -32,8 +32,9 @@ CS_FILES = (
 _WINDLL_RE = re.compile(r'\bctypes\.windll\b')
 _LOCAL_USER_PATH_RE = re.compile(
     r'(?i)(?:[A-Z]:[/\\]+Users[/\\]+|(?<![A-Za-z0-9_])/(?:Users|home)/)'
-    r'(?![<{$%])(?!(?:user|username|your[-_]?user|example|alice|bob)[/\\])'
-    r'[A-Za-z0-9._-]+[/\\]'
+    r'(?![<{$%])(?=[\w.-]*\w)'
+    r'(?!(?:user|username|your[-_]?user|example|alice|bob)(?![\w-]|\.\w| +[\w.-]+(?: +[\w.-]+)*[/\\]))'
+    r'[\w.-]+(?: +[\w.-]+)*'
 )
 
 
@@ -69,25 +70,27 @@ def _iter_python_files() -> list[Path]:
 
 
 def _has_ctypes_windll_ast(tree: ast.AST) -> list[int]:
-    ctypes_names = {'ctypes'}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == 'ctypes':
-                    ctypes_names.add(alias.asname or 'ctypes')
     lines: list[int] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr == 'windll':
-            if isinstance(node.value, ast.Name) and node.value.id in ctypes_names:
-                lines.append(node.lineno)
+            lines.append(node.lineno)
         elif isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == 'ctypes.windll':
-                    lines.append(node.lineno)
+            if any(alias.name == 'ctypes.windll' for alias in node.names):
+                lines.append(node.lineno)
         elif isinstance(node, ast.ImportFrom) and node.module == 'ctypes':
-            for alias in node.names:
-                if alias.name == 'windll':
-                    lines.append(node.lineno)
+            if any(alias.name in ('windll', '*') for alias in node.names):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if not (
+                isinstance(func, ast.Name) and func.id == 'getattr'
+                or isinstance(func, ast.Attribute) and func.attr == 'getattr'
+                and isinstance(func.value, ast.Name) and func.value.id == 'builtins'
+            ):
+                continue
+            names = node.args[1:2] + [kw.value for kw in node.keywords if kw.arg == 'name']
+            if any(isinstance(arg, ast.Constant) and arg.value == 'windll' for arg in names):
+                lines.append(node.lineno)
     return sorted(set(lines))
 
 
@@ -115,7 +118,7 @@ def step_hygiene() -> list[str]:
                 errors.append(f'{rel}: must use LF line endings (found CR/CRLF)')
 
         rel_parts = path.relative_to(REPO_ROOT).parts
-        if (rel_parts[0] in ('gemini_bus', 'scripts') or path.suffix.lower() == '.cmd') and _LOCAL_USER_PATH_RE.search(text):
+        if _LOCAL_USER_PATH_RE.search(text):
             errors.append(f'{rel}: forbidden local user path literal')
 
         if path.suffix.lower() == '.py' and rel_parts[0] in ('gemini_bus', 'tests', 'scripts'):
@@ -331,5 +334,6 @@ def main() -> int:
 
 
 if __name__ == '__main__':
+    sys.dont_write_bytecode = True
     sys.path.insert(0, str(REPO_ROOT))
     raise SystemExit(main())

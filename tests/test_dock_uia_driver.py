@@ -1963,7 +1963,7 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
             "$list.Add([System.Tuple]::Create(201, 200, '\"Gemini.exe\" --type=renderer'));"
             "$selArgs = [object[]]::new(2);"
             "$selArgs[0] = $list;"
-            "$selArgs[1] = 'c:\\users\\u\\appdata\\roaming\\gemini';"
+            "$selArgs[1] = 'c:\\users\\user\\appdata\\roaming\\gemini';"
             "$sel = $mSelPrim.Invoke($null, $selArgs);"
             "$out = @{ "
             "send = @(foreach ($x in $inp.send) { [bool]$mSend.Invoke($null, [object[]]@([string]$x[0], [string]$x[1])) }); "
