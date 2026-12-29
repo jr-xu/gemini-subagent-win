@@ -79,7 +79,7 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 | --- | --- |
 | `gemini_run_task` | 在指定项目提交任务，模型可选 `neon`、`carbon`、`helium` 或 `auto`，支持 `wait: false` 异步返回 |
 | `gemini_followup` | 给出 `session_id` 和 `prompt`，在同一会话中追问，同样支持 `wait: false` 异步返回 |
-| `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、回复与会话信息，并自动对账 `queued`/`running`/`needs_approval`/未确认 `cancelled` 任务的 `result.md` |
+| `gemini_task_status` | 按 `task_id` 查询状态、`stop_confirmed`、回复与会话信息，并自动对账 `queued`/`running`/`needs_approval`/`timed_out`、未确认 `cancelled` 及重启收割的 `interrupted` 任务的 `result.md` |
 | `gemini_list_sessions` | 列出会话、对话 ID 和 URL |
 | `gemini_dock_info` | 检查主实例、登录、目录授权、后台和活动任务 |
 | `gemini_cancel_task` | 按 `task_id` 取消任务。省略时会取消**当前 MCP 服务中的全部活动任务**。CLI 的 `dock cancel` 省略 ID 时只列出活动任务 |
