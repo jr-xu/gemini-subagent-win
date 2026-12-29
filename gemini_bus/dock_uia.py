@@ -286,6 +286,19 @@ def _state_conversation_id(state: dict) -> str:
     return str(state.get('conversation_id') or _extract_conversation_id(str(state.get('url') or '')))
 
 
+def _selection_may_have_changed(state: dict) -> bool:
+    if state.get('ok') and not state.get('uia_error'):
+        return not state.get('already_selected')
+    if 'clicked' in state:
+        return bool(state['clicked'])
+    # A timeout or an unreadable reply can follow a successful click.
+    return state.get('error') not in (
+        *_HELPER_ERRORS, 'no_main_doc', 'mode_button_not_found', 'invalid_mode',
+        'mode_picker_not_found', 'invalid_model', 'model_option_not_found',
+        'user_draft_present', 'needs_login', 'needs_approval', 'dock_busy', 'cancelled',
+    )
+
+
 def _other_tab_approval(initial: dict, *, submitting: bool) -> dict:
     url = str(initial.get('url') or '')
     return {
@@ -489,7 +502,7 @@ class GeminiDockDriver:
         except (_UiaHelperUnsafeError, ValueError) as exc:
             return {'ok': False, 'error': 'uia_helper_unsafe', 'message': str(exc)}
         except BusBusy as exc:
-            return {'ok': False, 'error': 'uia_timeout', 'message': f'等待界面自动化助手编译锁超时: {exc}'}
+            return {'ok': False, 'error': 'uia_timeout', 'clicked': False, 'message': f'等待界面自动化助手编译锁超时: {exc}'}
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
             return self._helper_failure('uia_compile_failed', exc)
 
@@ -497,7 +510,8 @@ class GeminiDockDriver:
         remaining = _helper_budget(timeout - elapsed, deadline)
         if remaining <= 0:
             if not allow_cleanup_grace:
-                return {'ok': False, 'error': 'uia_timeout', 'message': f'等待界面自动化助手准备已超过 {timeout:.1f} 秒。'}
+                return {'ok': False, 'error': 'uia_timeout', 'clicked': False,
+                        'message': f'等待界面自动化助手准备已超过 {timeout:.1f} 秒。'}
             remaining = max(1.0, min(timeout, 5.0))
 
         argv = [str(exe), *args]
@@ -1143,9 +1157,13 @@ class GeminiDockDriver:
     def _run_before_deadline(self, *args: str, timeout: float, deadline: float | None) -> dict:
         timeout = _remaining(timeout, deadline)
         if timeout <= 0:
-            return {'ok': False, 'error': 'timed_out'}
+            return {'ok': False, 'error': 'timed_out', 'clicked': False}
         state = self._run_helper(*args, timeout=timeout)
+        if state.get('ok') and not state.get('uia_error'):
+            return state
         if deadline is not None and time.monotonic() >= deadline:
+            if args[0] in ('set_mode', 'set_model') and not _selection_may_have_changed(state):
+                return {'ok': False, 'error': 'timed_out', 'clicked': False}
             return {'ok': False, 'error': 'timed_out'}
         if state.get('uia_error'):
             return {**state, **_inspect_error(state)}
@@ -1651,7 +1669,7 @@ class GeminiDockDriver:
         deadline: float | None = None,
     ) -> dict:
         if deadline is not None and time.monotonic() >= deadline:
-            return {'ok': False, 'error': 'timed_out'}
+            return {'ok': False, 'error': 'timed_out', 'clicked': False}
         if known_state.get('ui_mode') == mode:
             return {**known_state, 'already_selected': True}
         for attempt in range(3):
@@ -1671,7 +1689,7 @@ class GeminiDockDriver:
         deadline: float | None = None,
     ) -> dict:
         if deadline is not None and time.monotonic() >= deadline:
-            return {'ok': False, 'error': 'timed_out'}
+            return {'ok': False, 'error': 'timed_out', 'clicked': False}
         if known_state.get('current_model') == model:
             return {**known_state, 'already_selected': True}
         for attempt in range(3):
@@ -1694,7 +1712,7 @@ class GeminiDockDriver:
             return {'ok': False, 'error': 'timed_out'}
         if _is_cancelled(cancel_event):
             return {'ok': False, 'cancelled': True, 'error': 'cancelled'}
-        return self._run_before_deadline('set_folder', _b64(str(cwd)), *pid_args, timeout=15.0, deadline=deadline)
+        return self._run_before_deadline('set_folder', _b64(_norm_path(cwd)), *pid_args, timeout=15.0, deadline=deadline)
 
     def _stop_generation(self, pid_args: list[str], conv_id: str, *, deadline: float | None = None) -> dict:
         if deadline is None:
@@ -1974,17 +1992,15 @@ class GeminiDockDriver:
                 selected = self._select_mode(pid_args, 'task', known_state, cancel_event=cancel_event, **budget)
             if selected.get('cancelled') or _is_cancelled(cancel_event):
                 return fail('cancelled')
+            dirty_mode = _selection_may_have_changed(selected)
             if selected.get('uia_error'):
                 return fail('mode_select_failed', selected)
             if selected.get('ok'):
-                dirty_mode = not selected.get('already_selected')
                 model_state = selected
             elif not new_conversation and selected.get('error') == 'mode_button_not_found':
                 # Existing Task Mode conversations often hide the Chat/Task toggle.
-                dirty_mode = False
                 model_state = known_state
             else:
-                dirty_mode = selected.get('error') == 'mode_select_failed'
                 return fail('mode_select_failed', selected)
             if _is_cancelled(cancel_event):
                 return fail('cancelled')
@@ -1992,10 +2008,8 @@ class GeminiDockDriver:
             selected_model = self._select_model(pid_args, result['model'], model_state, cancel_event=cancel_event, **budget)
             if selected_model.get('cancelled') or _is_cancelled(cancel_event):
                 return fail('cancelled')
-            if selected_model.get('ok') and not selected_model.get('uia_error'):
-                dirty_model = not selected_model.get('already_selected')
-            else:
-                dirty_model = selected_model.get('error') == 'model_select_failed'
+            dirty_model = _selection_may_have_changed(selected_model)
+            if not selected_model.get('ok') or selected_model.get('uia_error'):
                 return fail('model_select_failed', selected_model)
             if _is_cancelled(cancel_event):
                 return fail('cancelled')
@@ -2097,6 +2111,10 @@ class GeminiDockDriver:
     ) -> dict:
         sent = self._run_helper('send', '-', f'--conversation={target_conv_id}', *pid_args,
                                 timeout=send_timeout, stdin_text=send_text)
+        if sent.get('error') == 'conversation_switch_mismatch':
+            result['url'] = _redact_diagnostic_url(str(sent.get('url') or ''))
+            result['conversation_id'] = _state_conversation_id(sent)
+            return fail('conversation_switch_mismatch', sent)
         sent_ok = sent.get('ok') and not sent.get('uia_error')
         if sent_ok or sent.get('invoked'):
             result['submitted'] = True

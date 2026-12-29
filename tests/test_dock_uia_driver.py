@@ -48,6 +48,71 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertEqual(cfg_mod.CENTRAL_BUS_DIR, self.bus)
         self.assertFalse(self.drv.is_folder_mounted(self.app))
 
+    def test_tightened_helper_cache_excludes_readers_and_rejects_surviving_files(self):
+        stub = 'class Helper {}'
+        digest = hashlib.sha256(stub.encode()).hexdigest()[:12]
+        exe = self.state / f'dock_uia_helper_{digest}.exe'
+        sha = exe.with_suffix('.sha256')
+        exe.write_bytes(b'old')
+        sha.write_text(hashlib.sha256(b'old').hexdigest(), encoding='ascii')
+        lock_states = []
+
+        def failed_purge(target):
+            self.assertEqual(target, self.state)
+            lock_states.append(win32_mod._COMPILE_LOCK.locked())
+            reader = pool.submit(win32_mod.verify_helper_integrity_locked, exe, sha,
+                                 retry_timeout=0, raise_on_busy=True)
+            with self.assertRaises(cfg_mod.BusBusy):
+                reader.result(timeout=3)
+            return 0
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            mock.patch.object(cfg_mod, '_inspect_dir_acl', return_value=({'ok': False}, [])),
+            mock.patch.object(cfg_mod, '_tighten_dir_acl', return_value=''),
+            mock.patch.object(cfg_mod, 'check_dir_acl', return_value={'ok': True}),
+            mock.patch.object(cfg_mod, 'purge_helper_cache_files', failed_purge),
+            mock.patch.object(win32_mod, 'purge_helper_cache_files', failed_purge),
+            mock.patch.object(win32_mod, 'ensure_private_dir_acl', wraps=cfg_mod.ensure_private_dir_acl) as acl,
+            mock.patch.object(win32_mod, '_verify_helper_integrity') as verify,
+            self.assertRaises(win32_mod._UiaHelperUnsafeError),
+        ):
+            win32_mod.ensure_compiled_helper(self.state, helper_cs=stub, find_csc=win32_mod._find_csc)
+        acl.assert_called_once_with(self.state)
+        self.assertEqual(lock_states, [False, True])
+        verify.assert_not_called()
+
+    def test_compile_timeout_respects_remaining_budget_without_tripping_breaker(self):
+        def check_acl(target):
+            clock.monotonic.return_value += 0.25
+            return {'ok': True}
+
+        with (
+            mock.patch.object(win32_mod, 'time') as clock,
+            mock.patch.object(uia_mod, 'time', clock),
+            mock.patch.object(uia_mod, '_HELPER_CS', 'class Helper {}'),
+            mock.patch.object(win32_mod, 'ensure_private_dir_acl', check_acl),
+            mock.patch.object(uia_mod, '_find_csc', return_value=(Path('csc.exe'), Path('WPF'))),
+            mock.patch.object(win32_mod, '_compile_helper', wraps=win32_mod._compile_helper) as compile_helper,
+            mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('csc', 0.25)) as run,
+        ):
+            clock.monotonic.return_value = 10.0
+            with self.assertRaises(cfg_mod.BusBusy):
+                uia_mod._ensure_compiled_helper(self.state, lock_timeout=0.25)
+            compile_helper.assert_not_called()
+            with self.assertRaises(cfg_mod.BusBusy) as busy:
+                uia_mod._ensure_compiled_helper(self.state, lock_timeout=0.5)
+            self.assertEqual(str(busy.exception), str(self.state / 'helper_compile.lock'))
+            self.assertEqual(compile_helper.call_args.kwargs['timeout'], 0.25)
+            self.assertEqual(run.call_args.kwargs['timeout'], 0.25)
+            result = self.real_run_helper(self.drv, 'inspect', timeout=0.5)
+            self.assertEqual(result['error'], 'uia_timeout')
+            self.assertEqual(self.drv._helper_fail_error, '')
+            with self.assertRaises(win32_mod._UiaCompileFailedError):
+                uia_mod._ensure_compiled_helper(self.state, lock_timeout=31.0)
+            self.assertEqual(run.call_args.kwargs['timeout'], 30.0)
+        self.assertFalse(list(self.state.glob('.tmp_dock_uia_*')))
+
     def test_f55_stop_conversation_requires_running_and_restores_original(self):
         drv = self.drv
         with mock.patch.object(drv, '_find_primary_pids', return_value=(None, [])) as lookup:
@@ -83,6 +148,23 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         restore.assert_called_once()
         self.assertEqual(restore.call_args.args, (['42'], 'orig_conv', ''))
         self.assertEqual(restore.call_args.kwargs['orig_model'], '')
+
+    def test_confirmed_helper_results_survive_deadline_boundary(self):
+        for command, reply in (
+            ('stop_gen', {'ok': True, 'stopped': True}),
+            ('set_mode', {'ok': True, 'ui_mode': 'task'}),
+            ('set_model', {'ok': True, 'current_model': 'neon'}),
+            ('set_folder', {'ok': True, 'bound': True}),
+        ):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(uia_mod, 'time') as clock,
+                mock.patch.object(self.drv, '_run_helper', return_value=reply) as run,
+            ):
+                clock.monotonic.side_effect = [9.0, 10.0]
+                state = self.drv._run_before_deadline(command, timeout=15.0, deadline=10.0)
+                run.assert_called_once_with(command, timeout=1.0)
+                self.assertEqual(state, reply)
 
     def test_f55_new_chat_clean_guards_and_transient_retry(self):
         bare = self._doc(current_model='carbon')
@@ -612,6 +694,37 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             self.assertIn(flag, end)
         self.assertFalse(path.exists())
 
+    def test_fallback_restores_hidden_window_placement_before_removing_transparency(self):
+        for iconic, show_cmd, expected in (
+            (False, 1, ['foreground', 3, 'foreground', 0, 'opaque']),
+            (False, 3, ['foreground', 0, 'opaque']),
+            (True, 1, ['foreground', 7, 'placement', 0, 'opaque']),
+        ):
+            events = []
+            user = mock.Mock()
+
+            def placement(hwnd, wp):
+                wp._obj.showCmd = show_cmd
+                return True
+
+            user.GetWindowPlacement.side_effect = placement
+            user.ShowWindow.side_effect = lambda hwnd, cmd: events.append(cmd)
+            user.SetWindowPlacement.side_effect = lambda *_: events.append('placement')
+            user.SetLayeredWindowAttributes.side_effect = lambda *_: events.append('opaque') or True
+            with (
+                self.subTest(iconic=iconic, show_cmd=show_cmd),
+                mock.patch.object(win32_mod, '_win_dll', return_value=user),
+                mock.patch.object(win32_mod, '_uncloak_target_error', return_value=None),
+                mock.patch.object(win32_mod, '_read_style', side_effect=lambda *_: (
+                    0 if user.SetLayeredWindowAttributes.called else win32_mod.CLOAK_MASK
+                )),
+                mock.patch.object(win32_mod, '_read_alpha', side_effect=[0, 255]),
+                mock.patch.object(win32_mod, '_restore_foreground', side_effect=lambda *_: events.append('foreground')),
+            ):
+                result = win32_mod._uncloak_hwnd_win32_fallback(42, 0, iconic, False, restore_maximized=True)
+                self.assertTrue(result['restored'], result)
+                self.assertEqual(events, expected)
+
     def test_inspect_minimized_does_not_retry_empty_document(self):
         with (
             mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
@@ -1073,6 +1186,71 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                                   'new_chat', 'set_mode', 'end'])
         self.assertEqual([c.args[1] for c in run.call_args_list if c.args[0] == 'set_mode'], ['task', 'chat'])
 
+    def test_selection_failure_restores_only_potential_changes_without_navigation(self):
+        self.enterContext(mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])))
+        self.enterContext(mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})))
+        self.enterContext(mock.patch.object(uia_mod, '_wait_or_cancel', return_value=False))
+        for cmd, mode, missing in (
+            ('set_mode', 'chat', 'mode_button_not_found'),
+            ('set_model', 'task', 'model_option_not_found'),
+        ):
+            original = self._doc(ui_mode=mode, current_model='auto')
+            for failure, expired, dirty in (
+                ({'error': 'uia_timeout', 'clicked': True}, False, True),
+                ({'error': 'uia_timeout'}, True, True),
+                ({'error': 'timed_out'}, False, True),
+                ({'error': 'uia_invalid_json'}, False, True),
+                ({'uia_error': 'unreadable'}, False, True),
+                ({'error': missing}, False, False),
+                ({'error': missing}, True, False),
+                ({'error': 'user_draft_present'}, False, False),
+            ):
+                def helper(command, *args, **kwargs):
+                    self.assertEqual(command, cmd)
+                    if expired:
+                        clock.monotonic.return_value = 10.0
+                    return {'ok': False, **failure}
+
+                with (
+                    self.subTest(cmd=cmd, failure=failure, expired=expired),
+                    mock.patch.object(uia_mod, 'time') as clock,
+                    mock.patch.object(self.drv, '_inspect_before_borrow', return_value=original),
+                    mock.patch.object(self.drv, '_run_helper', side_effect=helper) as run,
+                    mock.patch.object(self.drv, '_restore_after_borrow') as restore,
+                ):
+                    clock.monotonic.return_value = 9.0
+                    result = self.drv.fast_submit_task('task', deadline=10.0)
+                    self.assertFalse(result['submitted'])
+                    self.assertTrue(run.called)
+                    if expired:
+                        self.assertEqual(result['error'], 'timed_out')
+                    if dirty:
+                        restore.assert_called_once_with(
+                            ['42'], '', 'chat' if cmd == 'set_mode' else '', orig_model='auto',
+                            restore_navigation=False, observed_needs_approval=False, cancel_event=None, deadline=10.0,
+                        )
+                    else:
+                        restore.assert_not_called()
+
+    def test_selection_deadline_before_helper_does_not_restore(self):
+        for mode, checks in (('chat', 0), ('chat', 1), ('task', 1), ('task', 2)):
+            with (
+                self.subTest(mode=mode, checks=checks),
+                mock.patch.object(uia_mod, 'time') as clock,
+                mock.patch.object(self.drv, '_run_helper') as run,
+                mock.patch.object(self.drv, '_restore_after_borrow') as restore,
+            ):
+                # Expire either on entering the selector or just as it tries to run the helper.
+                clock.monotonic.side_effect = [9.0] * checks + [10.0]
+                error = self.drv._submit_from_composer(
+                    ['42'], self._doc(ui_mode=mode, current_model='auto'), '',
+                    {'model': 'neon', 'needs_approval': False}, lambda code, state: state,
+                    'task', '', None, return_to_original=True, cancel_event=None, deadline=10.0,
+                )
+                self.assertEqual(error['error'], 'timed_out')
+                run.assert_not_called()
+                restore.assert_not_called()
+
     def test_submit_fails_closed_before_and_after_send_without_stopping_other_tabs(self):
         original = self._doc('original')
         new = self._doc(current_model='auto')
@@ -1262,6 +1440,33 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertEqual(res['conversation_id'], 'target123')
         self.assertEqual(res['url'], 'https://gemini.google.com/app/target123')
 
+    def test_followup_send_mismatch_at_deadline_keeps_only_observed_route(self):
+        target = self._doc('target123')
+        for observed in ('', 'other123'):
+            sent = self._doc(observed, ok=False, invoked=True, error='conversation_switch_mismatch')
+            url = sent['url']
+            sent['url'] += '?private=1#fragment'
+
+            def send(*args, **kwargs):
+                clock.monotonic.return_value = 10.0
+                return sent
+
+            with (
+                self.subTest(observed=observed),
+                mock.patch.object(uia_mod, 'time') as clock,
+                mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
+                mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
+                mock.patch.object(self.drv, '_inspect_before_borrow', return_value=target),
+                mock.patch.object(self.drv, '_poll_before_send', return_value=target),
+                mock.patch.object(self.drv, '_run_helper', side_effect=send) as run,
+            ):
+                clock.monotonic.return_value = 9.0
+                result = self.drv.fast_submit_task('hi', new_conversation=False, conversation_id='target123', deadline=10.0)
+                run.assert_called_once_with('send', '-', '--conversation=target123', '42', timeout=1.0, stdin_text='hi')
+                self.assertEqual(result['error'], 'conversation_switch_mismatch')
+                self.assertIs(result['submitted'], False)
+                self.assertEqual((result['conversation_id'], result['url']), (observed, url))
+
     def test_a6_05_emergency_uncloak_active_in_current_process_lock_timeout_and_launch_failed(self):
         # 1. active_in_current_process when same PID holds active cloak
         path = self.state / 'primary_cloak.json'
@@ -1297,6 +1502,12 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertEqual(launch_res['error'], 'launch_failed')
         self.assertIn('spawn denied', launch_res['message'])
 
+    def test_select_folder_sends_normalized_mounted_path(self):
+        cwd = self.app / 'state' / '..' / 'bus'
+        with mock.patch.object(self.drv, '_run_helper', return_value={'ok': True}) as run:
+            self.drv._select_folder(['42'], cwd)
+        run.assert_called_once_with('set_folder', uia_mod._b64(uia_mod._norm_path(self.bus)), '42', timeout=15.0)
+
     def test_fast_submit_binds_mounted_folder_only_on_new_chat(self):
         bare = self._doc()
         sent = self._doc('new999')
@@ -1327,7 +1538,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 self.assertEqual([c.args[0] for c in run.call_args_list], [name for name, _ in steps])
                 self.assertEqual(run.call_args_list[-2].kwargs['stdin_text'], expected)
                 if mounted:
-                    self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(str(self.app)))
+                    self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(uia_mod._norm_path(self.app)))
 
         for mounted in (True, False):
             before = self._doc('conv123', last_reply='unchanged', response_action_count=2)
