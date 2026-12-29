@@ -838,12 +838,20 @@ class BusWorker:
                     self._publish_task(target_id)
                     out_status = 'cancelled'
                 else:
-                    cur = self.db.get(target_id) or row
-                    out_status = cur['status']
+                    row = self.db.get(target_id) or row
+                    out_status = row['status']
             if out_status == 'running':
                 with self._lock:
-                    self._cancel_active_locked(target_id, reason='已按取消请求终止进程树')
-                out_status = 'cancelling'
+                    thread = self._threads.get(target_id)
+                    live = target_id in self._active or (thread is not None and thread.is_alive())
+                    if live:
+                        self._cancel_active_locked(target_id, reason='已按取消请求终止进程树')
+                if live:
+                    out_status = 'cancelling'
+                elif self._finish_orphan_running(row, 'cancelled', '任务已按取消请求取消。'):
+                    out_status = 'cancelled'
+                else:
+                    out_status = (self.db.get(target_id) or row)['status']
         if reply_id.casefold() == target_id.casefold():
             return False
         if not is_valid_task_id(reply_id) or self.db.get(reply_id) is not None:
@@ -1157,6 +1165,34 @@ class BusWorker:
         assert last_exc is not None
         raise last_exc
 
+    def _finish_orphan_running(self, row: dict, status: str, msg: str) -> bool:
+        tid = row['id']
+        actual_log_bytes, summary, next_read, truncated, readable = self._summarize_existing_log(
+            row, -15, status
+        )
+        full_summary = f'{msg}\n{summary}'.strip() if summary else msg
+        updated = self.db.update(
+            tid,
+            expected_status='running',
+            status=status,
+            finished_at=utc_now(),
+            exit_code=-15,
+            log_bytes=actual_log_bytes,
+            output_lines=max(int(row['output_lines'] or 0), int(readable or 0)),
+            readable_lines=readable,
+            truncated=int(truncated),
+            summary=full_summary,
+            next_read_json=json.dumps(next_read, ensure_ascii=False) if next_read else '',
+            error_code=status,
+            error_message=msg,
+        )
+        if updated:
+            with suppress(Exception):
+                self._publish_task(tid)
+        with self._lock:
+            self._orphan_running_ids.discard(tid)
+        return updated
+
     def _recover_orphan_running(self) -> int:
         running_rows = self.db.by_status('running')
         running_ids = {r['id'] for r in running_rows}
@@ -1172,31 +1208,9 @@ class BusWorker:
                 if tid in self._active:
                     self._active.pop(tid, None)
                     self._threads.pop(tid, None)
-            actual_log_bytes, summary, next_read, truncated, readable = self._summarize_existing_log(
-                row, -15, 'interrupted'
-            )
             msg = '任务执行结束但终态写入失败，后台已自动恢复为中断状态。'
-            full_summary = f'{msg}\n{summary}'.strip() if summary else msg
-            if self.db.update(
-                tid,
-                expected_status='running',
-                status='interrupted',
-                finished_at=utc_now(),
-                exit_code=-15,
-                log_bytes=actual_log_bytes,
-                output_lines=max(int(row['output_lines'] or 0), int(readable or 0)),
-                readable_lines=readable,
-                truncated=int(truncated),
-                summary=full_summary,
-                next_read_json=json.dumps(next_read, ensure_ascii=False) if next_read else '',
-                error_code='interrupted',
-                error_message=msg,
-            ):
-                with suppress(Exception):
-                    self._publish_task(tid)
+            if self._finish_orphan_running(row, 'interrupted', msg):
                 recovered += 1
-            with self._lock:
-                self._orphan_running_ids.discard(tid)
         return recovered
 
     def _validate_task_launch(self, row: dict, cfg: dict) -> tuple[str, str] | None:
@@ -1461,7 +1475,8 @@ class BusWorker:
             cutoff_ts = time.time() - cfg['retention_days'] * 86400
             file_cutoff = min(cutoff_ts, time.time() - 300.0)
             with self._lock:
-                active_prefixes = tuple(f'gemini-bus-{tid}-'.casefold() for tid in self._active)
+                active_ids = {tid.casefold() for tid in self._active}
+                active_prefixes = tuple(f'gemini-bus-{tid}-' for tid in active_ids)
                 channels = list(self._channels)
 
             def expired_files(directory: Path, pattern: str):
@@ -1487,6 +1502,10 @@ class BusWorker:
                 for p in expired_files(out, '*.json'):
                     if self.db.get(p.stem) is None:
                         safe_unlink_real_file(p, expected_dir=out)
+                logs = ch / 'logs'
+                for p in expired_files(logs, '*.log'):
+                    if p.stem.casefold() not in active_ids and self.db.get(p.stem) is None:
+                        safe_unlink_real_file(p, expected_dir=logs)
                 quarantine = ch / 'quarantined-in'
                 for p in expired_files(quarantine, '*'):
                     safe_unlink_real_file(p, expected_dir=quarantine)
