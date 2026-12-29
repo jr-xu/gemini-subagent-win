@@ -45,6 +45,7 @@ _DOCK_TASK_COLS = frozenset({
     'result_path',
     'summary',
     'reply_text',
+    'reply_source',
     'error_code',
     'error_message',
     'created_at',
@@ -204,8 +205,34 @@ class BusDB:
         tasks = {r[1] for r in conn.execute('PRAGMA table_info(dock_tasks)')}
         return (
             {'use_bus', 'model', 'mode'} <= sessions
-            and {'model', 'mode', 'owner_pid', 'owner_token', 'heartbeat_at'} <= tasks
+            and {'model', 'mode', 'owner_pid', 'owner_token', 'heartbeat_at', 'reply_source'} <= tasks
         )
+
+    @staticmethod
+    def _migrate_dock_session_columns(conn: sqlite3.Connection) -> None:
+        cols = {r[1] for r in conn.execute('PRAGMA table_info(dock_sessions)')}
+        if 'use_bus' not in cols:
+            conn.execute('ALTER TABLE dock_sessions ADD COLUMN use_bus INTEGER NOT NULL DEFAULT 1')
+        if 'model' not in cols:
+            conn.execute("ALTER TABLE dock_sessions ADD COLUMN model TEXT NOT NULL DEFAULT 'neon'")
+        if 'mode' not in cols:
+            conn.execute("ALTER TABLE dock_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
+
+    @staticmethod
+    def _migrate_dock_task_columns(conn: sqlite3.Connection) -> None:
+        cols = {r[1] for r in conn.execute('PRAGMA table_info(dock_tasks)')}
+        if 'model' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+        if 'mode' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
+        if 'owner_pid' not in cols:
+            conn.execute('ALTER TABLE dock_tasks ADD COLUMN owner_pid INTEGER')
+        if 'owner_token' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''")
+        if 'heartbeat_at' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN heartbeat_at TEXT NOT NULL DEFAULT ''")
+        if 'reply_source' not in cols:
+            conn.execute("ALTER TABLE dock_tasks ADD COLUMN reply_source TEXT NOT NULL DEFAULT ''")
 
     def _init_schema(self) -> None:
         if self.read_only:
@@ -303,6 +330,7 @@ class BusDB:
                     result_path TEXT NOT NULL DEFAULT '',
                     summary TEXT NOT NULL DEFAULT '',
                     reply_text TEXT NOT NULL DEFAULT '',
+                    reply_source TEXT NOT NULL DEFAULT '',
                     error_code TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
@@ -315,24 +343,8 @@ class BusDB:
             )
             # Concurrent CLI/MCP processes must not both attempt the same ALTER.
             with self._tx(conn):
-                cols = {str(r[1]) for r in conn.execute('PRAGMA table_info(dock_sessions)').fetchall()}
-                if 'use_bus' not in cols:
-                    conn.execute('ALTER TABLE dock_sessions ADD COLUMN use_bus INTEGER NOT NULL DEFAULT 1')
-                if 'model' not in cols:
-                    conn.execute("ALTER TABLE dock_sessions ADD COLUMN model TEXT NOT NULL DEFAULT 'neon'")
-                if 'mode' not in cols:
-                    conn.execute("ALTER TABLE dock_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
-                task_cols = {str(r[1]) for r in conn.execute('PRAGMA table_info(dock_tasks)').fetchall()}
-                if 'model' not in task_cols:
-                    conn.execute("ALTER TABLE dock_tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''")
-                if 'mode' not in task_cols:
-                    conn.execute("ALTER TABLE dock_tasks ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
-                if 'owner_pid' not in task_cols:
-                    conn.execute('ALTER TABLE dock_tasks ADD COLUMN owner_pid INTEGER')
-                if 'owner_token' not in task_cols:
-                    conn.execute("ALTER TABLE dock_tasks ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''")
-                if 'heartbeat_at' not in task_cols:
-                    conn.execute("ALTER TABLE dock_tasks ADD COLUMN heartbeat_at TEXT NOT NULL DEFAULT ''")
+                self._migrate_dock_session_columns(conn)
+                self._migrate_dock_task_columns(conn)
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_sessions_updated ON dock_sessions(updated_at DESC)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_sessions_conv ON dock_sessions(conversation_id)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_tasks_session_created ON dock_tasks(session_id, created_at DESC)')
@@ -526,7 +538,7 @@ class BusDB:
                         if (
                             key not in seen and directory.name.casefold() == row['task_id'].casefold()
                             and directory.parent.name.casefold() == 'dock'
-                            and directory.parent.parent.name == CHANNEL_SUBDIR
+                            and directory.parent.parent.name.casefold() == CHANNEL_SUBDIR.casefold()
                         ):
                             seen.add(key)
                             handoff_dirs.append(str(directory))
@@ -625,6 +637,7 @@ class BusDB:
             'result_path': str(row.get('result_path') or ''),
             'summary': str(row.get('summary') or ''),
             'reply_text': str(row.get('reply_text') or ''),
+            'reply_source': str(row.get('reply_source') or ''),
             'error_code': str(row.get('error_code') or ''),
             'error_message': str(row.get('error_message') or ''),
             'created_at': str(row.get('created_at') or now),
@@ -772,6 +785,40 @@ class BusDB:
                     ).fetchone()
                     turns = int(row['turns']) if row is not None else None
                 return saved, turns
+
+    def commit_dock_reply(
+        self,
+        task_id: str,
+        *,
+        reply_text: str,
+        reply_source: str,
+        summary: str,
+        finished_at: str,
+        model: str = '',
+        reconcile: bool = False,
+    ) -> tuple[bool, int | None]:
+        with self.lock:
+            conn = self._ensure_conn()
+            with self._tx(conn):
+                self._migrate_dock_task_columns(conn)
+                task = conn.execute(
+                    """UPDATE dock_tasks SET status='completed', reply_source=?, reply_text=?, summary=?,
+                              finished_at=?, error_code='', error_message='', mode='task', model=COALESCE(NULLIF(?, ''), model)
+                       WHERE task_id=? AND (status IN ('running', 'queued') OR (? AND (
+                           status IN ('needs_approval', 'timed_out')
+                           OR (status='cancelled' AND finished_at='')
+                           OR (status='interrupted' AND error_code IN ('owner_exited', 'stale_lease_expired'))
+                       )))
+                       RETURNING session_id""",
+                    (reply_source, reply_text, summary, finished_at, model, task_id, reconcile),
+                ).fetchone()
+                if task is None:
+                    return False, None
+                session = conn.execute(
+                    'UPDATE dock_sessions SET turns=turns+1, updated_at=? WHERE session_id=? RETURNING turns',
+                    (finished_at, task['session_id']),
+                ).fetchone()
+                return True, session['turns'] if session else None
 
     def list_active_dock_tasks(
         self,

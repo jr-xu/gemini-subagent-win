@@ -336,15 +336,25 @@ def _process_token_win32(pid: int) -> str | None:
     if pid <= 0 or os.name != 'nt':
         return None
     kernel = _win_dll('kernel32')
-    handle = kernel.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x00101000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    can_wait = bool(handle)
     if not handle:
-        return '' if ctypes.get_last_error() == 5 else None
-    try:
-        code = wintypes.DWORD()
-        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
-            return ''
-        if code.value != 259:  # STILL_ACTIVE
+        if ctypes.get_last_error() != 5:  # ERROR_ACCESS_DENIED
             return None
+        handle = kernel.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return '' if ctypes.get_last_error() == 5 else None
+    try:
+        if can_wait:
+            # An exited process can itself have returned STILL_ACTIVE (259).
+            if kernel.WaitForSingleObject(handle, 0) != 0x00000102:  # WAIT_TIMEOUT
+                return None
+        else:
+            code = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return ''
+            if code.value != 259:  # STILL_ACTIVE
+                return None
         times = (wintypes.FILETIME * 4)()
         if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
             return ''
@@ -755,8 +765,9 @@ def load_config(read_only: bool = False) -> dict:
                 return cfg
             with config_lock(timeout=2.0):
                 if not os.path.lexists(CONFIG_FILE):
-                    atomic_write_pinned(CONFIG_FILE, cfg, pin_dirs=(STATE_DIR,))
-                    return cfg
+                    with suppress(FileExistsError):
+                        atomic_write_pinned(CONFIG_FILE, cfg, pin_dirs=(STATE_DIR,), replace=False)
+                        return cfg
         pin_targets = tuple(dict.fromkeys((STATE_DIR, CONFIG_FILE.parent)))
         for attempt in range(8):
             try:
@@ -784,7 +795,8 @@ def load_config(read_only: bool = False) -> dict:
 
 def save_config(cfg: dict) -> dict:
     clean = normalize_config(cfg)
-    atomic_write_pinned(CONFIG_FILE, clean, pin_dirs=(STATE_DIR,))
+    with config_lock():
+        atomic_write_pinned(CONFIG_FILE, clean, pin_dirs=(STATE_DIR,))
     return clean
 
 
@@ -991,7 +1003,7 @@ def cleanup_pruned_files(pruned: dict) -> int:
         directory = Path(raw)
         if (
             directory.name.casefold() in task_ids and directory.parent.name.casefold() == 'dock'
-            and directory.parent.parent.name == CHANNEL_SUBDIR
+            and directory.parent.parent.name.casefold() == CHANNEL_SUBDIR.casefold()
         ):
             with suppress(OSError, ValueError):
                 if safe_remove_real_dir(directory):
@@ -1876,25 +1888,32 @@ def purge_helper_cache_files(target_dir: Path) -> int:
 
 def _tighten_state_file_acl(path: Path, original: os.stat_result) -> str:
     # Hold the verified file without FILE_SHARE_DELETE across the named DACL update.
-    kernel = _win_dll('kernel32')
-    handle = kernel.CreateFileW(str(path), 0, 0x03, None, 3, 0x00200000, None)
-    if handle == wintypes.HANDLE(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
     try:
-        st = path.lstat()
-        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not os.path.samestat(original, st):
-            return '文件在检查期间发生变化'
-        return _set_private_dir_dacl_win32(path, _win32_user_identity()[1], is_file=True)
-    finally:
-        kernel.CloseHandle(handle)
+        kernel = _win_dll('kernel32')
+        handle = kernel.CreateFileW(str(path), 0, 0x03, None, 3, 0x00200000, None)
+        if handle == wintypes.HANDLE(-1).value:
+            error = ctypes.get_last_error()
+            return '' if error in (2, 3) else f'CreateFileW 失败 (WinError {error})'
+        try:
+            st = path.lstat()
+            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not os.path.samestat(original, st):
+                return '文件在检查期间发生变化'
+            return _set_private_dir_dacl_win32(path, _win32_user_identity()[1], is_file=True)
+        finally:
+            kernel.CloseHandle(handle)
+    except FileNotFoundError:
+        return ''
+    except OSError as exc:
+        return str(exc)
 
 
 def _inspect_state_files(target: Path, *, tighten: bool = False) -> dict:
     warnings = []
+    tightening_failures = []
     remediations = []
     tightened = False
     if _normalized_dir(target) != _normalized_dir(STATE_DIR):
-        return {'ok': True, 'tightened': False}
+        return {'ok': True, 'tightened': False, 'tightening_failures': []}
     names = ('config.json', 'config.lock', 'bus.db', 'bus.db-wal', 'bus.db-shm', 'bus.db-journal',
              'worker.log', 'worker.pid', 'worker.lock', 'stop.request', 'refresh_env.request')
     try:
@@ -1903,32 +1922,42 @@ def _inspect_state_files(target: Path, *, tighten: bool = False) -> dict:
                 if not pin_dir_handles((target,), pins):
                     raise ValueError('目录或祖先是重解析点或非目录')
             except FileNotFoundError:
-                return {'ok': True, 'tightened': False}
+                return {'ok': True, 'tightened': False, 'tightening_failures': []}
             for name in names:
                 path = target / name
                 try:
                     st = path.lstat()
+                    if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                        warnings.append(f'{path}: 状态文件不能是符号链接、联接点或非普通文件')
+                        continue
+                    owner_warnings = []
+                    _check_owner_sid(path, owner_warnings, check_read=True)
+                    issues, explicit = _inspect_path_dacl(path, check_read=True)
+                    warnings.extend(owner_warnings)
+                    warnings.extend(issues)
+                    if not issues:
+                        continue
+                    remediations.append(_build_acl_remediation(path, explicit.values(), is_file=True))
+                    if not tighten or owner_warnings:
+                        continue
+                    failure = _tighten_state_file_acl(path, st)
+                    if not failure:
+                        tightened = True
+                        continue
+                    warning = f'{path}: 收紧权限失败: {failure}'
                 except FileNotFoundError:
                     continue
-                if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
-                    warnings.append(f'{path}: 状态文件不能是符号链接、联接点或非普通文件')
-                    continue
-                owner_warnings = []
-                _check_owner_sid(path, owner_warnings, check_read=True)
-                issues, explicit = _inspect_path_dacl(path, check_read=True)
-                warnings.extend(owner_warnings)
-                warnings.extend(issues)
-                if issues:
-                    remediations.append(_build_acl_remediation(path, explicit.values(), is_file=True))
-                    if tighten and not owner_warnings:
-                        failure = _tighten_state_file_acl(path, st)
-                        if failure:
-                            warnings.append(f'{path}: 收紧权限失败: {failure}')
-                        else:
-                            tightened = True
+                except OSError as exc:
+                    warning = f'{path}: 状态文件 ACL 校验异常: {exc}'
+                warnings.append(warning)
+                if tighten:
+                    tightening_failures.append(warning)
     except (OSError, ValueError) as exc:
         warnings.append(f'{target}: 状态文件 ACL 校验异常: {exc}')
-    return {'ok': not warnings, 'warnings': warnings, 'remediation': '\n'.join(remediations), 'tightened': tightened}
+    return {
+        'ok': not warnings, 'warnings': warnings, 'remediation': '\n'.join(remediations),
+        'tightened': tightened, 'tightening_failures': tightening_failures,
+    }
 
 
 def check_dir_acl(target_dir: Path, *, check_read: bool | None = None) -> dict:
@@ -2101,19 +2130,33 @@ def _tighten_dir_acl(target: Path, explicit: list[str], icacls: Path) -> str:
 
 def ensure_private_dir_acl(target_dir: Path) -> dict:
     target = ensure_real_dir(Path(target_dir))
-    reports = []
-    failures = []
-    tightened = False
     with ExitStack() as pins:
-        for directory in (target, *_private_dir_key_subdirs(target)):
+        directories = (target, *_private_dir_key_subdirs(target))
+        for directory in directories:
             try:
                 if not pin_dir_handles((directory,), pins):
                     raise ValueError('目录或祖先是重解析点或非目录')
             except (OSError, ValueError) as exc:
                 return {'ok': False, 'path': str(target), 'tightened': False, 'remediation': '',
                         'warnings': [f'{directory}: 无法固定目录，拒绝修改 ACL: {exc}']}
+        reports = [_inspect_dir_acl(directory, check_read=True)[0] for directory in directories]
+        files = _inspect_state_files(target, tighten=False)
+        if files['ok'] and all(report['ok'] for report in reports):
+            return {**reports[0], 'tightened': False}
+
+        # Keep the directory pinned until the lock is released. Another writer may
+        # have repaired the ACL and rebuilt the cache while we waited.
+        lock_path = target / 'helper_compile.lock'
+        try:
+            pins.enter_context(single_instance_lock(lock_path, exclusive=True, retry_timeout=5.0))
+        except (BusBusy, OSError, ValueError) as exc:
+            return {'ok': False, 'path': str(target), 'tightened': False, 'remediation': '',
+                    'warnings': [f'{lock_path}: 无法获取独占锁，拒绝修改 ACL: {exc}']}
+
+        failures = []
+        tightened = False
+        for directory in directories:
             acl, explicit = _inspect_dir_acl(directory, check_read=True)
-            reports.append(acl)
             if acl['ok']:
                 continue
             icacls = _system32_exe('icacls.exe')
@@ -2125,11 +2168,12 @@ def ensure_private_dir_acl(target_dir: Path) -> dict:
                     tightened = True
         files = _inspect_state_files(target, tighten=True)
         tightened |= files['tightened']
-        if files['ok'] and all(report['ok'] for report in reports):
-            return {**reports[0], 'tightened': False}
         recheck = check_dir_acl(target, check_read=True)
         if not recheck['ok']:
-            recheck['warnings'].extend(failures)
+            failures.extend(files.get('tightening_failures', ()))
+            for failure in failures:
+                if failure not in recheck['warnings']:
+                    recheck['warnings'].append(failure)
         did_tighten = tightened and recheck['ok']
         if did_tighten:
             with suppress(OSError, ValueError):

@@ -232,6 +232,75 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertTrue(cfg_mod.check_dir_acl(self.state)['ok'])
         self.assertFalse(cfg_mod.ensure_private_dir_acl(self.state)['tightened'])
 
+    def test_f09_state_file_errors_do_not_skip_later_repairs(self):
+        for name in ('config.json', 'bus.db', 'worker.log', 'worker.pid', 'worker.lock'):
+            (self.state / name).touch()
+        lstat = Path.lstat
+
+        def stat_file(path):
+            if path == self.state / 'config.json':
+                raise OSError('stat failed')
+            return lstat(path)
+
+        def inspect(path, *, check_read):
+            if path.name == 'bus.db':
+                raise OSError('inspection failed')
+            return ([f'{path}: unsafe'], {})
+
+        with (
+            mock.patch.object(Path, 'lstat', stat_file),
+            mock.patch.object(cfg_mod, '_check_owner_sid'),
+            mock.patch.object(cfg_mod, '_inspect_path_dacl', side_effect=inspect),
+            mock.patch.object(cfg_mod, '_tighten_state_file_acl', side_effect=[OSError('busy'), '', '']) as update,
+        ):
+            result = cfg_mod._inspect_state_files(self.state, tighten=True)
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['tightened'])
+        self.assertEqual([c.args[0].name for c in update.call_args_list], ['worker.log', 'worker.pid', 'worker.lock'])
+        failures = result['tightening_failures']
+        self.assertEqual(len(failures), 3)
+        for name, error in (('config.json', 'stat failed'), ('bus.db', 'inspection failed'), ('worker.log', 'busy')):
+            self.assertTrue(any(name in w and error in w and w in result['warnings'] for w in failures), failures)
+
+    def test_f09_state_file_handle_errors_and_disappearance(self):
+        path = self.state / 'worker.log'
+        path.touch()
+        original = path.lstat()
+        kernel = mock.Mock()
+        with mock.patch.object(cfg_mod, '_win_dll', return_value=kernel):
+            kernel.CreateFileW.return_value = wintypes.HANDLE(-1).value
+            for code in (2, 3, 32):
+                with self.subTest(code=code), mock.patch.object(ctypes, 'get_last_error', return_value=code):
+                    failure = cfg_mod._tighten_state_file_acl(path, original)
+                    if code == 32:
+                        self.assertIn('32', failure)
+                    else:
+                        self.assertEqual(failure, '')
+            kernel.CloseHandle.assert_not_called()
+            kernel.CreateFileW.return_value = 42
+            for error, expected in ((FileNotFoundError('gone'), ''), (OSError('busy'), 'busy')):
+                with mock.patch.object(Path, 'lstat', side_effect=error):
+                    self.assertEqual(cfg_mod._tighten_state_file_acl(path, original), expected)
+            self.assertEqual(kernel.CloseHandle.call_args_list, [mock.call(42), mock.call(42)])
+
+    def test_f09_acl_recheck_keeps_directory_and_file_failures_once(self):
+        path = self.state / 'worker.log'
+        path.touch()
+        (self.state / 'worker.pid').touch()
+        with (
+            mock.patch.object(cfg_mod, '_inspect_path_dacl', return_value=(['unsafe'], {})),
+            mock.patch.object(cfg_mod, '_tighten_dir_acl', return_value='directory busy'),
+            mock.patch.object(cfg_mod, '_tighten_state_file_acl', side_effect=['file busy', 'pid busy']),
+            mock.patch.object(cfg_mod, 'check_dir_acl', return_value={
+                'ok': False, 'warnings': [f'{path}: 收紧权限失败: file busy'],
+            }),
+        ):
+            report = cfg_mod.ensure_private_dir_acl(self.state)
+        self.assertFalse(report['ok'] or report['tightened'])
+        self.assertEqual(sum('directory busy' in w for w in report['warnings']), 1)
+        self.assertEqual(sum('file busy' in w for w in report['warnings']), 1)
+        self.assertTrue(any('worker.pid' in w and 'pid busy' in w for w in report['warnings']))
+
     def test_state_file_junction_is_never_repaired(self):
         self.assertTrue(cfg_mod.ensure_private_dir_acl(self.state)['ok'])
         self._mk_junction(cfg_mod.CONFIG_FILE, self.proj_b)
@@ -240,6 +309,61 @@ class TestConfigSecurity(IsolatedBusTestCase):
                 self.assertFalse(report['ok'], report)
                 self.assertIn(str(cfg_mod.CONFIG_FILE), '\n'.join(report['warnings']))
             update.assert_not_called()
+
+    def test_f02_private_acl_fast_path_checks_subdirs_and_files_without_lock(self):
+        sub = self.state / 'tmp'
+        sub.mkdir()
+        private = {'ok': True, 'path': str(self.state), 'warnings': [], 'remediation': ''}
+        with (
+            mock.patch.object(cfg_mod, '_inspect_dir_acl', return_value=(private, [])) as inspect,
+            mock.patch.object(cfg_mod, '_inspect_state_files', return_value={'ok': True}) as files,
+            mock.patch.object(cfg_mod, 'single_instance_lock') as lock,
+        ):
+            self.assertEqual(cfg_mod.ensure_private_dir_acl(self.state), {**private, 'tightened': False})
+        self.assertEqual(inspect.call_args_list, [mock.call(d, check_read=True) for d in (self.state, sub)])
+        files.assert_called_once_with(self.state, tighten=False)
+        lock.assert_not_called()
+
+    def test_f02_acl_lock_failure_refuses_all_repairs(self):
+        lock_path = self.state / 'helper_compile.lock'
+        for error in (cfg_mod.BusBusy, OSError, ValueError):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(cfg_mod, '_inspect_dir_acl', return_value=({'ok': False}, [])),
+                mock.patch.object(cfg_mod, '_inspect_state_files', return_value={'ok': False}) as files,
+                mock.patch.object(cfg_mod, 'single_instance_lock') as lock,
+                mock.patch.object(cfg_mod, '_tighten_dir_acl') as tighten,
+                mock.patch.object(cfg_mod, 'purge_helper_cache_files') as purge,
+            ):
+                lock.return_value.__enter__.side_effect = error('unavailable')
+                result = cfg_mod.ensure_private_dir_acl(self.state)
+                self.assertFalse(result['ok'] or result['tightened'])
+                self.assertEqual((result['path'], result['remediation']), (str(self.state), ''))
+                self.assertIn(str(lock_path), result['warnings'][0])
+                lock.assert_called_once_with(lock_path, exclusive=True, retry_timeout=5.0)
+                files.assert_called_once_with(self.state, tighten=False)
+                tighten.assert_not_called()
+                purge.assert_not_called()
+
+    def test_f02_acl_repaired_while_waiting_keeps_new_cache(self):
+        cache = self.state / 'dock_uia_helper_example.exe'
+        with (
+            mock.patch.object(cfg_mod, '_inspect_path_dacl') as inspect,
+            mock.patch.object(cfg_mod, 'single_instance_lock') as lock,
+            mock.patch.object(cfg_mod, '_tighten_dir_acl') as tighten,
+        ):
+            inspect.return_value = (['unsafe'], {})
+
+            def repaired(*_):
+                inspect.return_value = ([], {})
+                cache.touch()
+
+            lock.return_value.__enter__.side_effect = repaired
+            result = cfg_mod.ensure_private_dir_acl(self.state)
+            self.assertTrue(result['ok'], result)
+            self.assertFalse(result['tightened'])
+            tighten.assert_not_called()
+            self.assertTrue(cache.is_file())
 
     def test_f02_acl_tightens_and_rechecks(self):
         real = cfg_mod.check_dir_acl(self.state)
@@ -251,11 +375,12 @@ class TestConfigSecurity(IsolatedBusTestCase):
         clean = subprocess.CompletedProcess([], 0, f'{self.state} SYSTEM:(OI)(CI)(F)\n')
         for recheck in (clean, unsafe):
             with self.subTest(recheck=recheck.stdout), mock.patch.object(
-                cfg_mod.subprocess, 'run', side_effect=[unsafe, subprocess.CompletedProcess([], 0), recheck],
+                cfg_mod.subprocess, 'run', side_effect=[unsafe, unsafe, subprocess.CompletedProcess([], 0), recheck],
             ) as run:
                 result = cfg_mod.ensure_private_dir_acl(self.state)
-            inspect, tighten, verify = [c.args[0] for c in run.call_args_list]
+            inspect, locked_inspect, tighten, verify = [c.args[0] for c in run.call_args_list]
             self.assertEqual(inspect, [str(Path(CMD).with_name('icacls.exe')), str(self.state)])
+            self.assertEqual(locked_inspect, inspect)
             self.assertEqual(verify, inspect)
             self.assertEqual(tighten[:5], [*inspect, '/inheritance:r', '/remove:g', 'Everyone'])
             self.assertIn('/grant:r', tighten)
@@ -264,20 +389,29 @@ class TestConfigSecurity(IsolatedBusTestCase):
 
     def test_acl_directory_pinned_during_check_and_update(self):
         moved = self.tmp / 'moved'
+        lock_path = self.state / 'helper_compile.lock'
         unsafe = subprocess.CompletedProcess([], 0, f'{self.state} Everyone:(M)')
         clean = subprocess.CompletedProcess([], 0, f'{self.state} SYSTEM:(F)')
 
+        def assert_locked(target):
+            self.assertEqual(target, self.state)
+            with self.assertRaises(cfg_mod.BusBusy), cfg_mod.single_instance_lock(lock_path, exclusive=False):
+                self.fail('Shared helper access during ACL repair')
+
         def tighten(directory, explicit, icacls):
+            assert_locked(directory)
             with self.assertRaises(PermissionError):
                 directory.rename(moved)
             return ''
 
         with (
-            mock.patch.object(subprocess, 'run', side_effect=[unsafe, clean]),
+            mock.patch.object(subprocess, 'run', side_effect=[unsafe, unsafe, clean]),
             mock.patch.object(cfg_mod, '_tighten_dir_acl', side_effect=tighten) as update,
+            mock.patch.object(cfg_mod, 'purge_helper_cache_files', side_effect=assert_locked) as purge,
         ):
             self.assertTrue(cfg_mod.ensure_private_dir_acl(self.state)['tightened'])
             update.assert_called_once()
+            purge.assert_called_once_with(self.state)
         self.state.rename(moved)
         moved.rename(self.state)
         self._mk_junction(self.state / 'tmp', self.proj_b)
@@ -564,6 +698,83 @@ class TestConfigSecurity(IsolatedBusTestCase):
         with self.assertRaises(ValueError):
             bw.db.update('caseid', **{'bad column': 'failed'})
 
+    def test_f25_reply_source_schema_and_legacy_upgrade(self):
+        with db_mod.BusDB(cfg_mod.DB_FILE) as db:
+            cols = {r['name']: r for r in db._conn.execute('PRAGMA table_info(dock_tasks)')}
+            source = cols['reply_source']
+            self.assertEqual((source['type'], source['notnull'], source['dflt_value']), ('TEXT', 1, "''"))
+            db.create_dock_task({'task_id': 'example', 'reply_source': 'uia'})
+            self.assertEqual(db.get_dock_task('example')['reply_source'], 'uia')
+            db._conn.execute('ALTER TABLE dock_tasks DROP COLUMN reply_source')
+            self.assertFalse(db._is_schema_ready_locked(db._conn))
+
+        with db_mod.BusDB(cfg_mod.DB_FILE) as db:
+            self.assertTrue(db._is_schema_ready_locked(db._conn))
+            self.assertEqual(db.get_dock_task('example')['reply_source'], '')
+            self.assertTrue(db.update_dock_task('example', reply_source='result_file'))
+            db._init_schema()
+            self.assertEqual(db.get_dock_task('example')['reply_source'], 'result_file')
+
+    def test_f25_commit_reply_and_session_turn_roll_back_together(self):
+        reply = dict(reply_text='answer', reply_source='uia', summary='done', finished_at=cfg_mod.utc_now())
+        with db_mod.BusDB(cfg_mod.DB_FILE) as db:
+            db.create_dock_session({'session_id': 'example', 'turns': 4})
+            db.create_dock_task({'task_id': 'active', 'session_id': 'example', 'model': 'original'})
+            db._conn.execute("""CREATE TRIGGER fail_turn BEFORE UPDATE OF turns ON dock_sessions
+                                BEGIN SELECT RAISE(ABORT, 'turn failed'); END""")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'turn failed'):
+                db.commit_dock_reply('active', **reply)
+            row = db.get_dock_task('active')
+            self.assertEqual((row['status'], row['reply_text'], row['reply_source']), ('running', '', ''))
+            self.assertEqual(db.get_dock_session('example')['turns'], 4)
+            db._conn.execute('DROP TRIGGER fail_turn')
+            # Also exercise a legacy schema on the already-open connection.
+            db._conn.execute('ALTER TABLE dock_tasks DROP COLUMN reply_source')
+            self.assertEqual(db.commit_dock_reply('active', **reply), (True, 5))
+            self.assertEqual(db.commit_dock_reply('active', **reply, reconcile=True), (False, None))
+            row = db.get_dock_task('active')
+            self.assertEqual({k: row[k] for k in reply}, reply)
+            self.assertEqual((row['status'], row['model'], row['mode']), ('completed', 'original', 'task'))
+            session = db.get_dock_session('example')
+            self.assertEqual((session['turns'], session['updated_at']), (5, reply['finished_at']))
+
+    def test_f25_commit_reply_reconciliation_rules(self):
+        reply = dict(reply_text='answer', reply_source='result_file', summary='done',
+                     finished_at=cfg_mod.utc_now(), model='new')
+        cases = (
+            ('queued', '', '', True, False),
+            ('needs_approval', '', '', False, True),
+            ('timed_out', '', 'finished', False, True),
+            ('cancelled', '', '', False, True),
+            ('cancelled', '', 'finished', False, False),
+            ('interrupted', 'owner_exited', '', False, True),
+            ('interrupted', 'stale_lease_expired', '', False, True),
+            ('interrupted', 'other', '', False, False),
+            ('failed', '', '', False, False),
+        )
+        with db_mod.BusDB(cfg_mod.DB_FILE) as db:
+            db.create_dock_session({'session_id': 'example'})
+            turns = 0
+            for i, (status, code, finished, normal, late) in enumerate(cases):
+                with self.subTest(status=status, code=code, finished=finished):
+                    task_id = f'task-{i}'
+                    db.create_dock_task({
+                        'task_id': task_id, 'session_id': 'example', 'status': status, 'finished_at': finished,
+                        'error_code': code, 'error_message': 'old error',
+                    })
+                    for reconcile, allowed in ((False, normal), (True, late)):
+                        saved = db.commit_dock_reply(task_id, **reply, reconcile=reconcile)
+                        if allowed:
+                            turns += 1
+                        self.assertEqual(saved, (allowed, turns if allowed else None))
+                    row = db.get_dock_task(task_id)
+                    if normal or late:
+                        self.assertEqual((row['error_code'], row['error_message'], row['model']), ('', '', 'new'))
+                        self.assertEqual(row['status'], 'completed')
+                    else:
+                        self.assertEqual((row['status'], row['reply_text']), (status, ''))
+                    self.assertEqual(db.get_dock_session('example')['turns'], turns)
+
     def test_f36_connection_reuse_rollback_and_close(self):
         bw = self._new_worker()
         row = self._ingest(bw, 'reuse', cmd='echo ok')
@@ -765,6 +976,44 @@ class TestConfigSecurity(IsolatedBusTestCase):
         self.assertTrue(resume['partial'])
         self.assertEqual(resume['next_cursor'], f'b:{log.stat().st_size}:5')
 
+    def test_f18_symlink_markers_do_not_bypass_first_sync_quarantine(self):
+        for project, marker in ((self.proj_a, 'state.json'), (self.proj_b, 'INSTRUCTIONS.md')):
+            with self.subTest(marker=marker), contextlib.ExitStack() as stack:
+                channel = project / cfg_mod.CHANNEL_SUBDIR
+                source = project / 'example.txt'
+                source.write_text('untouched', encoding='utf-8')
+                (channel / 'in').mkdir(parents=True)
+                request = channel / 'in' / 'preexisting.json'
+                request.touch()
+                for name in ('INSTRUCTIONS.md', 'state.json'):
+                    if name != marker:
+                        (channel / name).touch()
+                link = channel / marker
+                try:
+                    link.symlink_to(source)
+                except OSError as exc:
+                    if exc.winerror != 1314:
+                        raise
+                    # Model a file symlink on hosts without link creation privileges.
+                    link.touch()
+                    info = link.lstat()
+                    tagged = os.stat_result(info, {
+                        'st_file_attributes': info.st_file_attributes | stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                        'st_reparse_tag': stat.IO_REPARSE_TAG_SYMLINK,
+                    })
+                    lstat = Path.lstat
+                    stack.enter_context(mock.patch.object(Path, 'lstat', lambda p: tagged if p == link else lstat(p)))
+                self.assertTrue(link.is_file())
+                if marker == 'INSTRUCTIONS.md':
+                    with self.assertRaises(ValueError):
+                        shims_mod.sync_channel(channel)
+                else:
+                    shims_mod.sync_channel(channel)
+                self.assertFalse(request.exists())
+                self.assertEqual(cfg_mod.load_json(channel / 'out' / request.name)['error'],
+                                 'preexisting_request_quarantined')
+                self.assertEqual(source.read_text(encoding='utf-8'), 'untouched')
+
     def test_sync_channel_only_creates_file_queue_and_instructions(self):
         for local, channel in [(False, self.bus), (True, self.proj_a / '.gemini-bus')]:
             with self.subTest(local=local):
@@ -880,6 +1129,23 @@ class TestConfigSecurity(IsolatedBusTestCase):
         with contextlib.ExitStack() as stack:
             self.assertFalse(cfg_mod.pin_dir_handles([real, link], stack))
             real.rmdir()  # A partial acquisition must already have rolled back.
+
+    def test_f20_mixed_case_project_channel_and_handoff_cleanup(self):
+        channel = self.proj_a / '.Gemini-Bus'
+        handoff = channel / 'dock' / 'example'
+        handoff.mkdir(parents=True)
+        result = handoff / 'result.md'
+        result.touch()
+        self.assertTrue(shims_mod._is_project_channel(channel))
+        with db_mod.BusDB(cfg_mod.DB_FILE) as db:
+            db.create_dock_task({
+                'task_id': handoff.name, 'status': 'completed', 'result_path': str(result),
+                'created_at': '2000-01-01T00:00:00+00:00',
+            })
+            pruned = db.prune(1, 0)
+        self.assertEqual(pruned['dock_handoff_dirs'], [str(handoff)])
+        self.assertEqual(cfg_mod.cleanup_pruned_files(pruned), 1)
+        self.assertFalse(handoff.exists())
 
     def test_prune_handoffs_refuses_junctions(self):
         victim = self.tmp / 'victim'
@@ -1228,6 +1494,47 @@ class TestConfigSecurity(IsolatedBusTestCase):
                 with cfg_mod.single_instance_lock(lock, exclusive=False, retry_timeout=0.0, create_if_missing=True):
                     pass
 
+    def test_f22_signaled_process_with_exit_code_259_is_dead(self):
+        kernel = mock.Mock()
+        kernel.OpenProcess.return_value = 42
+        kernel.WaitForSingleObject.return_value = 0  # WAIT_OBJECT_0
+
+        def exited(handle, code):
+            code._obj.value = 259
+            return True
+
+        kernel.GetExitCodeProcess.side_effect = exited
+        with mock.patch.object(cfg_mod, '_win_dll', return_value=kernel):
+            self.assertIsNone(cfg_mod._process_token_win32(123))
+        kernel.OpenProcess.assert_called_once_with(0x00101000, False, 123)
+        kernel.WaitForSingleObject.assert_called_once_with(42, 0)
+        kernel.GetExitCodeProcess.assert_not_called()
+        kernel.GetProcessTimes.assert_not_called()
+        kernel.CloseHandle.assert_called_once_with(42)
+
+    def test_f22_process_token_falls_back_to_query_on_access_denied(self):
+        for exit_code, expected in ((259, 'filetime:0000000000000000'), (0, None)):
+            kernel = mock.Mock()
+            kernel.OpenProcess.side_effect = [0, 42]
+
+            def query(handle, code):
+                code._obj.value = exit_code
+                return True
+
+            kernel.GetExitCodeProcess.side_effect = query
+            with (
+                self.subTest(exit_code=exit_code),
+                mock.patch.object(cfg_mod, '_win_dll', return_value=kernel),
+                mock.patch.object(ctypes, 'get_last_error', return_value=5),
+            ):
+                self.assertEqual(cfg_mod._process_token_win32(123), expected)
+            self.assertEqual(kernel.OpenProcess.call_args_list, [
+                mock.call(0x00101000, False, 123), mock.call(0x1000, False, 123),
+            ])
+            kernel.WaitForSingleObject.assert_not_called()
+            kernel.GetExitCodeProcess.assert_called_once()
+            kernel.CloseHandle.assert_called_once_with(42)
+
     def test_f49_registry_path_win32_identity_and_process_token_access_denied(self):
         # 1. read_registry_path (unmocked real function, mocking winreg)
         class FakeKey:
@@ -1357,6 +1664,40 @@ class TestConfigSecurity(IsolatedBusTestCase):
             cfg_mod.save_config(cfg)
             self.assertEqual(pinned.call_count, 2)
             self.assertEqual(pinned.call_args.kwargs['pin_dirs'], (self.state,))
+
+    def test_f19_save_config_holds_reentrant_lock_during_publish(self):
+        lock = cfg_mod.single_instance_lock
+        write = cfg_mod.atomic_write_pinned
+
+        def publish(*args, **kwargs):
+            with self.assertRaises(cfg_mod.BusBusy), lock(cfg_mod.CONFIG_LOCK_FILE, exclusive=False):
+                self.fail('Config published outside the exclusive lock')
+            write(*args, **kwargs)
+
+        with (
+            mock.patch.object(cfg_mod, 'single_instance_lock', wraps=lock) as acquire,
+            mock.patch.object(cfg_mod, 'config_lock', wraps=cfg_mod.config_lock) as config_lock,
+            mock.patch.object(cfg_mod, 'atomic_write_pinned', side_effect=publish),
+        ):
+            cfg_mod.save_config({'max_workers': 3})
+            self.assertEqual(cfg_mod.load_config()['max_workers'], 3)
+            self.assertEqual(acquire.call_count, 1)
+            with cfg_mod.config_lock():
+                cfg_mod.save_config({'max_workers': 4})
+            self.assertEqual(cfg_mod.load_config()['max_workers'], 4)
+            self.assertEqual(config_lock.call_count, 3)
+            self.assertEqual(acquire.call_count, 2)
+
+    def test_f19_config_first_write_reads_concurrent_winner(self):
+        write = cfg_mod.atomic_write_pinned
+
+        def race(path, value, **kwargs):
+            write(path, {'max_workers': 4}, replace=False)
+            write(path, value, **kwargs)
+
+        with mock.patch.object(cfg_mod, 'atomic_write_pinned', side_effect=race):
+            self.assertEqual(cfg_mod.load_config()['max_workers'], 4)
+        self.assertEqual(cfg_mod.load_json(cfg_mod.CONFIG_FILE), {'max_workers': 4})
 
     def test_missing_config_creation_errors_fail_closed_but_read_only_never_creates(self):
         for operation, error in (('config_lock', cfg_mod.BusBusy), ('atomic_write_pinned', PermissionError)):
