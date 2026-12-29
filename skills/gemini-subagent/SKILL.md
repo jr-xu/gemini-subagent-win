@@ -35,9 +35,20 @@ immediately, and tracks `<cwd>\.gemini-bus\dock\<task_id>\result.md` on disk
      independent test authoring within explicitly assigned files.
    - **Main agent (orchestrator) owns**: requirements alignment, multi-wave DAG
      decomposition (`dag-flow`), `git worktree` / snapshot isolation,
-     independent diff & finding verification, branch merging, and host-wide
-     verification gates — never delegate these orchestration or sign-off
-     duties to `gemini-subagent`.
+     final sign-off on P0/P1 & disputed findings, independent diff verification
+     for code edits, branch merging, and host-wide verification gates — never
+     delegate orchestration, code-change acceptance, or final sign-off to
+     `gemini-subagent`.
+   - **Tiered verification for large read-only reviews**: for broad multi-track
+     read-only reviews, you may delegate Tier-1 adversarial cross-verification
+     of each primary report to an independent `gemini-subagent` (`new_chat:
+     true`) with 3 hard rules — (a) check `tests/` for explicit contract
+     assertions before accepting a bug, (b) verify every sub-claim
+     independently, and (c) re-read source directly without trusting primary
+     line numbers/function names/counts — then have the main agent spot-check
+     only the filtered P0/P1 and disputed findings locally (running any quick
+     repro command directly). For code-modifying tasks, always perform full
+     local `git diff` review and host test verification.
    - **Routing alongside code-only executors** (e.g., `codex-handoff`): route
      read-only reviews, audits, research, design discussions, and long
      multi-turn tasks to `gemini-subagent` (and skip delegation for trivial
@@ -97,6 +108,13 @@ immediately, and tracks `<cwd>\.gemini-bus\dock\<task_id>\result.md` on disk
      project files and do not queue commands via .gemini-bus/in/; use native
      view_file/search only and write your final report only to <result_path>."`)
      so Gemini skips the command queue cleanly without needing extra MCP flags.
+   - **Balance parallel tracks & timeouts**: Partition review tracks by **file
+     count and navigation hops** (not line count alone), keep primary review
+     prompts focused on production code with targeted test spot-checks, and use
+     `timeout: 900` for heavy 10+ file tracks so long tails do not time out
+     mid-write. When self-reviewing a live repo hosting `gemini-subagent`,
+     mirror `HEAD` into a mounted read-only snapshot (preserving `.gemini-bus/`)
+     and run `gemini-bus.cmd detach <snapshot>` when done.
    - **Decouple parallel command self-checks**: When sibling write/build tasks
      share a worktree, assign distinct `.gemini-bus/in/` ID prefixes per task
      (e.g. `p0ui_`, `p0core_`), keep self-checks side-effect-free on owned files,
@@ -133,16 +151,24 @@ immediately, and tracks `<cwd>\.gemini-bus\dock\<task_id>\result.md` on disk
    - Keep lightweight MCP dispatch (`wait: false`, ~5s each) and completion
      waiting (`schedule` + direct disk `result.md` / `gemini_task_status`) in
      the main conversation; reserve `/run-workflow` parallel fan-out for heavy
-     multi-agent phases (such as independent codebase verification or synthesis)
-     instead of spawning repeated cold-start polling agents every 60–90s.
-   - When polling inside a workflow script, rely on zero-token Python checks on
-     `result.md` and call `gemini_task_status` only once after tracks land (or
-     after a long stall threshold), reusing a single lightweight inspector agent
-     rather than creating a fresh agent per poll tick.
-   - Keep dispatcher agents single-shot: submit once, inspect status once, and
-     return raw metadata — **never** let workflow dispatchers autonomously spawn
-     duplicate `new_chat: true` retries, blast remaining tracks after a
-     `dock_busy` failure, or broadcast concurrent `gemini_cancel_task` storms.
+     multi-agent phases (such as concurrent verification or synthesis) instead
+     of spawning repeated cold-start polling agents every 60–90s.
+   - When orchestrating inside a workflow script: reuse **one** lightweight
+     dispatcher agent for sequential `wait: false` submissions and **one**
+     reused status-inspector agent rather than creating a fresh agent per track
+     or poll tick; wait via zero-token Python checks on `result.md` and call
+     `gemini_task_status` only after tracks land on disk (or after a long stall
+     threshold such as 480–540s).
+   - Stream per-track handoff into downstream verification immediately as each
+     track lands (`asyncio.create_task`) rather than blocking behind a
+     full-wave barrier on the slowest track; emit a compact verified
+     `digest.json` (<15 KB) alongside raw outputs so the main agent reads
+     results in one turn without truncation.
+   - Keep dispatcher agents single-shot per track: submit once, inspect status
+     once, and return raw metadata — **never** let workflow dispatchers
+     autonomously spawn duplicate `new_chat: true` retries, blast remaining
+     tracks after a `dock_busy` failure, or broadcast concurrent
+     `gemini_cancel_task` storms.
    - Gate downstream verification/aggregation phases on verified non-empty
      `reply_text` / `result.md` so failed tracks never burn downstream tokens.
 
@@ -195,9 +221,10 @@ and expected output format for `<result_path>`.
   Returns quickly (~5s) with `status: "running"`, `task_id`, `session_id`,
   `conversation_url`, and `result_path`. Wait via `schedule` (e.g. 60–90s) and
   poll `gemini_task_status(task_id)` until terminal (`completed`, `failed`,
-  `timed_out`, `needs_approval`, `cancelled`). Note: keep the MCP server running
-  while background watchers are active; even across restarts,
-  `gemini_task_status` reconciles completed `result.md` files on disk.
+  `timed_out`, `needs_approval`, `needs_login`, `cancelled`, `interrupted`).
+  Note: keep the MCP server running while background watchers are active; even
+  across restarts or late timeout writes, `gemini_task_status` reconciles valid
+  `result.md` files on disk.
 
 - **Short single task (< 2 min)**:
   ```json
@@ -224,8 +251,9 @@ and expected output format for `<result_path>`.
     <-> `conversation_id` / `conversation_url` mappings in SQLite.
   - `gemini_task_status` (`task_id`): fetch status, `stop_confirmed`, summary,
     `reply_source`, and `reply_text`; **automatically reconciles valid
-    `result.md` on disk** for `queued`, `running`, `needs_approval`, or
-    unconfirmed `cancelled` tasks and releases `session_busy`.
+    `result.md` on disk** for `queued`, `running`, `needs_approval`,
+    `timed_out`, unconfirmed `cancelled`, and reaped `interrupted`
+    (`owner_exited` / `stale_lease_expired`) tasks and releases `session_busy`.
   - `gemini_cancel_task` (optional `task_id`): cancel a specific task by
     `task_id` without disturbing siblings (or omit `task_id` to stop all active
     tasks in this server).
@@ -235,17 +263,19 @@ and expected output format for `<result_path>`.
 1. **Recovery SOP for MCP client RPC timeout (`timed out` / `context deadline exceeded`)**:
    - **NEVER** blindly launch duplicate `new_chat: true` retries or broadcast
      parallel `gemini_cancel_task` calls across tracks.
-   - Call `gemini_list_sessions(cwd=...)` to locate `task_id`, then call
-     `gemini_task_status(task_id)`.
+   - Call `gemini_list_sessions(cwd=...)` to locate `last_task_id`, then call
+     `gemini_task_status(task_id=last_task_id)`.
    - `gemini_task_status` automatically reconciles `result.md` if Gemini already
-     finished. If it reports `status: "cancelled"` with `stop_confirmed: false`
+     finished (including after `timed_out` or restart-reaped `interrupted`). If
+     it reports `status: "cancelled"` with `stop_confirmed: false`
      (`finished_at: ""`), Gemini Desktop is likely still working in the
      background — wait via `schedule` and re-poll `gemini_task_status(task_id)`
      before deciding to cancel serially.
 2. **Inspect response fields & handle error codes**:
-   Check `ok`, `status`, `stop_confirmed`, `model`, `session_id`,
-   `conversation_id`, `conversation_url`, `reply_source` (`result_file` or
-   `uia`), and `reply_text`:
+   Check `ok`, `status`, `model`, `session_id`, `conversation_id`,
+   `conversation_url`, `reply_source` (`result_file` or `uia`), and
+   `reply_text` (plus `stop_confirmed` on `gemini_task_status` /
+   `gemini_cancel_task` responses):
    - `needs_login`: stop and ask the user to sign in to Gemini Desktop.
    - `needs_approval`: ask the user to open `conversation_url` and click `允许`
      once for `<cwd>`; never auto-approve. After approval, Gemini resumes the
@@ -264,13 +294,19 @@ and expected output format for `<result_path>`.
      If `iconic` is `true` or controls are suspended (`edits: 0`), ask the user
      to restore the minimized window; if stuck on a non-composer page without
      `has_new_chat`, ask the user to switch to `/app`.
-   - `timed_out`: server stopped active generation automatically; check
-     `gemini_task_status(task_id)` (in case `result.md` landed) or retry with a
-     narrower prompt / `wait: false` + higher `timeout`.
-   - `stop_lock_timeout` / `cancel_unconfirmed` (`stop_confirmed: false`):
-     window lock contention prevented confirming stop; avoid parallel cancel
-     storms — check `gemini_task_status(task_id)` or retry `gemini_cancel_task`
-     serially once.
+   - `timed_out`: server stopped active generation automatically; call
+     `gemini_task_status(task_id)` (which reconciles a valid `result.md` if it
+     landed right at/after the deadline) or retry with a narrower prompt /
+     `wait: false` + higher `timeout`.
+   - `interrupted` (`error_code`: `owner_exited` / `stale_lease_expired`): the
+     owning MCP/CLI process exited or its lease expired; call
+     `gemini_task_status(task_id)` to auto-reconcile `result.md` if Gemini
+     finished writing on disk, otherwise inspect `conversation_url` or retry.
+   - `status: "cancel_unconfirmed"` (`stop_confirmed: false`, `error_code`:
+     `stop_unconfirmed` / `stop_lock_timeout`): window lock contention or UIA
+     stop failure prevented confirming stop; avoid parallel cancel storms —
+     check `gemini_task_status(task_id)` or retry `gemini_cancel_task` serially
+     once.
    - `conversation_not_found` / `conversation_switch_mismatch`: sidebar failed
      to locate or match the target conversation; verify the Gemini Desktop
      window is not minimized/suspended, then retry or start a fresh session

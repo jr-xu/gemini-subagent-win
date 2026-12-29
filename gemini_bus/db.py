@@ -1,10 +1,9 @@
 """SQLite WAL task, dock session & workspace quarantine database for gemini-subagent-win."""
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 import datetime as dt
 import json
-import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -12,7 +11,7 @@ import threading
 
 from .config import (
     CHANNEL_SUBDIR, _is_pid_alive_win32, _strip_extended_prefix,
-    assert_real_dir_ancestors, ensure_real_dir, is_name_surrogate_reparse,
+    ensure_real_dir, is_name_surrogate_reparse, pin_dir_handles,
     utc_now, workspaces_conflict,
 )
 
@@ -92,7 +91,7 @@ def _norm_workspace_key(raw: str) -> str:
 
 class BusDB:
     def __init__(self, path: Path, *, read_only: bool = False, defer_open: bool = False):
-        self.path = Path(path)
+        self.path = Path(_strip_extended_prefix(path))
         self.lock = threading.RLock()
         self.read_only = bool(read_only)
         self._schema_ready = False
@@ -102,22 +101,23 @@ class BusDB:
                 self._ensure_conn()
 
     def _connect(self) -> sqlite3.Connection:
-        if self.read_only:
-            assert_real_dir_ancestors(self.path.parent)
-            if not os.path.lexists(self.path):
-                raise FileNotFoundError(str(self.path))
-            st = self.path.lstat()
-            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
-                raise ValueError(f'数据库必须为普通文件: {self.path}')
-            uri = Path(os.path.abspath(self.path)).as_uri() + '?mode=ro'
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, check_same_thread=False)
-        else:
+        if not self.read_only:
             ensure_real_dir(self.path.parent)
-            if os.path.lexists(self.path):
-                st = self.path.lstat()
+        with ExitStack() as pins:
+            if not pin_dir_handles((self.path.parent,), pins):
+                raise ValueError(f'数据库目录或祖先不能是符号链接、联接点或非目录: {self.path.parent}')
+            for suffix in ('', '-wal', '-shm', '-journal'):
+                path = Path(f'{self.path}{suffix}')
+                try:
+                    st = path.lstat()
+                except FileNotFoundError:
+                    if self.read_only and not suffix:
+                        raise
+                    continue
                 if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
-                    raise ValueError(f'数据库必须为普通文件: {self.path}')
-            conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
+                    raise ValueError(f'数据库必须为普通文件: {path}')
+            source = self.path.absolute().as_uri() + '?mode=ro' if self.read_only else str(self.path)
+            conn = sqlite3.connect(source, uri=self.read_only, timeout=5.0, isolation_level=None, check_same_thread=False)
         try:
             conn.row_factory = sqlite3.Row
             conn.create_function('PY_CASEFOLD', 1, lambda s: '' if s is None else str(s).casefold())
@@ -136,10 +136,6 @@ class BusDB:
             except sqlite3.Error:
                 self.close()
         if self._conn is None:
-            if self.read_only:
-                assert_real_dir_ancestors(self.path.parent)
-            else:
-                ensure_real_dir(self.path.parent)
             self._conn = self._connect()
             if not self.read_only and not self._schema_ready:
                 try:

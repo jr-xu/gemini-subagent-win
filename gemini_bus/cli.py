@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -626,7 +627,7 @@ def cmd_refresh_env(args) -> int:
 
 def _primary_gemini_running() -> bool:
     """Match the driver's primary process selection without loading its UI helper."""
-    # Keep doctor independent of the UIA helper compiler.
+    # Keep in sync with SelectPrimaryProcs / TryExtractUserDataDir in dock_uia_win32.cs.
     pwsh = system_powershell_exe()
     if not pwsh:
         return False
@@ -1223,6 +1224,10 @@ def _emit_dock_error(as_json: bool, error_code: str, prefix: str, exc: Exception
     return 1
 
 
+class _DockTerminated(BaseException):
+    pass
+
+
 def cmd_dock(args) -> int:
     action = args.dock_action
     as_json = bool(getattr(args, 'json', False))
@@ -1231,19 +1236,36 @@ def cmd_dock(args) -> int:
             args.prompt = _resolve_dock_prompt(args)
         except ValueError as exc:
             return _emit_dock_error(as_json, 'invalid_dock_options', 'Dock 参数无效', exc)
+
+    def terminate(signum, frame):
+        raise _DockTerminated(signum)
+
+    previous = {}
     try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ('SIGTERM', 'SIGBREAK'):
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    previous[sig] = signal.signal(sig, terminate)
         svc = _build_dock_service(args)
         try:
             return _run_dock_action(svc, args, action, as_json)
         finally:
+            with suppress(Exception):
+                svc.emergency_uncloak()
             with suppress(sqlite3.Error):
                 svc.db.close()
+    except _DockTerminated:
+        return 130
     except sqlite3.Error as exc:
         return _emit_dock_error(as_json, 'db_error', 'SQLite 错误', exc)
     except OSError as exc:
         return _emit_dock_error(as_json, 'io_error', 'Dock IO 错误', exc)
     except Exception as exc:
         return _emit_dock_error(as_json, 'dock_error', 'Dock 执行失败', exc)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def _dock_window_unavailable(res: dict) -> bool:

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -359,8 +360,8 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             '@echo off\n>>calls.txt echo %*\n'
             'if defined GEMINI_BUS_ATTACH_DIR >>calls.txt echo "%GEMINI_BUS_ATTACH_DIR%"\nexit /b 0\n'
         )
-        install_en = self.tmp / 'one click en'
-        install_dis = self.tmp / 'one click dis'
+        install_en = self.tmp / 'one click ^ %OS% en'
+        install_dis = self.tmp / 'one click ^ %OS% dis'
         for install, script in ((install_en, '一键启用.cmd'), (install_dis, '一键停用.cmd')):
             install.mkdir()
             shutil.copyfile(REPO_ROOT / script, install / script)
@@ -443,11 +444,11 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                 self.assertIn('if "%~1"=="" goto :enable', loop)
                 self.assertIn('set "TARGET=%~f1"', loop)
                 self.assertIn('set "GEMINI_BUS_ATTACH_DIR=%TARGET%"', loop)
-                self.assertLess(loop.index('call "%SCRIPT_DIR%gemini-bus.cmd" attach --from-env'), loop.index('shift /1'))
+                self.assertLess(loop.index(r'call .\gemini-bus.cmd attach --from-env'), loop.index('shift /1'))
                 self.assertIn('shift /1\r\ngoto :attach_loop', loop)
             else:
-                self.assertIn('call "%~dp0gemini-bus.cmd" stop', text)
-                self.assertIn('call "%~dp0gemini-bus.cmd" uninstall-startup', text)
+                self.assertIn(r'call .\gemini-bus.cmd stop', text)
+                self.assertIn(r'call .\gemini-bus.cmd uninstall-startup', text)
 
         projects = [self.tmp / '中文 & (A)!^项目', self.tmp / '另一个 (B) ^!&']
         for project in projects:
@@ -489,16 +490,63 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             self.assertEqual(rc, 0)
             self.assertIn('gemini-bus.cmd start', out)
 
+    def test_dock_termination_unwinds_and_restores_handlers(self):
+        signals = [signal.SIGTERM]
+        if hasattr(signal, 'SIGBREAK'):
+            signals.append(signal.SIGBREAK)
+        previous = {sig: signal.getsignal(sig) for sig in signals}
+        for sig, handler in previous.items():
+            self.addCleanup(signal.signal, sig, handler)
+
+        def interrupt(svc, *_):
+            try:
+                signal.getsignal(sig)(sig, None)
+            except Exception:
+                return 0  # Ordinary action errors must not swallow termination.
+            finally:
+                svc.unwound()
+
+        for sig in signals:
+            svc = mock.Mock()
+            svc.emergency_uncloak.side_effect = RuntimeError('cleanup failed')
+            with (
+                self.subTest(sig=sig),
+                mock.patch.object(cli, '_build_dock_service', return_value=svc),
+                mock.patch.object(cli, '_run_dock_action', side_effect=interrupt),
+            ):
+                self.assertEqual(cli.cmd_dock(mock.Mock(dock_action='status')), 130)
+                self.assertEqual(svc.mock_calls, [
+                    mock.call.unwound(), mock.call.emergency_uncloak(), mock.call.db.close(),
+                ])
+                for key, handler in previous.items():
+                    self.assertIs(signal.getsignal(key), handler)
+
+    def test_dock_off_main_thread_skips_signal_registration(self):
+        with (
+            mock.patch.object(cli, '_build_dock_service'),
+            mock.patch.object(cli, '_run_dock_action', return_value=0),
+            mock.patch.object(signal, 'signal') as register,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            self.assertEqual(pool.submit(cli.cmd_dock, mock.Mock(dock_action='status')).result(), 0)
+            register.assert_not_called()
+
     def test_f56_primary_gemini_process_trees(self):
         primary = Path(os.environ['APPDATA']) / 'Gemini'
 
         def proc(pid, parent=0, args=''):
             return {'ProcessId': pid, 'ParentProcessId': parent, 'CommandLine': f'Gemini.exe {args}'}
 
+        # Process-tree parity cases for dock_uia_win32.cs SelectPrimaryProcs.
+        browser = proc(10)
+        renderer = proc(11, 10, '--type=renderer')
+        empty = dict(proc(12), CommandLine='')
         isolated = [proc(1, args=r'--user-data-dir=E:\isolated'), proc(2, 1, '--type=renderer'), proc(3, 2)]
         explicit = proc(4, 3, f'--user-data-dir="{primary}"')
         for rc, stdout, expected in [
-            (0, json.dumps([proc(5)]), True),
+            (0, json.dumps([browser, renderer]), True),
+            (0, json.dumps([renderer]), False),
+            (0, json.dumps([empty]), False),
             (0, json.dumps(proc(5)), True),
             (0, json.dumps(isolated), False),
             (0, json.dumps([*isolated, explicit]), True),
