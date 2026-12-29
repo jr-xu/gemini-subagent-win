@@ -104,8 +104,10 @@ def _win_dll(name: str) -> ctypes.WinDLL:
             dll.GetTokenInformation.restype = wintypes.BOOL
             dll.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR))
             dll.ConvertSidToStringSidW.restype = wintypes.BOOL
-            dll.ConvertStringSidToSidW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p))
-            dll.ConvertStringSidToSidW.restype = wintypes.BOOL
+            dll.GetAclInformation.argtypes = (ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int)
+            dll.GetAclInformation.restype = wintypes.BOOL
+            dll.GetAce.argtypes = (ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p))
+            dll.GetAce.restype = wintypes.BOOL
             dll.LookupAccountSidW.argtypes = (
                 wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR, wintypes.PDWORD,
                 wintypes.LPWSTR, wintypes.PDWORD, wintypes.PDWORD,
@@ -1573,29 +1575,30 @@ _ADMIN_SID = 'S-1-5-32-544'
 _TRUSTED_INSTALLER_SID = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 
 
-def _localized_privileged_names(*, check_read: bool = False) -> set[str]:
-    if os.name != 'nt':
-        return set()
-    advapi = _win_dll('advapi32')
-    kernel = _win_dll('kernel32')
-    names = set()
-    sids = ['S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-3-4']
-    if not check_read:
-        sids.append(_TRUSTED_INSTALLER_SID)
-    for sid in sids:
-        ptr = ctypes.c_void_p()
-        if not advapi.ConvertStringSidToSidW(sid, ctypes.byref(ptr)):
-            continue
-        try:
-            name, domain = ctypes.create_unicode_buffer(512), ctypes.create_unicode_buffer(512)
-            n, d, use = wintypes.DWORD(len(name)), wintypes.DWORD(len(domain)), wintypes.DWORD()
-            if advapi.LookupAccountSidW(None, ptr, name, ctypes.byref(n), domain, ctypes.byref(d), ctypes.byref(use)):
-                names.add(name.value.casefold())
-                if domain.value:
-                    names.add(f'{domain.value}\\{name.value}'.casefold())
-        finally:
-            kernel.LocalFree(ptr)
-    return names
+_ACL_WRITE_MASK = (
+    0x02 | 0x04 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 |
+    0x01000000 | 0x02000000 | 0x10000000 | 0x40000000
+)
+_ACL_READ_MASK = 0x01 | 0x08 | 0x20 | 0x80 | 0x20000 | 0x80000000 | 0x20000000
+_acl_context = threading.local()
+
+
+class _ACL_SIZE_INFORMATION(ctypes.Structure):
+    _fields_ = [('AceCount', wintypes.DWORD), ('AclBytesInUse', wintypes.DWORD), ('AclBytesFree', wintypes.DWORD)]
+
+
+class _ACE_HEADER(ctypes.Structure):
+    _fields_ = [('AceType', ctypes.c_ubyte), ('AceFlags', ctypes.c_ubyte), ('AceSize', wintypes.WORD)]
+
+
+def _lookup_sid_principal(ptr: ctypes.c_void_p, sid: str) -> str:
+    name, domain = ctypes.create_unicode_buffer(512), ctypes.create_unicode_buffer(512)
+    n, d, use = wintypes.DWORD(len(name)), wintypes.DWORD(len(domain)), wintypes.DWORD()
+    if _win_dll('advapi32').LookupAccountSidW(
+        None, ptr, name, ctypes.byref(n), domain, ctypes.byref(d), ctypes.byref(use),
+    ) and name.value:
+        return f'{domain.value}\\{name.value}' if domain.value else name.value
+    return sid
 
 
 def _normalized_dir(path: Path) -> Path:
@@ -1640,81 +1643,81 @@ def _build_acl_remediation(target: Path, explicit: Iterable[str] = (), *, is_fil
     return hint
 
 
-def _privileged_acl_names(*, check_read: bool) -> set[str]:
-    sam, sid = _win32_user_identity()
-    username = sam.rsplit('\\', 1)[-1] if sam else os.environ.get('USERNAME') or getpass.getuser()
-    privileged = {
-        'system', 'nt authority\\system', 's-1-5-18', 'administrators', 'builtin\\administrators',
-        's-1-5-32-544', 'creator owner', 's-1-3-0', 'owner rights', 'nt authority\\owner rights', 's-1-3-4',
-        username.casefold(), sam.casefold(), sid.casefold(),
-    }
-    if not check_read:
-        privileged.update(('nt service\\trustedinstaller', _TRUSTED_INSTALLER_SID.casefold()))
-    privileged.update(_localized_privileged_names(check_read=check_read))
-    if not sam:
-        for var in ('USERDOMAIN', 'COMPUTERNAME'):
-            if domain := os.environ.get(var):
-                privileged.add(f'{domain}\\{username}'.casefold())
-    return privileged
+def _read_dacl_aces_win32(p_dacl: ctypes.c_void_p):
+    advapi = _win_dll('advapi32')
+    info = _ACL_SIZE_INFORMATION()
+    if not advapi.GetAclInformation(p_dacl, ctypes.byref(info), ctypes.sizeof(info), 2):  # AclSizeInformation
+        raise OSError(f'GetAclInformation 失败 (error={ctypes.get_last_error()})')
+    for index in range(info.AceCount):
+        p_ace = ctypes.c_void_p()
+        if not advapi.GetAce(p_dacl, index, ctypes.byref(p_ace)) or not p_ace.value:
+            raise OSError(f'GetAce({index}) 失败 (error={ctypes.get_last_error()})')
+        yield _ACE_HEADER.from_address(p_ace.value), p_ace.value
 
 
 def _inspect_path_dacl(target: Path, *, check_read: bool) -> tuple[list[str], dict[str, str]]:
-    """Run icacls.exe on a verified directory or file and report unauthorized ACEs."""
+    """Decide trust by SID. Account names are only for diagnostics and repair."""
     warnings: list[str] = []
     explicit: dict[str, str] = {}
+    trusted = {_SYSTEM_SID, _ADMIN_SID, 'S-1-3-0', 'S-1-3-4'}
+    if current := _win32_user_identity()[1]:
+        trusted.add(current.upper())
+    if not check_read:
+        trusted.add(_TRUSTED_INSTALLER_SID)
+    ancestor = getattr(_acl_context, 'ancestor', False)
+    write_mask = _ACL_WRITE_MASK
+    if ancestor and target == Path(target.anchor):
+        write_mask &= ~0x04  # FILE_ADD_SUBDIRECTORY at the drive root allows creating siblings.
+    checked = write_mask | (_ACL_READ_MASK if check_read else 0)
+    advapi = _win_dll('advapi32')
+    kernel = _win_dll('kernel32')
+    p_dacl, p_sd = ctypes.c_void_p(), ctypes.c_void_p()
     try:
-        icacls = _system32_exe('icacls.exe')
-        if not icacls:
-            warnings.append(f'{target}: 未找到系统 icacls.exe，无法验证 ACL 权限')
-            return warnings, explicit
-        res = subprocess.run(
-            [str(icacls), str(target)], stdin=subprocess.DEVNULL, capture_output=True,
-            timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        warnings.append(f'{target}: icacls 检查失败: {exc}')
-        return warnings, explicit
-    if res.returncode != 0:
-        warnings.append(f'{target}: icacls 返回非零退出码 {res.returncode}')
-        return warnings, explicit
-
-    privileged = _privileged_acl_names(check_read=check_read)
-    write_rights = {'F', 'M', 'W', 'WD', 'AD', 'GW', 'GA', 'D', 'DE', 'DC', 'WO', 'WDAC'}
-    read_rights = {'R', 'RX', 'RD', 'GR'}
-    rights = write_rights | read_rights if check_read else write_rights
-    parsed_aces = 0
-    first = True
-    for line in _decode_icacls(res.stdout or b'').splitlines():
-        ace_text = line.strip()
-        if not ace_text:
-            continue
-        if first:
-            first = False
-            for prefix in (str(target), str(target).rstrip('\\/')):
-                rest = ace_text[len(prefix):]
-                if ace_text[:len(prefix)].casefold() == prefix.casefold() and rest[:1].isspace():
-                    ace_text = rest.strip()
-                    break
-        match = re.fullmatch(r'([^:]+):\s*((?:\([^()]*\)\s*)+)', ace_text)
-        if not match:
-            continue
-        parsed_aces += 1
-        tokens = {
-            token.strip().upper()
-            for group in re.findall(r'\(([^()]*)\)', match[2])
-            for token in group.split(',')
-        }
-        if tokens & {'DENY', 'N'} or not tokens & rights:
-            continue
-        principal = match[1].strip()
-        key = principal.casefold()
-        if key not in privileged:
-            access = '写' if tokens & write_rights else '读'
-            warnings.append(f'{target}: 检测到未授权{access}权限条目: {ace_text}')
-            if 'I' not in tokens:
-                explicit.setdefault(key, principal)
-    if not parsed_aces:
-        warnings.append(f'{target}: icacls 输出未解析到任何有效 ACL 条目')
+        err = advapi.GetNamedSecurityInfoW(str(target), 1, 0x4, None, None, ctypes.byref(p_dacl), None, ctypes.byref(p_sd))
+        if err:
+            raise OSError(f'GetNamedSecurityInfoW 失败 (error={err})')
+        if not p_dacl.value:
+            raise OSError('NULL DACL 允许所有人完全访问')
+        for header, address in _read_dacl_aces_win32(p_dacl):
+            if ancestor and header.AceFlags & 0x08:  # INHERIT_ONLY_ACE
+                continue
+            # Deny, audit, alarm and system policy ACEs cannot grant file access.
+            if header.AceType in (1, 2, 3, 6, 7, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21):
+                continue
+            if header.AceType != 0:
+                warnings.append(f'{target}: 不支持的 ACE 类型 {header.AceType}，无法验证权限')
+                continue
+            # Eight bytes precede the SID, which has an 8-byte header and a DWORD per subauthority.
+            if header.AceSize < 16 or header.AceSize < 16 + 4 * ctypes.c_ubyte.from_address(address + 9).value:
+                warnings.append(f'{target}: 无效的允许 ACE 长度')
+                continue
+            mask = wintypes.DWORD.from_address(address + 4).value
+            if not mask & checked:
+                continue
+            ptr = ctypes.c_void_p(address + 8)
+            text = wintypes.LPWSTR()
+            if not advapi.ConvertSidToStringSidW(ptr, ctypes.byref(text)):
+                warnings.append(f'{target}: ConvertSidToStringSidW 失败 (error={ctypes.get_last_error()})')
+                continue
+            try:
+                sid = text.value
+            finally:
+                kernel.LocalFree(text)
+            if not sid:
+                warnings.append(f'{target}: 无法读取 ACE SID')
+                continue
+            if sid.upper() in trusted:
+                continue
+            principal = _lookup_sid_principal(ptr, sid)
+            access = '写' if mask & write_mask else '读'
+            warnings.append(f'{target}: 检测到未授权{access}权限条目: {principal} (0x{mask:08X})')
+            if not header.AceFlags & 0x10:  # INHERITED_ACE
+                explicit.setdefault(sid, principal)
+    except OSError as exc:
+        warnings.append(f'{target}: DACL 检查失败: {exc}')
+    finally:
+        if p_sd.value:
+            kernel.LocalFree(p_sd)
     return warnings, explicit
 
 
@@ -1912,48 +1915,56 @@ def _inspect_state_files(target: Path, *, tighten: bool = False) -> dict:
     tightening_failures = []
     remediations = []
     tightened = False
-    if _normalized_dir(target) != _normalized_dir(STATE_DIR):
-        return {'ok': True, 'tightened': False, 'tightening_failures': []}
-    names = ('config.json', 'config.lock', 'bus.db', 'bus.db-wal', 'bus.db-shm', 'bus.db-journal',
-             'worker.log', 'worker.pid', 'worker.lock', 'stop.request', 'refresh_env.request')
-    try:
-        with ExitStack() as pins:
-            try:
-                if not pin_dir_handles((target,), pins):
+    state_files = {CONFIG_FILE, CONFIG_LOCK_FILE, DB_FILE, LOCK_FILE, PID_FILE, WORKER_LOG, STOP_FILE, REFRESH_ENV_FILE}
+    for directory in (target, *_private_dir_key_subdirs(target)):
+        try:
+            with ExitStack() as pins:
+                if not pin_dir_handles((directory,), pins):
                     raise ValueError('目录或祖先是重解析点或非目录')
-            except FileNotFoundError:
-                return {'ok': True, 'tightened': False, 'tightening_failures': []}
-            for name in names:
-                path = target / name
-                try:
-                    st = path.lstat()
-                    if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
-                        warnings.append(f'{path}: 状态文件不能是符号链接、联接点或非普通文件')
+                entries = pins.enter_context(os.scandir(directory))
+                for entry in entries:
+                    path = Path(entry.path)
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if is_name_surrogate_reparse(st):
+                            warnings.append(f'{path}: 状态文件不能是符号链接或联接点')
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            if path in state_files or path.name.casefold() == 'helper_compile.lock':
+                                warnings.append(f'{path}: 状态文件不能是目录')
+                            continue
+                        # Windows DirEntry.stat lacks the file ID needed for the pinned repair check.
+                        if tighten and not st.st_ino:
+                            st = path.lstat()
+                        if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                            warnings.append(f'{path}: 状态文件不是普通文件')
+                            continue
+                        owner_warnings = []
+                        _check_owner_sid(path, owner_warnings, check_read=True)
+                        issues, explicit = _inspect_path_dacl(path, check_read=True)
+                        warnings.extend(owner_warnings)
+                        warnings.extend(issues)
+                        if not issues and not owner_warnings:
+                            continue
+                        remediations.append(_build_acl_remediation(path, explicit.values(), is_file=True))
+                        if not tighten or owner_warnings:
+                            continue
+                        failure = _tighten_state_file_acl(path, st)
+                        if not failure:
+                            tightened = True
+                            continue
+                        warning = f'{path}: 收紧权限失败: {failure}'
+                    except FileNotFoundError:
                         continue
-                    owner_warnings = []
-                    _check_owner_sid(path, owner_warnings, check_read=True)
-                    issues, explicit = _inspect_path_dacl(path, check_read=True)
-                    warnings.extend(owner_warnings)
-                    warnings.extend(issues)
-                    if not issues:
-                        continue
-                    remediations.append(_build_acl_remediation(path, explicit.values(), is_file=True))
-                    if not tighten or owner_warnings:
-                        continue
-                    failure = _tighten_state_file_acl(path, st)
-                    if not failure:
-                        tightened = True
-                        continue
-                    warning = f'{path}: 收紧权限失败: {failure}'
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    warning = f'{path}: 状态文件 ACL 校验异常: {exc}'
-                warnings.append(warning)
-                if tighten:
-                    tightening_failures.append(warning)
-    except (OSError, ValueError) as exc:
-        warnings.append(f'{target}: 状态文件 ACL 校验异常: {exc}')
+                    except OSError as exc:
+                        warning = f'{path}: 状态文件 ACL 校验异常: {exc}'
+                    warnings.append(warning)
+                    if tighten:
+                        tightening_failures.append(warning)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            warnings.append(f'{directory}: 状态文件 ACL 校验异常: {exc}')
     return {
         'ok': not warnings, 'warnings': warnings, 'remediation': '\n'.join(remediations),
         'tightened': tightened, 'tightening_failures': tightening_failures,
@@ -1961,14 +1972,15 @@ def _inspect_state_files(target: Path, *, tighten: bool = False) -> dict:
 
 
 def check_dir_acl(target_dir: Path, *, check_read: bool | None = None) -> dict:
-    acl, _ = _inspect_dir_acl(target_dir, check_read=check_read)
+    effective_check_read = _is_private_dir_path(Path(target_dir)) if check_read is None else check_read
+    acl, _ = _inspect_dir_acl(target_dir, check_read=effective_check_read)
     remediations = [] if acl['ok'] else [acl['remediation']]
     for sub in _private_dir_key_subdirs(Path(target_dir)):
-        sub_acl, _ = _inspect_dir_acl(sub, check_read=check_read)
+        sub_acl, _ = _inspect_dir_acl(sub, check_read=effective_check_read)
         acl['warnings'].extend(sub_acl['warnings'])
         if not sub_acl['ok']:
             remediations.append(sub_acl['remediation'])
-    if check_read is not False:
+    if effective_check_read:
         files = _inspect_state_files(Path(target_dir))
         if not files['ok']:
             acl['warnings'].extend(files['warnings'])
@@ -2009,6 +2021,33 @@ def _check_file_write_acl(target_file: Path) -> dict:
     return report()
 
 
+def _check_ancestor_dirs_write_acl(path: Path) -> list[dict]:
+    checks = []
+    previous = getattr(_acl_context, 'ancestor', False)
+    _acl_context.ancestor = True
+    try:
+        for ancestor in reversed(_normalized_dir(path).parents):
+            warnings = []
+            real = _is_real_dir(ancestor)
+            if real:
+                _check_owner_sid(ancestor, warnings, check_read=False)
+                issues, _ = _inspect_path_dacl(ancestor, check_read=False)
+                warnings.extend(issues)
+            else:
+                warnings.append(f'{ancestor}: 祖先目录不可访问或是符号链接、联接点或非目录')
+            if warnings:
+                # Never recommend replacing the DACL of a shared system directory.
+                checks.append({
+                    'ok': False, 'path': str(ancestor), 'warnings': warnings,
+                    'remediation': f'请检查祖先目录 {ancestor} 的所有者和写权限',
+                })
+            if not real:
+                break
+    finally:
+        _acl_context.ancestor = previous
+    return checks
+
+
 def check_app_root_acl(app_root: Path | None = None) -> dict:
     root = Path(app_root) if app_root is not None else APP_ROOT
     acl = check_dir_acl(root, check_read=False)
@@ -2021,7 +2060,7 @@ def check_app_root_acl(app_root: Path | None = None) -> dict:
     # -B prevents writes but Python still imports existing bytecode.
     cache = pkg / '__pycache__'
     cache_seen = False
-    checks = []
+    checks = _check_ancestor_dirs_write_acl(root)
     for directory, suffixes in ((pkg, ('.py', '.cs', '.pyd', '.dll')), (cache, ('.pyc',))):
         if directory == cache and not cache_seen and not os.path.lexists(cache):
             break
@@ -2162,10 +2201,12 @@ def ensure_private_dir_acl(target_dir: Path) -> dict:
             icacls = _system32_exe('icacls.exe')
             if icacls:
                 failure = _tighten_dir_acl(directory, explicit, icacls)
-                if failure:
-                    failures.append(f'{directory}: 收紧权限失败: {failure}')
-                else:
-                    tightened = True
+            else:
+                failure = _set_private_dir_dacl_win32(directory, _win32_user_identity()[1])
+            if failure:
+                failures.append(f'{directory}: 收紧权限失败: {failure}')
+            else:
+                tightened = True
         files = _inspect_state_files(target, tighten=True)
         tightened |= files['tightened']
         recheck = check_dir_acl(target, check_read=True)

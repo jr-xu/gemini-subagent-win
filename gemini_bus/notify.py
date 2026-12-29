@@ -50,6 +50,11 @@ STATIC_NOTIFICATION_SCRIPT = _NOTIFICATION_HEADER + (
 
 
 _NOTIFY_SEMAPHORE = threading.BoundedSemaphore(2)
+_NOTIFY_ENV = {
+    'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA',
+    'APPDATA', 'PROGRAMDATA', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'SESSIONNAME', 'HOMEDRIVE',
+    'HOMEPATH', 'PATHEXT', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'PSMODULEPATH', 'PATH',
+}
 
 
 def _clean_text(text: str, limit: int) -> str:
@@ -69,10 +74,7 @@ def send_completion_notification(task_id: str, status: str, cwd: str, elapsed_s:
     body = f'任务 {task_id} 耗时 {elapsed_s:.1f}s'
     safe_title = _clean_text(title, 120)
     safe_body = _clean_text(body, 240)
-    env = os.environ.copy()
-    for key in list(env):
-        if key.lower() in ('gemini_notify_title', 'gemini_notify_body'):
-            del env[key]
+    env = {k: v for k, v in os.environ.items() if k.upper() in _NOTIFY_ENV}
     env['GEMINI_NOTIFY_TITLE'] = safe_title
     env['GEMINI_NOTIFY_BODY'] = safe_body
 

@@ -88,21 +88,19 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
                 getattr(worker.BusWorker(), mode)()
             check.assert_called_once()
 
-    def test_acl_scope_missing_tool_and_unparseable_output(self):
-        with mock.patch.object(cfg, '_system32_exe', return_value=None):
-            self.assertFalse(cfg._inspect_dir_acl(self.state)[0]['ok'])
-        with mock.patch.object(subprocess, 'run') as run:
-            run.return_value = subprocess.CompletedProcess([], 0, b'No entries\n')
-            self.assertFalse(cfg._inspect_dir_acl(self.state)[0]['ok'])
-            for directory in (self.state, self.bus):
-                run.return_value.stdout = f'{directory} BUILTIN\\Users:(I)(OI)(CI)(RX)'
-                self.assertFalse(cfg.check_dir_acl(directory)['ok'])
-            self.assertTrue(cfg.check_dir_acl(self.bus, check_read=False)['ok'])
-            run.return_value.stdout = f'{self.app} Everyone:(M)'
-            self.assertFalse(cfg.check_app_root_acl()['ok'])
-            self.assertFalse(startup.check_startup_app_root_acl()['ok'])
-            for call in run.call_args_list:
-                self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+    def test_acl_inspection_does_not_need_icacls(self):
+        pkg = self.app / 'gemini_bus'
+        pkg.mkdir()
+        (pkg / 'run.py').touch()
+        self.assertTrue(cfg.ensure_private_dir_acl(self.app)['ok'])
+        with (
+            mock.patch.object(cfg, '_system32_exe', return_value=None),
+            mock.patch.object(cfg, '_check_ancestor_dirs_write_acl', return_value=[]),
+            mock.patch.object(subprocess, 'run') as run,
+        ):
+            self.assertTrue(cfg.check_app_root_acl()['ok'])
+            self.assertTrue(startup.check_startup_app_root_acl()['ok'])
+            run.assert_not_called()
 
     def test_subdir_acl_tightening_localized_names_and_sid_fallback(self):
         for parent, child in ((self.state, 'tmp'), (self.bus, 'in')):
@@ -110,19 +108,21 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             subdir.mkdir()
             fixed = False
 
+            def inspect(path, *, check_read):
+                if path == subdir and not fixed:
+                    return ['unsafe'], {'S-1-5-32-545': r'BUILTIN\Benutzer'}
+                return [], {}
+
             def icacls(argv, *, stdin, **kwargs):
                 nonlocal fixed
                 self.assertEqual(stdin, subprocess.DEVNULL)
-                if '/inheritance:r' in argv:
-                    self.assertEqual(Path(argv[1]), subdir)
-                    fixed = '*S-1-5-32-544:(OI)(CI)F' in argv
-                    return subprocess.CompletedProcess(argv, 0 if fixed else 1, b'error')
-                ace = 'Administratören:(F)' if fixed or Path(argv[1]) == parent else 'Users:(M)'
-                return subprocess.CompletedProcess(argv, 0, f'{argv[1]} {ace}'.encode('cp850'))
+                self.assertEqual(Path(argv[1]), subdir)
+                self.assertIn(r'BUILTIN\Benutzer', argv)
+                fixed = '*S-1-5-32-544:(OI)(CI)F' in argv
+                return subprocess.CompletedProcess(argv, 0 if fixed else 1, b'error')
 
             with (
-                mock.patch.object(cfg.locale, 'getencoding', return_value='cp850'),
-                mock.patch.object(cfg, '_localized_privileged_names', return_value={'administratören'}),
+                mock.patch.object(cfg, '_inspect_path_dacl', side_effect=inspect),
                 mock.patch.object(cfg, '_win32_user_identity', return_value=('DOMAIN\\Me', 'S-1-5-21-1')),
                 mock.patch.object(cfg, '_file_owner_sid_win32', return_value=('S-1-5-21-1', '')),
                 mock.patch.object(subprocess, 'run', side_effect=icacls),
@@ -130,6 +130,47 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
                 report = cfg.ensure_private_dir_acl(parent)
             self.assertTrue(fixed)
             self.assertTrue(report['tightened'], report)
+
+    def test_startup_ancestors_and_runtime_libraries(self):
+        entry = self.app / 'gemini_bus/run.py'
+        entry.parent.mkdir()
+        entry.touch()
+        pyw = self.tmp / 'runtime/pythonw.exe'
+        pyw.parent.mkdir()
+        pyw.touch()
+        libraries = [pyw.with_name(name) for name in ('python.DLL', 'native.pYd')]
+        for path in libraries:
+            path.touch()
+
+        def inspect(path, *, check_read):
+            self.assertFalse(check_read)
+            return ([f'{path}: unsafe'], {}) if path == unsafe else ([], {})
+
+        with (
+            mock.patch.object(cfg, '_check_owner_sid'),
+            mock.patch.object(cfg, '_inspect_path_dacl', side_effect=inspect),
+        ):
+            unsafe = self.tmp
+            for report in (cfg.check_app_root_acl(self.app), self.real_check_startup_pythonw_acl(pyw)):
+                self.assertFalse(report['ok'])
+                self.assertIn(f'{unsafe}: unsafe', report['warnings'])
+            for unsafe in libraries:
+                report = self.real_check_startup_pythonw_acl(pyw)
+                self.assertFalse(report['ok'])
+                self.assertIn(str(unsafe), report['remediation'])
+            unsafe = None
+            self.assertTrue(self.real_check_startup_pythonw_acl(pyw)['ok'])
+            with mock.patch.object(os, 'scandir', side_effect=PermissionError('denied')):
+                self.assertFalse(self.real_check_startup_pythonw_acl(pyw)['ok'])
+            link = self.tmp / 'redirect'
+            self._mk_junction(link, pyw.parent)
+            self.assertFalse(self.real_check_startup_pythonw_acl(link / pyw.name)['ok'])
+            linked_app = self.tmp / 'linked-app'
+            self._mk_junction(linked_app, self.app)
+            report = cfg.check_app_root_acl(linked_app / 'state')
+            self.assertIn(f'{linked_app}: 祖先目录', '\n'.join(report['warnings']))
+            pyw.with_name('bad.dll').mkdir()
+            self.assertFalse(self.real_check_startup_pythonw_acl(pyw)['ok'])
 
     def test_denied_roots_and_junction_chains(self):
         with mock.patch.dict(os.environ, SystemRoot=''):
@@ -248,6 +289,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         self.assertFalse(startup.uninstall_startup())
 
     def test_startup_checks_run_file_and_pythonw_acls_before_probe(self):
+        self.enterContext(mock.patch.object(cfg, '_check_owner_sid'))
         entry = self.app / 'gemini_bus/run.py'
         entry.parent.mkdir()
         entry.touch()
@@ -290,6 +332,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             probe.assert_not_called()
 
     def test_app_root_acl_checks_all_modules_and_cached_bytecode(self):
+        self.enterContext(mock.patch.object(cfg, '_check_owner_sid'))
         pkg = self.app / 'gemini_bus'
         cache = pkg / '__pycache__'
         cache.mkdir(parents=True)
@@ -343,6 +386,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         self.assertFalse(cfg.check_app_root_acl(self.app)['ok'])
 
     def test_app_root_checks_uppercase_run_once_and_rejects_unrelated_link(self):
+        self.enterContext(mock.patch.object(cfg, '_check_owner_sid'))
         pkg = self.app / 'gemini_bus'
         pkg.mkdir()
         run = pkg / 'RUN.PY'
@@ -378,6 +422,8 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             self.assertEqual(len(caught), 1)
             self.assertTrue(startup.is_installed())
 
+        self.enterContext(mock.patch.object(cfg, '_inspect_path_dacl', return_value=([], {})))
+        self.enterContext(mock.patch.object(cfg, '_check_owner_sid'))
         # Valid entry (including \\?\ extended prefix on run_py or app_root).
         pyw = cfg.discover_pythonw()
         self.assertEqual(startup.validate_startup_entry(), (True, ''))
@@ -551,29 +597,20 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             self.assertFalse(valid)
             self.assertIn('写权限过宽', warn_msg)
 
-        # A1-03: check_startup_pythonw_acl checks write-only ACL on both parent dir and pythonw.exe file.
+        def inspect(target, *, check_read):
+            self.assertFalse(check_read)
+            return (['unsafe'], {}) if target == unsafe else ([], {})
+
         with (
-            mock.patch.object(startup, 'check_startup_pythonw_acl', self.real_check_startup_pythonw_acl),
             mock.patch.object(cfg, '_file_owner_sid_win32', return_value=('S-1-5-18', '')),
-            mock.patch.object(cfg.subprocess, 'run') as run,
+            mock.patch.object(cfg, '_inspect_path_dacl', side_effect=inspect),
         ):
-            run.side_effect = lambda argv, **kw: subprocess.CompletedProcess(
-                argv, 0, f'{argv[1]} BUILTIN\\Users:(I)(RX)\n'.encode('utf-8'),
-            )
-            self.assertTrue(startup.check_startup_pythonw_acl(pyw)['ok'])
-            run.side_effect = [
-                subprocess.CompletedProcess([], 0, f'{pyw.parent} BUILTIN\\Users:(I)(RX)\n'.encode('utf-8')),
-                subprocess.CompletedProcess([], 0, f'{pyw} BUILTIN\\Users:(M)\n'.encode('utf-8')),
-            ]
-            file_bad = startup.check_startup_pythonw_acl(pyw)
-            self.assertFalse(file_bad['ok'])
-            self.assertIn('/grant:r', file_bad['remediation'])
-            run.side_effect = [
-                subprocess.CompletedProcess([], 0, f'{pyw.parent} BUILTIN\\Users:(M)\n'.encode('utf-8')),
-                subprocess.CompletedProcess([], 0, f'{pyw} BUILTIN\\Users:(I)(RX)\n'.encode('utf-8')),
-            ]
-            dir_bad = startup.check_startup_pythonw_acl(pyw)
-            self.assertFalse(dir_bad['ok'])
+            unsafe = None
+            self.assertTrue(self.real_check_startup_pythonw_acl(pyw)['ok'])
+            for unsafe in (pyw, pyw.parent):
+                report = self.real_check_startup_pythonw_acl(pyw)
+                self.assertFalse(report['ok'])
+                self.assertIn('/grant:r', report['remediation'])
 
         # A1-04: validate_startup_entry checks run_py BEFORE inspecting argv[0], and never executes argv[0].
         other_entry = self.tmp / 'other-app/gemini_bus/run.py'
@@ -592,6 +629,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             return real_sub_run(argv, *args, **kwargs)
 
         with (
+            mock.patch.object(startup, 'check_startup_app_root_acl', return_value={'ok': True}),
             mock.patch.object(startup, '_is_python_311_plus', side_effect=AssertionError('must use passive PE check')),
             mock.patch.object(cfg.subprocess, 'run', side_effect=forbid_pyw_exec),
         ):
@@ -925,6 +963,95 @@ class TestQueue(IsolatedBusTestCase):
             self.bw._handle_cancel(self.bus, {'id': 'job'}, self.bus / 'in/race.json')
         self.assertEqual(cfg.load_json(self.bus / 'out/race.json')['status'], 'completed')
         self.assertEqual(self.db.get('job')['status'], 'completed')
+
+    def test_cancel_during_publish_and_notification_reads_terminal_status(self):
+        row = make_task_row(self.bus, self.proj, 'finished', status='running')
+        self.db.insert(row)
+        self.bw.cfg = cfg.normalize_config({'notify': True, 'notify_min_seconds': 0.0})
+        self.bw._active['finished'] = dict(row)
+        self.bw._threads['finished'] = threading.current_thread()
+        result = dict(status='completed', exit_code=0, elapsed=1, log_bytes=0, log_capped=False, output_lines=0)
+        commit = self.bw._update_task_terminal
+        active_at_commit = []
+
+        def update(tid, **fields):
+            active_at_commit.append(tid in self.bw._active)
+            return commit(tid, **fields)
+
+        def cancel(phase):
+            self.bw._handle_cancel(self.bus, {'target_id': 'finished'}, self.bus / 'in' / f'{phase}.json')
+
+        with (
+            mock.patch.object(worker, 'run_task_process', return_value=result),
+            mock.patch.object(self.bw, '_update_task_terminal', side_effect=update),
+            mock.patch.object(self.bw, '_publish_task', side_effect=lambda tid: cancel('publish')),
+            mock.patch.object(worker, 'send_completion_notification', side_effect=lambda *args: cancel('notify')),
+        ):
+            self.bw._execute_task(row)
+        self.assertEqual(active_at_commit, [False])
+        for phase in ('publish', 'notify'):
+            self.assertEqual(cfg.load_json(self.bus / 'out' / f'{phase}.json')['status'], 'completed')
+
+    def test_locked_cancel_emits_only_once_across_polls(self):
+        self.bw._reload_channels(force=True)
+        self.db.insert(make_task_row(self.bus, self.proj, 'done', status='completed'))
+        path = self.bus / 'in/receipt.json'
+        cfg.atomic_write(path, {'action': 'cancel', 'target_id': 'done'})
+        consume = self.bw._consume
+        with (
+            mock.patch.object(worker, 'time', wraps=time) as clock,
+            mock.patch.object(self.bw, '_consume', return_value=False) as remove,
+            mock.patch.object(self.bw, '_handle_cancel', wraps=self.bw._handle_cancel) as cancel,
+            mock.patch.object(self.bw, '_write_channel_out', wraps=self.bw._write_channel_out) as write,
+        ):
+            clock.monotonic.return_value = time.monotonic()
+            self.bw._poll_once()
+            clock.monotonic.return_value += 5
+            self.bw._poll_once()
+            clock.monotonic.return_value += 10
+            remove.side_effect = consume
+            self.bw._poll_once()
+        self.assertEqual(remove.call_count, 3)
+        cancel.assert_called_once()
+        write.assert_called_once()
+        self.assertFalse(path.exists())
+        self.assertEqual(cfg.load_json(self.bus / 'out/receipt.json')['status'], 'completed')
+
+    def test_poll_preserves_backoff_for_unreadable_inbox_and_files(self):
+        self.bw._reload_channels(force=True)
+        path = self.bus / 'in/locked.json'
+        path.touch()
+        key = str(path).casefold()
+        mtime = path.stat().st_mtime_ns
+        self.bw._pending_bad[key] = pending = (0, mtime, time.monotonic())
+        self.bw._mark_unconsumable(key, mtime, rejected_emitted=True)
+        blocked = self.bw._unconsumable[key]
+        lstat = Path.lstat
+        iterdir = Path.iterdir
+
+        def fail_scan(directory):
+            if directory == path.parent:
+                raise PermissionError('busy')
+            return iterdir(directory)
+
+        def fail_stat(file):
+            if file == path:
+                raise error('busy')
+            return lstat(file)
+
+        error = PermissionError
+        for patch in (mock.patch.object(Path, 'iterdir', fail_scan),
+                      mock.patch.object(worker, '_is_real_dir', side_effect=lambda p: p != path.parent),
+                      mock.patch.object(Path, 'lstat', fail_stat)):
+            with patch:
+                self.bw._poll_once()
+            self.assertEqual(self.bw._pending_bad[key], pending)
+            self.assertEqual(self.bw._unconsumable[key], blocked)
+        error = FileNotFoundError
+        with mock.patch.object(Path, 'lstat', fail_stat):
+            self.bw._poll_once()
+        self.assertNotIn(key, self.bw._pending_bad)
+        self.assertNotIn(key, self.bw._unconsumable)
 
     def test_prune_only_expired_orphans_and_inactive_scripts(self):
         self.bw._channels = [self.bus]
@@ -2659,7 +2786,10 @@ class TestPersistenceAndExecution(IsolatedBusTestCase):
         def pin_grandchild_on_poll() -> bool:
             nonlocal grandchild_handle
             if grandchild_handle is None and pid_file.is_file():
-                pid_text = pid_file.read_text(encoding='ascii').strip()
+                try:
+                    pid_text = pid_file.read_text(encoding='ascii').strip()
+                except PermissionError:
+                    return False  # Retry after the publisher releases the rename handle.
                 if pid_text.isdigit():
                     # PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x00100000)
                     h = _winapi.OpenProcess(0x00100001, False, int(pid_text))
@@ -2695,6 +2825,51 @@ class TestPersistenceAndExecution(IsolatedBusTestCase):
                         _winapi.WaitForSingleObject(grandchild_handle, 5000)
                 finally:
                     _winapi.CloseHandle(grandchild_handle)
+
+    def test_still_blocked_reader_releases_log_and_stdout(self):
+        row = make_task_row(self.bus, self.tmp, 'blocked')
+        log = Path(row['log_path'])
+        entered, release = threading.Event(), threading.Event()
+        readers = []
+
+        class BlockedPipe(io.BytesIO):
+            def read1(self, size):
+                readers.append(threading.current_thread())
+                entered.set()
+                release.wait(5)
+                return super().read1(size)  # ValueError after the main thread closes the pipe.
+
+            def fileno(self):
+                return 42
+
+        proc = mock.Mock(stdout=BlockedPipe(), returncode=0)
+        proc.poll.return_value = 0
+
+        def short_join(reader, timeout):
+            self.assertTrue(entered.wait(2))
+
+        try:
+            with (
+                mock.patch.object(executor, 'create_kill_job', return_value=None),
+                mock.patch.object(executor, 'build_argv', return_value=(['test'], {})),
+                mock.patch.object(executor, '_spawn_task_process', return_value=(proc, False)),
+                mock.patch.object(threading.Thread, 'join', short_join),
+                mock.patch.object(executor._kernel32, 'CancelSynchronousIo', return_value=False) as cancel,
+                mock.patch.object(executor.msvcrt, 'get_osfhandle', return_value=101),
+                mock.patch.object(executor._kernel32, 'CancelIoEx', return_value=False) as cancel_pipe,
+            ):
+                result = executor.run_task_process(row, log, 8192, mock.Mock(), lambda: False)
+            self.assertFalse(result['termination_verified'])
+            cancel.assert_called()
+            cancel_pipe.assert_called_once_with(101, None)
+            self.assertTrue(readers[0].is_alive())
+            self.assertTrue(proc.stdout.closed)
+            log.unlink()
+        finally:
+            release.set()
+            for reader in readers:
+                reader.join(timeout=2)
+                self.assertFalse(reader.is_alive())
 
     def test_pwsh_long_quote_heavy_cmd_falls_back_to_temp_ps1_without_winerror_206(self):
         # 18 KiB command full of double quotes expands past 32,767 chars under list2cmdline -> temp .ps1 fallback.
@@ -3084,7 +3259,7 @@ class TestLogBounds(IsolatedBusTestCase):
         self.assertEqual((summary, next_read, truncated, readable), ('', None, False, 0))
 
 
-class TestStartupRegistryHelpers(unittest.TestCase):
+class TestStartupRegistryHelpers(IsolatedBusTestCase):
     def test_winreg_helpers_roundtrip_and_missing_handling(self):
         store: dict[str, tuple[object, int]] = {}
         fake_key = mock.MagicMock()
@@ -3115,7 +3290,12 @@ class TestStartupRegistryHelpers(unittest.TestCase):
             SetValueEx=mock.Mock(side_effect=set_val),
             DeleteValue=mock.Mock(side_effect=del_val),
         )
-        with mock.patch.object(startup, 'winreg', fake_winreg):
+        with (
+            mock.patch.object(startup, 'winreg', fake_winreg),
+            mock.patch.object(startup, '_read_startup_reg', self.real_read_startup_reg),
+            mock.patch.object(startup, '_write_startup_reg', self.real_write_startup_reg),
+            mock.patch.object(startup, '_delete_startup_reg', self.real_delete_startup_reg),
+        ):
             self.assertEqual(startup._read_startup_reg(), (None, None))
             self.assertFalse(startup._delete_startup_reg())
             cmd = r'"C:\py\pythonw.exe" -I -B -X utf8 "E:\app\gemini_bus\run.py" start'

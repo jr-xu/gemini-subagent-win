@@ -1,6 +1,7 @@
 """One-click Windows login auto-start via per-user HKCU Run registry + pythonw.exe (no UAC)."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import stat
 import warnings
@@ -13,6 +14,7 @@ except ImportError:
 from .config import (
     APP_ROOT,
     _PYTHONW_EXE_RE,
+    _check_ancestor_dirs_write_acl,
     _check_file_write_acl,
     _expand_short_path_safe,
     _is_ephemeral_shim,
@@ -21,6 +23,7 @@ from .config import (
     _is_python_311_plus,
     _is_pythonw_pe_311_plus,
     _is_store_stub,
+    _normalized_dir,
     _strip_extended_prefix,
     check_app_root_acl,
     check_dir_acl,
@@ -81,21 +84,31 @@ def check_startup_app_root_acl(app_root: Path | None = None) -> dict:
 
 
 def check_startup_pythonw_acl(pyw_path: Path) -> dict:
-    """Check write-only ACLs on both pythonw.exe's parent directory and pythonw.exe itself."""
-    pyw = _resolve_norm(pyw_path)
-    dir_acl = check_dir_acl(pyw.parent, check_read=False)
-    file_acl = _check_file_write_acl(pyw)
-    warnings_list = [*dir_acl.get('warnings', []), *file_acl.get('warnings', [])]
-    remediations: list[str] = []
-    if not dir_acl.get('ok') and dir_acl.get('remediation'):
-        remediations.append(str(dir_acl['remediation']))
-    if not file_acl.get('ok') and file_acl.get('remediation'):
-        remediations.append(str(file_acl['remediation']))
+    """Check the interpreter, its runtime files and the directory chain before startup."""
+    pyw = _normalized_dir(pyw_path)
+    checks = _check_ancestor_dirs_write_acl(pyw.parent)
+    checks.append(check_dir_acl(pyw.parent, check_read=False))
+    checks.append(_check_file_write_acl(pyw))
+    warnings_list = []
+    try:
+        with os.scandir(pyw.parent) as entries:
+            for entry in entries:
+                if not entry.name.casefold().endswith(('.dll', '.pyd')):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+                if getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or not stat.S_ISREG(st.st_mode):
+                    warnings_list.append(f'{entry.path}: 运行库不能是重解析点或非普通文件')
+                    continue
+                checks.append(_check_file_write_acl(Path(entry.path)))
+    except OSError as exc:
+        warnings_list.append(f'{pyw.parent}: 扫描运行库失败: {exc}')
+    for check in checks:
+        warnings_list.extend(check.get('warnings', []))
     return {
-        'ok': bool(dir_acl.get('ok')) and bool(file_acl.get('ok')),
+        'ok': not warnings_list and all(check.get('ok') for check in checks),
         'path': str(pyw),
         'warnings': warnings_list,
-        'remediation': '\n'.join(remediations),
+        'remediation': '\n'.join(c['remediation'] for c in checks if not c.get('ok') and c.get('remediation')),
     }
 
 

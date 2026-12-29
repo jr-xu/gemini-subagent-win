@@ -133,6 +133,8 @@ if _kernel32 is not None:
     _kernel32.OpenThread.restype = wintypes.HANDLE
     _kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
     _kernel32.CancelSynchronousIo.restype = wintypes.BOOL
+    _kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    _kernel32.CancelIoEx.restype = wintypes.BOOL
     _kernel32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
     _kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
 
@@ -706,7 +708,6 @@ def run_task_process(
     cwd = Path(row['cwd'])
     temp_script: Path | None = None
     proc = None
-    reader = None
     job = None
     reader_handle: int | None = None
     start_mono = time.monotonic()
@@ -734,6 +735,7 @@ def run_task_process(
     stats_lock = threading.Lock()
     stats = {'bytes': 0, 'lines': 0, 'capped': False, 'drain_error': ''}
     drain_abort = threading.Event()
+    log_lock = threading.Lock()
     reader_closed = False
 
     def _close_reader_handle() -> None:
@@ -803,7 +805,7 @@ def run_task_process(
             local_capped = False
             local_drain_error = ''
 
-            def _emit(lf, segment: str, *, final: bool = False) -> None:
+            def _emit(segment: str, *, final: bool = False) -> None:
                 nonlocal cr_carry, local_bytes, local_lines, local_capped, local_drain_error
                 clean = cr_carry + strip_ansi(segment)
                 cr_carry = ''
@@ -815,25 +817,21 @@ def run_task_process(
                 clean = clean.replace('\r\n', '\n').replace('\r', '\n')
                 local_lines += clean.count('\n')
                 enc = clean.encode('utf-8', 'replace')
-                if not local_capped:
-                    prev_bytes = local_bytes
-                    rem = max_log_bytes - local_bytes
-                    try:
-                        if len(enc) <= rem:
-                            lf.write(enc)
-                            local_bytes += len(enc)
-                        else:
-                            if rem > 0:
-                                cut = _safe_utf8_prefix(enc[:rem])
-                                if cut:
-                                    lf.write(cut)
-                                    local_bytes += len(cut)
+                with log_lock:
+                    if drain_abort.is_set() or log_file.closed:
+                        return
+                    if not local_capped:
+                        rem = max_log_bytes - local_bytes
+                        if len(enc) > rem:
+                            enc = _safe_utf8_prefix(enc[:rem]) if rem > 0 else b''
                             local_capped = True
-                        if local_bytes != prev_bytes:
-                            lf.flush()
-                    except OSError as exc:
-                        local_capped = True
-                        if not local_drain_error:
+                        try:
+                            if enc:
+                                log_file.write(enc)
+                                local_bytes += len(enc)
+                                log_file.flush()
+                        except OSError as exc:
+                            local_capped = True
                             local_drain_error = f'{type(exc).__name__}: {exc}'
                 with stats_lock:
                     stats['bytes'] = local_bytes
@@ -843,24 +841,27 @@ def run_task_process(
                         stats['drain_error'] = local_drain_error
 
             try:
-                with proc.stdout:
-                    while not drain_abort.is_set():
-                        try:
-                            chunk = read_fn(4096)
-                        except OSError:
-                            if drain_abort.is_set():
-                                break
-                            raise
-                        if not chunk:
+                while not drain_abort.is_set():
+                    try:
+                        chunk = read_fn(4096)
+                    except (OSError, ValueError):
+                        if drain_abort.is_set():
                             break
-                        decoded = ansi_carry + decoder.decode(chunk, final=False)
-                        ready, ansi_carry = _split_incomplete_ansi(decoded)
-                        _emit(log_file, ready)
-                    tail = ansi_carry + decoder.decode(b'', final=True)
-                    _emit(log_file, tail, final=True)
+                        raise
+                    if not chunk:
+                        break
+                    decoded = ansi_carry + decoder.decode(chunk, final=False)
+                    ready, ansi_carry = _split_incomplete_ansi(decoded)
+                    _emit(ready)
+                tail = ansi_carry + decoder.decode(b'', final=True)
+                _emit(tail, final=True)
             finally:
+                with suppress(OSError, ValueError, RuntimeError):
+                    proc.stdout.close()
                 try:
-                    log_file.close()
+                    with log_lock:
+                        if not log_file.closed:
+                            log_file.close()
                 except OSError as exc:
                     with stats_lock:
                         stats['capped'] = True
@@ -935,6 +936,11 @@ def run_task_process(
                     reader.join(timeout=0.2)
                     if not reader.is_alive():
                         break
+            if reader.is_alive() and os.name == 'nt' and _kernel32 is not None:
+                with suppress(OSError, ValueError, RuntimeError):
+                    h_pipe = msvcrt.get_osfhandle(proc.stdout.fileno())
+                    _kernel32.CancelIoEx(h_pipe, None)
+                reader.join(timeout=0.2)
 
         rc = proc.returncode if proc.returncode is not None else -15
         if cancelled or bool(is_cancelled()):
@@ -977,13 +983,13 @@ def run_task_process(
                     proc.wait(timeout=2)
             with suppress(OSError):
                 proc.close()
-        if reader is None or not reader.is_alive():
-            if proc is not None and proc.stdout is not None and not proc.stdout.closed:
-                with suppress(OSError):
-                    proc.stdout.close()
+        drain_abort.set()
+        with log_lock, suppress(OSError, ValueError, RuntimeError):
             if not log_file.closed:
-                with suppress(OSError):
-                    log_file.close()
+                log_file.close()
+        if proc is not None and proc.stdout is not None:
+            with suppress(OSError, ValueError, RuntimeError):
+                proc.stdout.close()
         if temp_script is not None:
             with suppress(OSError):
                 st = temp_script.lstat()
