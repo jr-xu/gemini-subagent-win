@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -771,6 +772,67 @@ class TestQueue(IsolatedBusTestCase):
             self.assertIsNone(self.db.get(tid))
             self.assertEqual(cfg.load_json(self.bus / 'out' / path.name)['error'], 'invalid_parameters')
 
+    def test_mixed_case_project_channel(self):
+        self.assertTrue(self.bw._is_project_channel(self.proj / '.Gemini-Bus'))
+        self.assertFalse(self.bw._is_project_channel(self.bus))
+
+    def test_fifo_for_non_git_parent(self):
+        work = self.tmp / 'work'
+        for child in ('a', 'b'):
+            (work / child).mkdir(parents=True)
+        # Use the cwd itself as the non-Git key even when TEMP is inside a checkout.
+        self._check_parent_fifo(work, lambda path: str(path).casefold())
+
+    def test_fifo_for_nested_git_parent(self):
+        init_git_dir(self.proj / 'a')
+        submodule = self.proj / 'b'
+        submodule.mkdir()
+        (submodule / '.git').write_text('gitdir: ../.git/modules/b\n', encoding='ascii')
+        self._check_parent_fifo(self.proj, cfg.detect_workspace_key)
+
+    def _check_parent_fifo(self, work, workspace_key):
+        self.bw.cfg = cfg.normalize_config({'max_workers': 2})
+        self.bw._active['active'] = {'workspace_key': workspace_key(work / 'a')}
+        other = self.tmp / 'other'
+        other.mkdir()
+        rows = [
+            make_task_row(self.bus, work, 'parent', workspace_key=workspace_key(work)),
+            make_task_row(self.bus, work / 'b', 'sibling', workspace_key=workspace_key(work / 'b')),
+            make_task_row(self.bus, work / 'missing', 'invalid'),
+            make_task_row(self.bus, work, 'expired', created_at='2020-01-01T00:00:00Z'),
+            make_task_row(self.bus, other, 'other'),
+        ]
+        for row in rows:
+            self.db.insert(row)
+        with (
+            mock.patch.object(self.db, 'by_status', side_effect=[rows, rows[:2]]),
+            mock.patch.object(threading.Thread, 'start'),
+        ):
+            self.assertTrue(self.bw._schedule_pending())
+            self.assertEqual(set(self.bw._active), {'active', 'other'})
+            for tid in ('parent', 'sibling'):
+                self.assertEqual(self.db.get(tid)['status'], 'pending')
+            for tid, code in (('invalid', 'cwd_not_allowed'), ('expired', 'queue_ttl_expired')):
+                row = self.db.get(tid)
+                self.assertEqual((row['status'], row['error_code']), ('cancelled', code))
+            del self.bw._active['active']
+            self.assertTrue(self.bw._schedule_pending())
+            self.assertEqual(set(self.bw._active), {'parent', 'other'})
+
+    def test_schedule_checks_external_stop_unlocked_and_rechecks_event(self):
+        self.db.insert(make_task_row(self.bus, self.proj, 'pending'))
+
+        def external_stop():
+            self.assertFalse(self.bw._lock._is_owned())
+            self.bw._stop_event.set()
+            return False
+
+        self.bw.external_stop = mock.Mock(side_effect=external_stop)
+        with mock.patch.object(self.bw, '_start_pending_locked') as start:
+            self.assertFalse(self.bw._schedule_pending())
+            self.bw.external_stop.assert_called_once()
+            start.assert_not_called()
+
     def test_nested_workspace_serialization_and_stop_timeout(self):
         sub = self.proj / 'sub'
         init_git_dir(sub)
@@ -1213,6 +1275,45 @@ class TestQueue(IsolatedBusTestCase):
         run_proc.assert_not_called()
         self.assertFalse(self.ch.exists())
         self.assertEqual(self.db.get('race-detached')['error_code'], 'channel_removed')
+
+    def test_run_forever_handles_and_restores_shutdown_signals(self):
+        signals = [signal.SIGTERM]
+        if hasattr(signal, 'SIGBREAK'):
+            signals.append(signal.SIGBREAK)
+        previous = {sig: signal.getsignal(sig) for sig in [*signals, signal.SIGINT]}
+        for sig in signals:
+            bw = worker.BusWorker()
+            loop = bw._loop
+
+            def signal_during_loop():
+                self.assertIs(signal.getsignal(signal.SIGINT), previous[signal.SIGINT])
+                handler = signal.getsignal(sig)
+                self.assertTrue(callable(handler))
+                handler(sig, None)
+                self.assertTrue(bw._stop_event.is_set())
+                loop()
+
+            with (
+                self.subTest(sig=sig),
+                mock.patch.object(bw, '_ensure_private_dirs_acl'),
+                mock.patch.object(bw, '_loop', side_effect=signal_during_loop),
+                mock.patch.object(bw, '_poll_once') as poll,
+            ):
+                bw.run_forever()
+                poll.assert_not_called()
+                self.assertFalse(cfg.PID_FILE.exists())
+                for signum, old in previous.items():
+                    self.assertIs(signal.getsignal(signum), old)
+
+    def test_run_forever_skips_signal_handlers_off_main_thread(self):
+        bw = worker.BusWorker(stop_fn=lambda: True)
+        with (
+            mock.patch.object(bw, '_ensure_private_dirs_acl'),
+            mock.patch.object(signal, 'signal') as register,
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            pool.submit(bw.run_forever).result(timeout=5)
+            register.assert_not_called()
 
     def test_run_forever_writes_pid_file_pinned(self):
         bw = worker.BusWorker(stop_fn=lambda: True)
@@ -2291,6 +2392,17 @@ class TestPersistenceAndExecution(IsolatedBusTestCase):
             res = executor.run_task_process(row, self.bus / 'logs/no-job-ok.log', 4096, mock.Mock(), lambda: False)
         self.assertEqual((res['status'], res['exit_code']), ('completed', 0))
         self.assertIs(res['termination_verified'], False)
+
+    def test_unresolved_cwd_fails_closed_before_building_env(self):
+        self.assertTrue(executor._is_inside_cwd(self.tmp / 'tool.exe', None))
+        cwd = Path(r'\\unsafe.invalid\share')
+        for shell in ('cmd', 'pwsh'):
+            row = make_task_row(self.bus, cwd, 'unsafe', shell=shell)
+            with self.subTest(shell=shell), mock.patch.object(executor, 'build_host_env') as build_env:
+                with self.assertRaises(ValueError) as error:
+                    executor.build_argv(row, None)
+                self.assertEqual(str(error.exception), f'无法安全解析工作目录: {cwd}')
+                build_env.assert_not_called()
 
     def test_a1_05_executor_trusted_interpreter_guards_unc_reparse_project_bin_and_ext_cwd(self):
         cwd = self.tmp / 'workspace'
