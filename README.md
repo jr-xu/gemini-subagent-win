@@ -87,26 +87,18 @@ $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 ## 纯文件命令队列
 
-也可直接在 Gemini Desktop 的 Task Mode 中使用 [Gemini提示词.txt](./Gemini提示词.txt)。下面的路径相对项目根目录。每条本机命令使用自己的 `<unique_id>`，与上面的 Gemini `task_id` 分开。
+也可直接在 Gemini Desktop 的 Task Mode 中使用 [Gemini提示词.txt](./Gemini提示词.txt)。每条本机命令使用全局唯一的 `<unique_id>`（与 Gemini `task_id` 分开），完整队列协议（ID 规则、脚本引擎、`request_id_conflict`、日志游标与隔离处理）以自动生成的 `.gemini-bus/INSTRUCTIONS.md` 为准。
 
-1. 显式挂载项目后，先检查 `.gemini-bus/state.json` 中的 `worker_alive` 和 `heartbeat_at`。接入前已有的请求会被隔离，收到 `preexisting_request_quarantined` 后应检查内容并用新 ID 提交。
-2. 为每个请求生成全局唯一 ID，例如时间戳加随机后缀，须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`。不能以点结尾或使用 Windows 保留设备名。替换占位符后，用 `write_to_file` 把一个 UTF-8 JSON 对象写入 `.gemini-bus/in/<unique_id>.json`。文件名与 `id` 保持一致，`cwd` 限于本项目或其子目录的绝对路径。
-3. 命令和脚本二选一。命令默认使用 PowerShell（`"shell":"pwsh"`），也可指定 `"shell":"cmd"`。脚本的 `engine` 可选 `python`、`node` 或 `powershell`。两者都支持 `timeout`（整数秒）和字符串键值的 `env`。
+1. 挂载项目后先检查 `.gemini-bus/state.json`（接入前已有请求会被隔离）。
+2. 用 `write_to_file` 将 UTF-8 JSON 写入 `.gemini-bus/in/<unique_id>.json`（支持 `cmd` + `shell` 或 `engine` + `script`，以及 `timeout`/`env`）：
 
 ```json
 {"id":"<unique_id>","cwd":"<project-dir>","cmd":"git status --short"}
 ```
 
-```json
-{"id":"<unique_id>","cwd":"<project-dir>","engine":"python","script":"print('你好')","timeout":120}
-```
+3. 等待 1–2 秒后用 `view_file` 读取 `.gemini-bus/out/<unique_id>.json`（截断时按 `next_read` 查 `.gemini-bus/logs/<unique_id>.log`，默认上限 10 MiB）；取消时写入 `{"action":"cancel","id":"<unique_id>"}` 到 `.gemini-bus/in/cancel-<unique_id>.json`。
 
-4. 等待 1–2 秒，用 `view_file` 读取 `.gemini-bus/out/<unique_id>.json`。尚未出现或仍在排队、运行时，稍后再读。出错或摘要截断时，按 `next_read` 查看 `.gemini-bus/logs/<unique_id>.log`。日志默认最多落盘 10 MiB。
-5. 如需取消，将 `{"action":"cancel","id":"<unique_id>"}` 写入 `.gemini-bus/in/cancel-<unique_id>.json`，再查原任务的结果文件。
-
-仅在重试完全相同的请求时沿用原 ID。更改请求内容会触发 `request_id_conflict`，原回执保持不变。冲突回执通常在 `.gemini-bus/out/<unique_id>-conflict.json`，ID 超过 55 个字符时只取前 55 个字符。请换新 ID 提交。
-
-中央通道使用相同的文件协议，命令总线首次启动时会自动生成 `bus/INSTRUCTIONS.md`。项目通道会尝试在 Git 的 `info/exclude` 中加入 `.gemini-bus/`。取消监听可用 `gemini-bus.cmd detach <dir>`，加 `--remove-files` 会一并删除该项目的通道目录。
+中央通道使用相同协议（首次启动自动生成 `bus/INSTRUCTIONS.md`）。项目通道会尝试在 `.git/info/exclude` 中加入 `.gemini-bus/`；取消监听可用 `gemini-bus.cmd detach <dir>`（加 `--remove-files` 一并删除通道目录）。
 
 ## 配置与维护
 

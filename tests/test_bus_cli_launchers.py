@@ -35,6 +35,7 @@ import gemini_bus.worker as worker_mod
 from scripts import verify as verify_mod
 from tests._helpers import (
     CMD, PS5, REPO_ROOT, IsolatedBusTestCase, init_git_dir, make_shared_temp_dir, make_task_row, make_temp_dir,
+    start_worker_background,
 )
 
 _REAL_SLEEP = time.sleep
@@ -98,7 +99,7 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         self.bw = worker_mod.BusWorker()
         self.bw._stop_event = _FastStopEvent()
         with mock.patch.object(self.bw, '_ensure_private_dirs_acl'):
-            self.bw.start_background()
+            start_worker_background(self.bw)
         return self.bw
 
     def _doctor(self, *args, unsafe_bus=False):
@@ -535,7 +536,7 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                     self.assertIs(signal.getsignal(key), handler)
 
     def test_dock_keyboard_interrupt_closes_db_and_only_uncloaks_for_mutating_actions(self):
-        for action in ('info', 'status', 'diagnose-uia', 'sessions', 'task-status', 'wait', 'smoke', 'cancel', 'run'):
+        for action in ('status', 'diagnose-uia', 'sessions', 'task-status', 'wait', 'smoke', 'cancel', 'run'):
             svc = mock.Mock()
             args = mock.Mock(dock_action=action, test_cloak=False, prompt='run', prompt_file=None)
             with (
@@ -1534,7 +1535,9 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             if worker_handle:
                 try:
                     if k32.WaitForSingleObject(worker_handle, 0) == 0x00000102:  # WAIT_TIMEOUT
-                        k32.TerminateProcess(worker_handle, 1)
+                        import _winapi
+
+                        _winapi.TerminateProcess(worker_handle, 1)
                         k32.WaitForSingleObject(worker_handle, 5000)
                 finally:
                     k32.CloseHandle(worker_handle)
@@ -2142,8 +2145,8 @@ class Windows(unittest.TestCase):
         for state in cases:
             early = dict(found=True, ok=False, task_id='early', **state)
             late = dict(found=True, ok=True, task_id='late', status='running')
-            ready = dict(early, status='completed', ok=True, reply_source='result_file')
-            done_late = dict(late, status='completed', reply_source='result_file', reply_text='ok\nDONE')
+            ready = dict(early, status='completed', ok=True)
+            done_late = dict(late, status='completed', reply_text='ok\nDONE')
             svc = mock.Mock()
             with self.subTest(state=state), mock.patch.object(cli, '_build_dock_service', return_value=svc):
                 svc.get_task_status.side_effect = [early, late, ready, done_late]
@@ -2179,12 +2182,12 @@ class Windows(unittest.TestCase):
             't1': [
                 {'ok': True, 'found': True, 'task_id': 't1', 'status': 'running', 'stop_confirmed': False, 'reply_text': ''},
                 {'ok': True, 'found': True, 'task_id': 't1', 'status': 'completed', 'stop_confirmed': True,
-                 'reply_source': 'result_file', 'reply_text': 'X' * 500, 'summary': 'done 1', 'result_path': 'r1.md'},
+                 'reply_text': 'X' * 500, 'summary': 'done 1', 'result_path': 'r1.md'},
             ],
             't2': [
                 {'ok': False, 'found': True, 'task_id': 't2', 'status': 'cancelled', 'stop_confirmed': False, 'reply_text': ''},
                 {'ok': True, 'found': True, 'task_id': 't2', 'status': 'completed', 'stop_confirmed': True,
-                 'reply_source': 'result_file', 'reply_text': 'Y' * 250, 'summary': 'done 2', 'result_path': 'r2.md'},
+                 'reply_text': 'Y' * 250, 'summary': 'done 2', 'result_path': 'r2.md'},
             ],
         })
         with mock.patch.object(cli, '_build_dock_service', return_value=svc_all):

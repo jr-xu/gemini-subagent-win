@@ -1229,7 +1229,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
                 raise TimeoutError('dispatch_lock_timeout')
             return orig_dispatch(*args, **kwargs)
 
-        def inspect_conv(conv_id, *, return_to_original=True, cancel_event=None, deadline=None):
+        def inspect_conv(conv_id, *, cancel_event=None, deadline=None):
             seen_deadlines.append(deadline)
             self.driver.fast_submits[-1]['result_path'].write_text('RECOVERED_AT_FINAL_CHECK\nDONE\n', encoding='utf-8')
             return {'ok': True, 'busy': False, 'has_response_actions': True}
@@ -1353,7 +1353,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         # Minimized no-doc snapshot without error remains ok=True with alive=True, iconic=True.
         with mock.patch.object(
             self.driver, 'diagnose_uia',
-            return_value={'ok': False, 'has_doc': False, 'iconic': True, 'window_visible': False},
+            return_value={'ok': False, 'alive': True, 'has_doc': False, 'iconic': True, 'window_visible': False},
         ):
             minimized = self.service.diagnose_uia()
         self.assertTrue(minimized['ok'])
@@ -2079,7 +2079,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         }
         done = self.service._finish_task(
             task_id='t_a304_done', session=session, status='completed',
-            reply_text='CONFIRMED_REPLY', reply_source='result_file',
+            reply_text='CONFIRMED_REPLY',
             increment_turn=True, task_cancel=late_cancel, cwd=self.project,
         )
         self.assertTrue(done['ok'], done)
@@ -2293,7 +2293,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
     def test_a3_03_wait_for_result_completed_stops_and_refreshes_on_concurrent_cancel(self):
         self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('DONE_ON_DISK\nDONE\n', encoding='utf-8')
-        orig_commit = self.service._commit_reply
+        orig_commit = self.db.commit_dock_reply
         other_db = self.enterContext(db.BusDB(self.db.path))
         raced = [False]
 
@@ -2307,7 +2307,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
                 )
             return orig_commit(task_id, **kwargs)
 
-        with mock.patch.object(self.service, '_commit_reply', side_effect=race_cancel_before_complete):
+        with mock.patch.object(self.db, 'commit_dock_reply', side_effect=race_cancel_before_complete):
             res = self.service.run_task('complete cancel race', cwd=str(self.project), new_chat=True)
         self.assertTrue(raced[0])
         self.assertEqual(res['status'], 'cancelled')

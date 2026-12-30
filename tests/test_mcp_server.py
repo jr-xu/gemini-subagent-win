@@ -31,6 +31,22 @@ from tests._helpers import (
 )
 
 
+class _DummyServer:
+    captured_svcs: list[dock_mod.GeminiDockService] = []
+
+    def __init__(self, *, service, stdin=None, stdout=None):
+        self.service = service
+        self.stdin = stdin
+        self.stdout = stdout
+        self.captured_svcs.append(service)
+
+    def serve_forever(self) -> int:
+        return 0
+
+    def shutdown_cleanup(self) -> None:
+        pass
+
+
 class TestMCPServer(MCPCase):
     def setUp(self):
         super().setUp()
@@ -88,13 +104,7 @@ class TestMCPServer(MCPCase):
         self.assertEqual(grant.returncode, 0, grant.stderr or grant.stdout)
         self.assertFalse(cfg_mod.check_dir_acl(self.state)['ok'])
 
-        class _DummyServer:
-            def __init__(self, *, service):
-                self.service = service
-
-            def serve_forever(self) -> int:
-                return 0
-
+        _DummyServer.captured_svcs.clear()
         svc = mock.Mock(spec=dock_mod.GeminiDockService)
         svc.db = mock.Mock()
         svc.has_active_primary_cloak.return_value = False
@@ -130,7 +140,7 @@ class TestMCPServer(MCPCase):
                         cancelled.set()
                     return {'ok': False, 'status': 'cancelled'}
 
-                def readline():
+                def readline(_limit=-1):
                     if not stdin.tell():
                         return stdin.read()
                     self.assertTrue(started.wait(2))
@@ -157,9 +167,9 @@ class TestMCPServer(MCPCase):
             send({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                   'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'slow'}}})
             self.assertTrue(self.driver.wait_started.wait(3))
-            tid = self.db.list_dock_tasks(status='running')[0]['task_id']
+            tid = self.db.list_active_dock_tasks(statuses=('running',), include_unconfirmed_cancelled=False)[0]['task_id']
             client_r.close()
-            with mock.patch.object(srv, '_cancel_all_inflight', wraps=srv._cancel_all_inflight) as cancel:
+            with mock.patch.object(srv, '_cancel_inflight', wraps=srv._cancel_inflight) as cancel:
                 send({'jsonrpc': '2.0', 'id': 2, 'method': 'ping'})
                 self.assertTrue(self.driver.stop_called.wait(3))
                 thread.join(4)
@@ -579,7 +589,9 @@ class TestMCPServer(MCPCase):
         self.assertIs(light['reply_omitted'], True)
         self.assertEqual(light['reply_chars'], len(text))
         self.assertEqual((light['status'], light['ok'], light['turns']), ('completed', True, 1))
-        self.assertEqual((light['summary'], light['reply_source']), ('第一行 second line DONE', 'result_file'))
+        self.assertEqual(light['summary'], '第一行 second line DONE')
+        self.assertNotIn('reply_source', light)
+        self.assertNotIn('mode', light)
         self.assertEqual(status(include_reply=False), light)
         self.assertFalse(self.svc._find_busy_session_task('session'))
         path.unlink()
@@ -632,7 +644,9 @@ class TestMCPServer(MCPCase):
                     entry = server._register_request(i, 'gemini_run_task', 'jsonl', threaded=True)
                     entry['task_id'] = tid
                     if i == 0 or (mixed and i == 1):
-                        self.svc._active_tasks[tid] = dict(task_id=tid, status=status, cancel_event=entry['cancel_event'])
+                        self.svc._active_tasks[tid] = dict(
+                            task_id=tid, status=status, submitted=False, cancel_event=entry['cancel_event'],
+                        )
                 with mock.patch.object(self.svc, 'cancel_task', wraps=self.svc.cancel_task) as cancel:
                     result = server._cancel_server_tasks(None)
                 expected = [mock.call('')] + ([] if mixed else [mock.call(ids[1])]) + [mock.call(ids[2])]
@@ -707,15 +721,7 @@ class TestMCPServer(MCPCase):
         self.assertEqual(codes, [-32700, -32600, -32602])
 
     def test_mcp_stdio_registers_and_unregisters_exit_cleanup(self):
-        captured_svcs: list[dock_mod.GeminiDockService] = []
-
-        class _DummyServer:
-            def __init__(self, *, service):
-                captured_svcs.append(service)
-
-            def serve_forever(self) -> int:
-                return 0
-
+        _DummyServer.captured_svcs.clear()
         with (
             mock.patch.object(cfg_mod, 'ensure_private_dir_acl', return_value={'ok': True}),
             mock.patch.object(mcp_mod, 'MCPServer', _DummyServer),
@@ -726,10 +732,10 @@ class TestMCPServer(MCPCase):
         register.assert_called_once()
         unregister.assert_called_once_with(register.call_args.args[0])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(captured_svcs), 1)
-        self.assertFalse(captured_svcs[0]._cfg_explicit)
-        self.assertIsNone(captured_svcs[0].db._conn)
-        captured_svcs[0].db.close()
+        self.assertEqual(len(_DummyServer.captured_svcs), 1)
+        self.assertFalse(_DummyServer.captured_svcs[0]._cfg_explicit)
+        self.assertIsNone(_DummyServer.captured_svcs[0].db._conn)
+        _DummyServer.captured_svcs[0].db.close()
 
     def test_mcp_cancelled_notification_type_safety_and_queued_only_cancel(self):
         # Deterministic gate holding active Request A (id=1) while testing:
@@ -762,7 +768,10 @@ class TestMCPServer(MCPCase):
             # 3. Queue Request B with integer id=2 behind active Request A
             send_line({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'Queued Task B', 'new_chat': True}}})
             queued = self._wait_until(
-                lambda: self.svc.db.list_dock_tasks(limit=10, status='queued'), 'B was never queued',
+                lambda: self.svc.db.list_active_dock_tasks(
+                    statuses=('queued',), include_unconfirmed_cancelled=False, limit=10,
+                ),
+                'B was never queued',
             )
             self.assertEqual(len(queued), 1)
             tid = queued[0]['task_id']
@@ -834,7 +843,6 @@ class TestMCPServer(MCPCase):
         migrated2 = self.enterContext(db_mod.BusDB(legacy_db_path))  # idempotent re-init
         row_old = migrated2.get_dock_session('s_old')
         self.assertEqual(row_old['model'], 'neon')
-        self.assertEqual(row_old['use_bus'], 1)
         migrated.create_dock_task({'task_id': 't_mig', 'session_id': 's_old', 'status': 'completed', 'model': 'neon'})
         row_task = migrated.get_dock_task('t_mig')
         self.assertEqual((row_task['model'], row_task['host_commands'], row_task['request_id']), ('neon', 1, ''))
@@ -857,7 +865,7 @@ class TestMCPServer(MCPCase):
         info_resp = srv.handle_request({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'gemini_dock_info', 'arguments': {}}})
         info_data = json.loads(info_resp['result']['content'][0]['text'])
         self.assertEqual(info_data['default_model'], 'neon')
-        self.assertEqual(info_data['current_model'], 'auto')
+        self.assertEqual(info_data['current_model'], 'neon')
 
         run_def = srv.handle_request({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'gemini_run_task', 'arguments': {'cwd': str(self.proj), 'prompt': 'MCP default', 'new_chat': True}}})
         run_def_data = json.loads(run_def['result']['content'][0]['text'])
@@ -962,9 +970,9 @@ class TestMCPServer(MCPCase):
             self.assertEqual(first_resp['id'], 102)
             p_b = json.loads(first_resp['result']['content'][0]['text'])
             self.assertTrue(p_b['ok'])
-            self.assertEqual(p_b['mode'], 'task')
+            self.assertNotIn('mode', p_b)
+            self.assertNotIn('reply_source', p_b)
             self.assertEqual(p_b['model'], 'neon')
-            self.assertEqual(p_b['reply_source'], 'result_file')
             self.assertEqual(p_b['reply_text'], 'MCP_CONC_B\nDONE')
 
             rec_a['result_path'].write_text('MCP_CONC_A\nDONE\n', encoding='utf-8')
@@ -972,9 +980,9 @@ class TestMCPServer(MCPCase):
             self.assertEqual(second_resp['id'], 101)
             p_a = json.loads(second_resp['result']['content'][0]['text'])
             self.assertTrue(p_a['ok'])
-            self.assertEqual(p_a['mode'], 'task')
+            self.assertNotIn('mode', p_a)
+            self.assertNotIn('reply_source', p_a)
             self.assertEqual(p_a['model'], 'neon')
-            self.assertEqual(p_a['reply_source'], 'result_file')
             self.assertEqual(p_a['reply_text'], 'MCP_CONC_A\nDONE')
             self.assertNotEqual(p_a['conversation_id'], p_b['conversation_id'])
 

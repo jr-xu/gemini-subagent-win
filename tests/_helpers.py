@@ -7,7 +7,6 @@ from contextlib import contextmanager, suppress
 import ctypes
 from ctypes import wintypes
 from functools import wraps
-import hashlib
 import inspect
 import io
 import json
@@ -479,6 +478,22 @@ def launcher_python(directory: Path) -> str:
     return os.pathsep.join((str(directory), str(Path(CMD).parent)))
 
 
+def start_worker_background(bw: worker.BusWorker) -> worker.BusWorker:
+    """Start a BusWorker background polling loop for unit tests."""
+    try:
+        bw._ensure_private_dirs_acl()
+        bw._reload_channels(force=True)
+        bw.recover_on_start()
+        bw._publish_state(alive=True)
+        bw._main_thread = threading.Thread(target=bw._loop, name='gemini-bus-worker', daemon=True)
+        bw._main_thread.start()
+    except BaseException:
+        if not bw._has_live_threads():
+            bw.db.close()
+        raise
+    return bw
+
+
 class PollClock:
     def __init__(self, case):
         self.now = 100.0
@@ -493,12 +508,12 @@ class PollClock:
 
 
 class FakeFastSubmitDriver:
-    """A primary desktop with independently controllable file and UIA replies."""
+    """Fake primary Gemini Desktop driver for fast-submit and result.md handoff tests."""
 
     def __init__(self):
         self.alive = True
         self.pid = 1234
-        self.current_model = 'auto'
+        self.current_model = 'neon'
         self.needs_login = self.needs_approval = self.busy = False
         self.is_primary_cloaked = False
         self.calls = []
@@ -602,13 +617,9 @@ class FakeFastSubmitDriver:
                 self._conv_seq += 1
                 conv_id = f'fastconv{self._conv_seq:04d}'
                 self.conversations[conv_id] = []
-                base_reply = ''
-                base_resp_count = 0
             else:
                 conv_id = conversation_id
                 self.conversations.setdefault(conv_id, [])
-                base_reply = self.last_replies.get(conv_id, '')
-                base_resp_count = len(self.conversations[conv_id])
             self.conversations[conv_id].append(text)
             url = f'https://gemini.google.com/app/{conv_id}'
             result_path = None
@@ -637,10 +648,6 @@ class FakeFastSubmitDriver:
             'conversation_id': conv_id,
             'model': model or 'neon',
             'ui_mode': 'task',
-            'baseline_reply': base_reply,
-            'baseline_resp_count': base_resp_count,
-            'baseline_response_action_count': base_resp_count,
-            'orig_conversation_id': '',
             'borrow_seconds': 0.125,
             'needs_login': False,
             'needs_approval': False,
@@ -724,137 +731,6 @@ class MCPCase(IsolatedBusTestCase):
                 thread.join(timeout=5)
                 self.assertFalse(thread.is_alive(), 'MCP server did not exit')
                 self.assertEqual(rc, [0])
-
-
-def _dummy_window_main():
-    """Runs only in the private Python child. Keep the GUI thread pumping during helper calls."""
-    import ctypes as ct
-    from ctypes import wintypes as wt
-    import json
-    import os
-    import threading
-
-    user = ct.WinDLL('user32', use_last_error=True)
-    kernel = ct.WinDLL('kernel32', use_last_error=True)
-    wndproc = ct.WINFUNCTYPE(ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-
-    class WindowClass(ct.Structure):
-        _fields_ = [
-            ('style', wt.UINT), ('proc', wndproc), ('class_extra', ct.c_int), ('window_extra', ct.c_int),
-            ('instance', wt.HINSTANCE), ('icon', wt.HANDLE), ('cursor', wt.HANDLE), ('background', wt.HANDLE),
-            ('menu', wt.LPCWSTR), ('name', wt.LPCWSTR),
-        ]
-
-    class Placement(ct.Structure):
-        _fields_ = [
-            ('length', wt.UINT), ('flags', wt.UINT), ('show', wt.UINT),
-            ('min_pos', wt.POINT), ('max_pos', wt.POINT), ('normal', wt.RECT),
-        ]
-
-    def bind(fn, result, *args):
-        fn.restype, fn.argtypes = result, args
-        return fn
-
-    def check(ok):
-        if not ok:
-            raise ct.WinError(ct.get_last_error())
-        return ok
-
-    bind(kernel.GetModuleHandleW, wt.HINSTANCE, wt.LPCWSTR)
-    bind(user.DefWindowProcW, ct.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-    bind(user.PostQuitMessage, None, ct.c_int)
-    bind(user.RegisterClassW, wt.WORD, ct.POINTER(WindowClass))
-    bind(user.CreateWindowExW, wt.HWND, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
-         ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID)
-    bind(user.ShowWindow, wt.BOOL, wt.HWND, ct.c_int)
-    bind(user.SetWindowPos, wt.BOOL, wt.HWND, wt.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.UINT)
-    bind(user.GetWindowLongW, wt.LONG, wt.HWND, ct.c_int)
-    bind(user.GetLayeredWindowAttributes, wt.BOOL, wt.HWND, ct.POINTER(wt.DWORD),
-         ct.POINTER(ct.c_ubyte), ct.POINTER(wt.DWORD))
-    bind(user.GetWindowPlacement, wt.BOOL, wt.HWND, ct.POINTER(Placement))
-    bind(user.SetWindowPlacement, wt.BOOL, wt.HWND, ct.POINTER(Placement))
-    bind(user.GetForegroundWindow, wt.HWND)
-    bind(user.IsWindowVisible, wt.BOOL, wt.HWND)
-    bind(user.IsIconic, wt.BOOL, wt.HWND)
-    bind(user.PostMessageW, wt.BOOL, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-    bind(user.GetMessageW, ct.c_int, ct.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT)
-    bind(user.TranslateMessage, wt.BOOL, ct.POINTER(wt.MSG))
-    bind(user.DispatchMessageW, ct.c_ssize_t, ct.POINTER(wt.MSG))
-
-    @wndproc
-    def window_proc(hwnd, msg, wp, lp):
-        if msg == 2:  # WM_DESTROY
-            user.PostQuitMessage(0)
-            return 0
-        return user.DefWindowProcW(hwnd, msg, wp, lp)
-
-    instance = check(kernel.GetModuleHandleW(None))
-    name = 'Chrome_WidgetWin_1'
-    wc = WindowClass(proc=window_proc, instance=instance, name=name)
-    check(user.RegisterClassW(ct.byref(wc)))
-    hwnd = check(user.CreateWindowExW(0x40000, name, 'Gemini Dummy Test Window', 0x00CF0000,
-                                      -20000, -20000, 820, 620, None, None, instance, None))
-    no_activate = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-    user.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
-    check(user.SetWindowPos(hwnd, 1, 0, 0, 0, 0, no_activate))  # HWND_BOTTOM
-
-    def placement():
-        wp = Placement(length=ct.sizeof(Placement))
-        check(user.GetWindowPlacement(hwnd, ct.byref(wp)))
-        return wp
-
-    def snapshot():
-        ex = user.GetWindowLongW(hwnd, -20) & 0xffffffff  # GWL_EXSTYLE
-        alpha, color, flags = ct.c_ubyte(255), wt.DWORD(), wt.DWORD()
-        if ex & 0x80000:
-            check(user.GetLayeredWindowAttributes(hwnd, ct.byref(color), ct.byref(alpha), ct.byref(flags)))
-            if not flags.value & 2:  # LWA_ALPHA
-                alpha.value = 255
-        wp = placement()
-        print(json.dumps(dict(hwnd=hwnd, pid=os.getpid(), visible=bool(user.IsWindowVisible(hwnd)),
-                              iconic=bool(user.IsIconic(hwnd)), foreground=user.GetForegroundWindow() == hwnd,
-                              width=wp.normal.right - wp.normal.left, height=wp.normal.bottom - wp.normal.top,
-                              ex_style=ex, alpha=alpha.value, placement_flags=wp.flags, show_cmd=wp.show)), flush=True)
-
-    commands = [b'snapshot', b'iconic', b'hidden', b'topmost']
-    wm_app = 0x8000
-
-    def read_commands():
-        # Unbuffered reads allow WM_CLOSE to exit even while stdin is open.
-        line = b''
-        while chunk := os.read(0, 1):
-            if chunk == b'\n':
-                cmd = line.strip()
-                line = b''
-                if cmd in commands:
-                    user.PostMessageW(hwnd, wm_app, commands.index(cmd), 0)
-            else:
-                line += chunk
-        user.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE on parent EOF
-
-    threading.Thread(target=read_commands, daemon=True).start()
-    msg = wt.MSG()
-    while True:
-        rc = user.GetMessageW(ct.byref(msg), None, 0, 0)
-        if rc == -1:
-            raise ct.WinError(ct.get_last_error())
-        if rc == 0:
-            return
-        if msg.message == wm_app and msg.hWnd == hwnd:
-            command = commands[msg.wParam]
-            if command == b'iconic':
-                wp = placement()
-                wp.flags |= 2  # WPF_RESTORETOMAXIMIZED
-                wp.show = 7  # SW_SHOWMINNOACTIVE
-                check(user.SetWindowPlacement(hwnd, ct.byref(wp)))
-            elif command == b'hidden':
-                user.ShowWindow(hwnd, 0)  # SW_HIDE
-            elif command == b'topmost':
-                check(user.SetWindowPos(hwnd, -1, 0, 0, 0, 0, no_activate))  # HWND_TOPMOST
-            snapshot()
-        else:
-            user.TranslateMessage(ct.byref(msg))
-            user.DispatchMessageW(ct.byref(msg))
 
 
 def _dummy_window_pool_main():
@@ -1211,11 +1087,7 @@ _COMPILED_HELPER_CACHE: tuple[str, Path, Path, Path] | None = None
 
 
 def _shared_helper_cache_key() -> str:
-    digest_fn = getattr(dock_uia, '_current_helper_digest', None)
-    if callable(digest_fn):
-        with suppress(OSError, ValueError):
-            return str(digest_fn())
-    return hashlib.sha256(dock_uia._HELPER_CS.encode('utf-8')).hexdigest()
+    return str(dock_uia._current_helper_digest())
 
 
 def _get_shared_compiled_helper() -> tuple[Path, Path, Path]:
@@ -1540,7 +1412,7 @@ class CompiledHelperCase(IsolatedBusTestCase):
                     _release_dummy_pool_proc(child, healthy[idx])
             return
 
-        code = inspect.getsource(_dummy_window_main) + '\n_dummy_window_main()\n'
+        code = inspect.getsource(_dummy_window_pool_main) + '\n_dummy_window_pool_main()\n'
         procs = []
         try:
             for executable in specs:
@@ -1552,16 +1424,15 @@ class CompiledHelperCase(IsolatedBusTestCase):
             pairs = []
             for child in procs:
                 q = _make_query(child)
-                child.stdin.write(b'snapshot\n')
+                child.stdin.write(b'create\n')
                 child.stdin.flush()
-                pairs.append((child, q))
-            for child, _q in pairs:
                 initial = read_json_line(child.stdout)
                 self.assertEqual(initial['pid'], child.pid)
                 self.assertGreater(initial['hwnd'], 0)
                 self.assertTrue(initial['visible'])
                 self.assertEqual((initial['width'], initial['height']), (820, 620))
                 self.assertFalse(initial['iconic'] or initial['foreground'], initial)
+                pairs.append((child, q))
             yield pairs
         finally:
             in_exc = sys.exc_info()[0] is not None

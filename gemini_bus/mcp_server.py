@@ -4,7 +4,6 @@ from __future__ import annotations
 import atexit
 from collections.abc import Callable
 from contextlib import contextmanager, ExitStack, suppress
-import inspect
 import json
 import math
 import os
@@ -17,7 +16,7 @@ from typing import BinaryIO
 
 from . import __version__
 from . import config as _config_mod
-from .dock import DEFAULT_STATUS_WAIT_CAP, GeminiDockService, _redact_dock_url
+from .dock import DEFAULT_STATUS_WAIT_CAP, GeminiDockService, _redact_dock_url, compact_dock_status
 
 DEFAULT_PROTOCOL_VERSION = '2025-06-18'
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({'2024-11-05', '2025-03-26', '2025-06-18'})
@@ -180,9 +179,9 @@ def _req_key(req_id) -> tuple[type, str | int]:
     return (type(req_id), req_id)
 
 
-def _require_str(args: dict, key: str, *, allow_empty: bool = False) -> str:
+def _require_str(args: dict, key: str) -> str:
     val = args.get(key)
-    if not isinstance(val, str) or (not allow_empty and not val.strip()):
+    if not isinstance(val, str) or not val.strip():
         raise _RPCError(-32602, f'Invalid params: "{key}" must be a non-empty string.')
     return val
 
@@ -230,13 +229,10 @@ def _optional_int(args: dict, key: str, default: int) -> int:
 
 
 def _enforce_private_runtime_dirs() -> tuple[bool, str]:
-    ensure_acl = getattr(_config_mod, 'ensure_private_dir_acl', None)
-    if not callable(ensure_acl):
-        return True, ''
     for dir_path in (_config_mod.STATE_DIR, _config_mod.CENTRAL_BUS_DIR):
         try:
             _config_mod.ensure_real_dir(dir_path)
-            acl_res = ensure_acl(dir_path)
+            acl_res = _config_mod.ensure_private_dir_acl(dir_path)
         except (OSError, ValueError) as exc:
             return False, f'Cannot secure runtime directory ({os.fspath(dir_path)}): {exc}'
         if isinstance(acl_res, dict) and acl_res.get('ok') is False:
@@ -286,21 +282,15 @@ class MCPServer:
         except Exception:
             pass
 
-    def _read_line_chunk(self, limit: int) -> bytes:
-        try:
-            return self.stdin.readline(limit)
-        except TypeError:
-            return self.stdin.readline()
-
     def _drain_line(self) -> None:
         while True:
-            part = self._read_line_chunk(65536)
+            part = self.stdin.readline(65536)
             if not part or part.endswith(b'\n'):
                 return
 
-    def _readline_bounded(self, limit: int, *, drain: bool = True) -> tuple[bytes, bool]:
-        """Read one line bounded by limit bytes (excluding trailing CRLF); optionally drain overflow."""
-        line = self._read_line_chunk(limit + 2)
+    def _readline_bounded(self, limit: int) -> tuple[bytes, bool]:
+        """Read one line bounded by limit bytes (excluding trailing CRLF)."""
+        line = self.stdin.readline(limit + 2)
         if not line:
             return b'', False
         if line.endswith(b'\n'):
@@ -308,8 +298,6 @@ class MCPServer:
             return line, raw_len > limit
         if len(line) < limit + 2:
             return line, len(line) > limit
-        if drain:
-            self._drain_line()
         return line, True
 
     def _read_exact(self, n: int) -> bytes | None:
@@ -328,7 +316,7 @@ class MCPServer:
     def _read_message(self) -> tuple[bytes | None, str]:
         """Read next JSON-RPC payload; returns (raw_bytes, framing) where framing is 'jsonl' or 'lsp'."""
         while True:
-            line = self._read_line_chunk(self.MAX_HEADER_LINE_BYTES + 2)
+            line = self.stdin.readline(self.MAX_HEADER_LINE_BYTES + 2)
             if not line:
                 return None, 'jsonl'
             prefix = line.lower()
@@ -357,7 +345,7 @@ class MCPServer:
                     if k == 'content-length' and k in headers:
                         raise _FramingError('Duplicate Content-Length header.')
                     headers[k] = v
-                    nxt, nxt_too_long = self._readline_bounded(self.MAX_HEADER_LINE_BYTES, drain=False)
+                    nxt, nxt_too_long = self._readline_bounded(self.MAX_HEADER_LINE_BYTES)
                     if not nxt:
                         return None, 'lsp'
                     if nxt_too_long:
@@ -379,7 +367,7 @@ class MCPServer:
             if not line.endswith(b'\n') and len(line) >= self.MAX_HEADER_LINE_BYTES + 2:
                 extra_budget = self.MAX_MESSAGE_BYTES + 2 - len(line)
                 if extra_budget > 0:
-                    line += self._read_line_chunk(extra_budget)
+                    line += self.stdin.readline(extra_budget)
             too_long = len(line.rstrip(b'\r\n')) > self.MAX_MESSAGE_BYTES or (
                 not line.endswith(b'\n') and len(line) >= self.MAX_MESSAGE_BYTES + 2
             )
@@ -416,7 +404,7 @@ class MCPServer:
             except (OSError, ValueError):
                 with self._state_lock:
                     self._pipe_closed = True
-        self._cancel_all_inflight()
+        self._cancel_inflight()
         return False
 
     def _make_error(self, req_id, code: int, message: str, data=None) -> dict:
@@ -485,15 +473,12 @@ class MCPServer:
                 if not math.isfinite(val) or val < 0:
                     raise _RPCError(-32602, 'Invalid params: "wait_seconds" must be >= 0.')
                 wait_seconds = min(val, MCP_MAX_WAIT_SECONDS)
-            wait_fn = getattr(self.service, 'wait_task_status', None)
-            if wait_seconds > 0 and callable(wait_fn):
-                result = wait_fn(task_id, wait_seconds=wait_seconds, cancel_event=cancel_event)
+            if wait_seconds > 0:
+                result = self.service.wait_task_status(task_id, wait_seconds=wait_seconds, cancel_event=cancel_event)
             else:
                 result = self.service.get_task_status(task_id)
-            if not include_reply and isinstance(result, dict) and 'reply_text' in result:
-                result = result.copy()
-                reply_text = str(result.pop('reply_text') or '')
-                result.update(reply_omitted=True, reply_chars=len(reply_text))
+            if not include_reply and isinstance(result, dict):
+                result = compact_dock_status(result)
             is_error = not bool(result.get('found'))
         elif name == 'gemini_list_sessions':
             limit = _optional_int(arguments, 'limit', 20)
@@ -503,7 +488,7 @@ class MCPServer:
         elif name == 'gemini_dock_info':
             result = self.service.dock_info()
             is_error = not bool(result.get('ok'))
-        elif name == 'gemini_cancel_task':
+        else:
             raw_task_id = arguments.get('task_id')
             cancel_all = arguments.get('cancel_all', False)
             if not isinstance(cancel_all, bool):
@@ -522,8 +507,6 @@ class MCPServer:
                     'Invalid params: provide "task_id", or pass "cancel_all": true to cancel all active tasks.',
                 )
             is_error = not bool(result.get('ok'))
-        else:
-            raise _RPCError(-32602, f'Unknown tool: {name}')
 
         return {
             'content': [
@@ -690,9 +673,6 @@ class MCPServer:
             reset_dispatched()
             self._log(f'Could not start cancellation for task_id={task_id}: {exc}')
 
-    def _cancel_all_inflight(self, *, synchronous: bool = False) -> None:
-        self._cancel_inflight(synchronous=synchronous)
-
     def _cancel_inflight(self, *, predicate=None, synchronous: bool = False) -> bool:
         signalled = False
         to_cancel: list[tuple[str, dict]] = []
@@ -741,28 +721,21 @@ class MCPServer:
             self._cleanup_started = True
             self._shutting_down.set()
         try:
-            self._cancel_all_inflight(synchronous=True)
-            has_active = getattr(self.service, 'has_active_tasks', None)
-            active = has_active() if callable(has_active) else bool(getattr(self.service, '_active_tasks', None))
-            if active:
+            self._cancel_inflight(synchronous=True)
+            if self.service.has_active_tasks():
                 with suppress(Exception):
                     self.service.cancel_task('')
-            join_watchers = getattr(self.service, 'join_watchers', None)
-            if callable(join_watchers):
-                join_watchers(timeout=self._SHUTDOWN_CANCEL_TIMEOUT)
-            has_cloak = getattr(self.service, 'has_active_primary_cloak', None)
+            self.service.join_watchers(timeout=self._SHUTDOWN_CANCEL_TIMEOUT)
             deadline = time.monotonic() + self._CLOAK_UNWIND_TIMEOUT
             with suppress(Exception):
-                while callable(has_cloak) and has_cloak():
+                while self.service.has_active_primary_cloak():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     time.sleep(min(0.05, remaining))
         finally:
-            fn = getattr(self.service, 'emergency_uncloak', None)
-            if callable(fn):
-                with suppress(Exception):
-                    fn()
+            with suppress(Exception):
+                self.service.emergency_uncloak()
 
     def _handle_cancelled_notification(self, params: dict) -> None:
         req_id = params.get('requestId')
@@ -890,47 +863,37 @@ class MCPServer:
         self,
         msg: dict,
         framing: str,
-        req_key: tuple[type, str | int] | None = None,
-        entry: dict | None = None,
+        req_key: tuple[type, str | int],
+        entry: dict,
     ) -> None:
-        if req_key is None and isinstance(msg, dict) and 'id' in msg and _is_valid_req_id(msg.get('id')):
-            req_key = _req_key(msg.get('id'))
-            params = msg.get('params')
-            name = params.get('name') if isinstance(params, dict) else None
-            entry = self._register_request(msg['id'], name.strip() if isinstance(name, str) else '', framing, threaded=True)
-            if entry is None:
-                return
-        cancel_event = entry['cancel_event'] if entry is not None else None
-        on_task_created = None
-        if entry is not None:
-            def _on_task_created(task_id: str) -> None:
-                with self._state_lock:
-                    entry['task_id'] = task_id
-                    dispatch = entry['cancel_event'].is_set() and not entry.get('cancel_dispatched')
-                    if dispatch:
-                        entry['cancel_dispatched'] = True
-                if dispatch:
-                    self._spawn_cancel_worker(task_id, req_id=msg.get('id'))
+        cancel_event = entry['cancel_event']
 
-            on_task_created = _on_task_created
+        def _on_task_created(task_id: str) -> None:
+            with self._state_lock:
+                entry['task_id'] = task_id
+                dispatch = entry['cancel_event'].is_set() and not entry.get('cancel_dispatched')
+                if dispatch:
+                    entry['cancel_dispatched'] = True
+            if dispatch:
+                self._spawn_cancel_worker(task_id, req_id=msg.get('id'))
+
         try:
             resp = self.handle_request(
                 msg,
                 cancel_event=cancel_event,
-                on_task_created=on_task_created,
+                on_task_created=_on_task_created,
             )
             if resp is not None:
                 with self._state_lock:
-                    if entry is not None and entry.get('cancelled_by_notification'):
+                    if entry.get('cancelled_by_notification'):
                         return
                 self._write_message(resp, framing)
         finally:
-            if req_key is not None:
-                with self._state_lock:
-                    if self._inflight.get(req_key) is entry:
-                        self._inflight.pop(req_key, None)
-                    if entry and entry.get('cancel_task_id'):
-                        self._active_cancel_task_ids.discard(entry['cancel_task_id'])
+            with self._state_lock:
+                if self._inflight.get(req_key) is entry:
+                    self._inflight.pop(req_key, None)
+                if entry.get('cancel_task_id'):
+                    self._active_cancel_task_ids.discard(entry['cancel_task_id'])
 
     def _dispatch_message(self, msg, framing: str) -> None:
         raw_tool_name = (
@@ -1040,7 +1003,7 @@ class MCPServer:
                     with self._state_lock:
                         cancel = cancelled_long or bool(self._inflight) or any(t.is_alive() for t in self._workers)
                 if cancel:
-                    self._cancel_all_inflight()
+                    self._cancel_inflight()
                     self._join_workers(time.monotonic() + self._SHUTDOWN_CANCEL_TIMEOUT)
             finally:
                 self.shutdown_cleanup()
@@ -1143,10 +1106,7 @@ def run_mcp_stdio() -> int:
                     if sig is not None:
                         previous[sig] = signal.signal(sig, on_shutdown)
             service = GeminiDockService()
-            streams = {}
-            params = inspect.signature(MCPServer).parameters
-            if proto_in is not None and ('stdin' in params or any(p.kind == p.VAR_KEYWORD for p in params.values())):
-                streams = {'stdin': proto_in, 'stdout': proto_out}
+            streams = {'stdin': proto_in, 'stdout': proto_out} if proto_in is not None else {}
             server = MCPServer(service=service, **streams)
             atexit.register(cleanup)
             return server.serve_forever()

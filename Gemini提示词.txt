@@ -10,6 +10,6 @@
 3. 等 1–2 秒，用 view_file 读取 .gemini-bus/out/<unique_id>.json。尚无结果时稍后再读，必要时查 .gemini-bus/state.json。出错或摘要截断时，按 next_read 查看 .gemini-bus/logs/<unique_id>.log（或用 gemini-bus.cmd logs <unique_id> --cursor b:0:1 --json 续读），不要为获取更多输出重跑命令。
 4. 同一 ID 换命令、脚本、cwd、env 或超时时间会触发 request_id_conflict。请检查 .gemini-bus/out/<unique_id>-conflict.json（ID 超过 55 个字符时为 out/<unique_id前55字符>-conflict.json；若该名称已被占用则写入 out/err-<随机串>.json）。原 out/<unique_id>.json 会保留，不能当作新结果。换新 ID 再提交。
 5. 需要取消命令时，把 {"action":"cancel","id":"<unique_id>"} 写入 .gemini-bus/in/cancel-<unique_id>.json，再查原任务的结果文件。若收到 workspace_quarantined，请提示用户确认无残留进程后运行 gemini-bus.cmd unlock "<目录>"。
-6. 若任务指定了 .gemini-bus/dock/<task_id>/result.md，全部完成后把完整答复一次写入指定文件。Gemini 的 task_id 与本机命令的 unique_id 分开使用。
+6. 若任务指定了 .gemini-bus/dock/<task_id>/result.md，请尽早创建该文件并增量追加进展；全部完成后再于末行追加独立一行 DONE（编排器仅在文件稳定且末行为独立 DONE 时判定完成）。Gemini 的 task_id 与本机命令的 unique_id 分开使用。
 
 请直接开始处理以下需求。

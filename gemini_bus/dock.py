@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -79,6 +78,11 @@ def _worker_signature(meta: object) -> tuple[int, str, str] | None:
     return pid, str(meta.get('token') or ''), str(meta.get('started_at') or '')
 
 
+def build_worker_argv(pyw: Path, *, app_root: Path | None = None) -> list[str]:
+    root = _config_mod.APP_ROOT if app_root is None else app_root
+    return [str(pyw), '-I', '-B', '-X', 'utf8', str(root / 'gemini_bus' / 'run.py'), 'worker']
+
+
 def _try_spawn_bus_worker(interrupted: Callable[[], str]) -> tuple[bool, str]:
     try:
         with single_instance_lock(_config_mod.LOCK_FILE, exclusive=True, retry_timeout=0.0):
@@ -98,7 +102,7 @@ def _try_spawn_bus_worker(interrupted: Callable[[], str]) -> tuple[bool, str]:
     entry = _config_mod.APP_ROOT / 'gemini_bus' / 'run.py'
     if not entry.is_file():
         return False, f'未找到后台守护进程入口脚本: {entry}'
-    argv = [str(pyw), '-I', '-B', '-X', 'utf8', str(entry), 'worker']
+    argv = build_worker_argv(pyw)
     if reason := interrupted():
         return False, reason
     try:
@@ -213,22 +217,6 @@ def normalize_dock_model(raw: str | None, *, default: str = DEFAULT_DOCK_MODEL) 
     raise ValueError(f'不支持模型 {raw!r}，可选模型为 {", ".join(SUPPORTED_DOCK_MODELS)}。')
 
 
-def _fn_accepts_kwarg(fn, name: str) -> bool:
-    wrapped = getattr(fn, '_mock_wraps', None)
-    if callable(wrapped):
-        fn = wrapped
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD or (
-            param.name == name and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        ):
-            return True
-    return False
-
-
 class _CombinedCancelEvent:
     """Read both cancellation sources without setting or clearing either one."""
 
@@ -326,13 +314,6 @@ def _opening_header(user_prompt: str, *, task_id: str = '', is_followup: bool = 
         return "[Follow-up] Continue with this conversation's context.\n"
     title = extract_task_title(user_prompt) or task_id
     return f'Task: {title}\n' if title else ''
-
-
-def _make_title(prompt: str, limit: int = 80) -> str:
-    collapsed = ' '.join((prompt or '').split())
-    if len(collapsed) <= limit:
-        return collapsed
-    return collapsed[: limit - 3].rstrip() + '...'
 
 
 def _summarize_reply(text: str, limit: int = 280) -> str:
@@ -459,7 +440,7 @@ def _render_pointer_bus_message(
     return (
         f'{header}'
         f'Immediately use `view_file` on `{prompt_path}` to read the full task instructions before acting.\n'
-        f'Task preview: {_make_title(user_prompt, limit=160)}\n\n'
+        f'Task preview: {_summarize_reply(user_prompt, limit=160)}\n\n'
         f'{_bus_instructions(cwd, result_path, host_commands=host_commands)}'
     )
 
@@ -532,7 +513,6 @@ def _dock_task_metadata(
         'conversation_id': str(session.get('conversation_id') or ''),
         'conversation_url': str(session.get('conversation_url') or ''),
         'model': model,
-        'mode': 'task',
         'host_commands': bool(host_commands),
         'turns': int(session.get('turns') or 0),
         'cwd': str(cwd or session.get('cwd') or ''),
@@ -557,20 +537,56 @@ def _dock_stop_confirmed(row: dict) -> bool:
     )
 
 
-def _is_task_wait_terminal(res: dict) -> bool:
+def _is_reconcilable_status(
+    status: str, *, error_code: str = '', ambiguous: bool = False, stop_confirmed: bool = False,
+) -> bool:
+    return (
+        status in ('queued', 'running', 'needs_approval', 'timed_out')
+        or (status == 'cancelled' and not stop_confirmed)
+        or (status == 'failed' and (ambiguous or error_code == 'missing_done_marker'))
+        or (status == 'interrupted' and error_code in ('owner_exited', 'stale_lease_expired'))
+    )
+
+
+def _can_reconcile_result_row(row: dict) -> bool:
+    return bool(row.get('result_path')) and _is_reconcilable_status(
+        str(row.get('status') or ''),
+        error_code=str(row.get('error_code') or ''),
+        ambiguous=bool(row.get('ambiguous')),
+        stop_confirmed=bool(row.get('finished_at')),
+    )
+
+
+def is_dock_task_terminal(res: dict) -> bool:
+    if not res.get('found', True):
+        return True
     status = str(res.get('status') or '')
     if status not in DOCK_TERMINAL_STATUSES:
         return False
     return status != 'cancelled' or bool(res.get('stop_confirmed'))
 
 
-def _can_reconcile_result_row(row: dict) -> bool:
-    return bool(row.get('result_path')) and (
-        row['status'] in ('queued', 'running', 'needs_approval', 'timed_out')
-        or (row['status'] == 'cancelled' and not row.get('finished_at'))
-        or (row['status'] == 'failed' and (bool(row.get('ambiguous')) or row.get('error_code') == 'missing_done_marker'))
-        or (row['status'] == 'interrupted' and row.get('error_code') in ('owner_exited', 'stale_lease_expired'))
+def is_dock_snapshot_final(res: dict) -> bool:
+    if not is_dock_task_terminal(res):
+        return False
+    status = str(res.get('status') or '')
+    if status == 'interrupted':
+        return bool(res.get('stop_confirmed')) and res.get('error_code') not in ('owner_exited', 'stale_lease_expired')
+    return not _is_reconcilable_status(
+        status,
+        error_code=str(res.get('error_code') or ''),
+        ambiguous=bool(res.get('ambiguous')),
+        stop_confirmed=bool(res.get('stop_confirmed')),
     )
+
+
+def compact_dock_status(res: dict) -> dict:
+    out = dict(res)
+    if 'reply_text' in out:
+        reply_text = str(out.pop('reply_text') or '')
+        out['reply_omitted'] = True
+        out['reply_chars'] = len(reply_text)
+    return out
 
 
 def _done_start(text: str) -> int | None:
@@ -663,11 +679,15 @@ def _open_regular_readonly(path: Path):
     return os.fdopen(fd, 'rb')
 
 
+def _is_regular_result_stat(st: os.stat_result) -> bool:
+    return not is_name_surrogate_reparse(st) and stat.S_ISREG(st.st_mode)
+
+
 def _read_result_file_checked(
     path: Path, *, root_dir: Path | None = None, expected_signature: tuple[int, int] | None = None,
 ) -> tuple[str, str, str, bool]:
     def check_stat(info: os.stat_result) -> tuple[int, int]:
-        if is_name_surrogate_reparse(info) or not stat.S_ISREG(info.st_mode):
+        if not _is_regular_result_stat(info):
             raise ValueError('拒绝读取链接或非普通文件')
         if info.st_size > MAX_RESULT_BYTES:
             raise ValueError(f'文件超过体积上限 ({MAX_RESULT_BYTES} B)')
@@ -719,7 +739,7 @@ def _inspect_result_tail(path: Path, *, root_dir: Path | None = None, check_done
         with ExitStack() as stack:
             _pin_handoff_path(root_dir, path, stack)
             st = path.lstat()
-            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            if not _is_regular_result_stat(st) or st.st_size <= 0:
                 return 0, False, False
             with _open_regular_readonly(path) as f:
                 fs = os.fstat(f.fileno())
@@ -764,25 +784,18 @@ def _redact_dock_url(raw_url: str) -> str:
     return _redact_diagnostic_url(raw_url)
 
 
-def _sanitize_dock_doc_candidates(raw_candidates) -> list[dict]:
-    from .dock_uia import _sanitize_doc_candidates
-
-    return _sanitize_doc_candidates(raw_candidates)
-
-
-def _sanitize_controls_summary(raw: object) -> dict:
-    from .dock_uia import _sanitize_controls_summary as _sanitize
-
-    return _sanitize(raw)
+def _copy_modal_fields(out: dict, source: dict) -> None:
+    if source.get('modal_blocked'):
+        out['modal_blocked'] = True
+    if isinstance(source.get('modal_buttons'), list) and source['modal_buttons']:
+        out['modal_buttons'] = [s for s in source['modal_buttons'] if isinstance(s, str)]
 
 
 def _is_blocked_state(res: dict) -> bool:
     return bool(
         res.get('needs_login')
-        or res.get('status') == 'needs_login'
         or res.get('error') == 'window_blocked_by_approval'
         or res.get('needs_approval')
-        or res.get('status') == 'needs_approval'
     )
 
 
@@ -920,6 +933,41 @@ class GeminiDockService:
                         time.sleep(min(0.08, remaining))
             yield
 
+    @contextmanager
+    def _try_borrow_locks(self):
+        probe_timeout = float(self._BORROW_PROBE_TIMEOUT)
+        lock_deadline = time.monotonic() + probe_timeout
+        if not self._dispatch_lock.acquire(timeout=probe_timeout):
+            yield False
+            return
+        try:
+            try:
+                with self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic())):
+                    yield True
+            except BusBusy:
+                yield False
+        finally:
+            self._dispatch_lock.release()
+
+    @contextmanager
+    def _acquire_ui_locks(
+        self,
+        *,
+        timeout: float,
+        task_id: str = '',
+        cancel_event: threading.Event | _CombinedCancelEvent | None = None,
+        heartbeat: Callable[[], bool] | None = None,
+    ):
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        lock_args = {'task_id': task_id, 'cancel_event': cancel_event, 'heartbeat': heartbeat} if (
+            task_id or cancel_event is not None or heartbeat is not None
+        ) else {}
+        with (
+            self._acquire_dispatch_lock(timeout=timeout, **lock_args),
+            self._acquire_cross_process_lock(timeout=max(0.0, deadline - time.monotonic()), **lock_args),
+        ):
+            yield
+
     def _task_ended_in_db(self, task_id: str) -> bool:
         if not task_id:
             return False
@@ -961,10 +1009,7 @@ class GeminiDockService:
     def driver(self):
         with self._state_lock:
             if self._driver is None:
-                kwargs = {'recover_on_init': False} if _fn_accepts_kwarg(_create_default_driver, 'recover_on_init') else {}
-                self._driver = _create_default_driver(**kwargs)
-                if 'recover_on_init' not in kwargs:
-                    self._init_recover_done = True
+                self._driver = _create_default_driver(recover_on_init=False)
             drv = self._driver
         if not self._init_recover_done:
             with self._init_recover_lock:
@@ -998,8 +1043,7 @@ class GeminiDockService:
         with self._state_lock:
             created = self._driver is None and os.path.lexists(_config_mod.STATE_DIR / 'primary_cloak.json')
             if created:
-                kwargs = {'recover_on_init': False} if _fn_accepts_kwarg(_create_default_driver, 'recover_on_init') else {}
-                self._driver = _create_default_driver(**kwargs)
+                self._driver = _create_default_driver(recover_on_init=False)
                 self._init_recover_done = True
             drv = self._driver
             initial = getattr(drv, '_init_cloak_recovery', None)
@@ -1016,14 +1060,8 @@ class GeminiDockService:
             return result
         return {'ok': True, 'recovered': False, 'skipped': True}
 
-    def _ensure_driver_running(self, *, visible: bool = False, cancel_event=None, deadline=None) -> dict:
-        driver = self.driver
-        kwargs = {'visible': visible}
-        if cancel_event is not None and _fn_accepts_kwarg(driver.ensure_running, 'cancel_event'):
-            kwargs['cancel_event'] = cancel_event
-        if deadline is not None and _fn_accepts_kwarg(driver.ensure_running, 'deadline'):
-            kwargs['deadline'] = deadline
-        res = driver.ensure_running(**kwargs)
+    def _ensure_driver_running(self, *, cancel_event=None, deadline=None) -> dict:
+        res = self.driver.ensure_running(cancel_event=cancel_event, deadline=deadline)
         return res if isinstance(res, dict) else {}
 
     def _inspect_driver(self) -> dict:
@@ -1044,7 +1082,7 @@ class GeminiDockService:
                     'ok': False, 'alive': False, 'has_doc': False, 'iconic': False,
                     'error': 'diagnose_not_supported', 'message': '当前驱动不支持只读 UIA 诊断。',
                 }
-            res = fn(timeout=timeout) if _fn_accepts_kwarg(fn, 'timeout') else fn()
+            res = fn(timeout=timeout)
             if isinstance(res, dict):
                 return res
             return {
@@ -1089,27 +1127,14 @@ class GeminiDockService:
                 'default_task_timeout': default_task_timeout,
                 'error_code': 'config_error', 'error_message': cfg_err,
             }
-        probe_timeout = float(self._BORROW_PROBE_TIMEOUT)
-        lock_deadline = time.monotonic() + probe_timeout
-        borrow_in_progress = not self._dispatch_lock.acquire(timeout=probe_timeout)
-        if borrow_in_progress:
-            state = {'alive': True, 'busy': True}
-        else:
-            try:
-                try:
-                    with self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic())):
-                        state = self._inspect_driver()
-                except BusBusy:
-                    borrow_in_progress = True
-                    state = {'alive': True, 'busy': True}
-            finally:
-                self._dispatch_lock.release()
+        with self._try_borrow_locks() as acquired:
+            borrow_in_progress = not acquired
+            state = self._inspect_driver() if acquired else {'alive': True, 'busy': True}
         with self._state_lock:
             active_task_ids = list(self._active_tasks)
         db_active = self.db.list_active_dock_tasks(include_unconfirmed_cancelled=True, limit=50)
         db_active_task_ids = [r['task_id'] for r in db_active]
         active_task_ids = list(dict.fromkeys(active_task_ids + db_active_task_ids))
-        sessions = self.db.list_dock_sessions(limit=5)
         raw_url = str(state.get('url') or '')
         conv_id = str(state.get('conversation_id') or _extract_conversation_id(raw_url))
         url = _redact_dock_url(raw_url)
@@ -1126,10 +1151,9 @@ class GeminiDockService:
             'needs_login': needs_login,
             'busy': bool(state.get('busy', False)),
             'needs_approval': bool(state.get('needs_approval', False)),
-            'has_doc': bool(state['has_doc']) if 'has_doc' in state else bool(state.get('has_input') or raw_url),
+            'has_doc': bool(state.get('has_doc', False)),
             'iconic': bool(state.get('iconic', False)),
             'has_input': bool(state.get('has_input', False)),
-            'has_send': bool(state.get('has_send', False)),
             'url': url,
             'conversation_id': conv_id,
             'current_model': str(state.get('current_model') or ''),
@@ -1137,12 +1161,8 @@ class GeminiDockService:
             'active_task_ids': active_task_ids,
             'db_active_task_ids': db_active_task_ids,
             'default_task_timeout': default_task_timeout,
-            'recent_sessions': len(sessions),
         }
-        if state.get('modal_blocked'):
-            out['modal_blocked'] = True
-        if isinstance(state.get('modal_buttons'), list) and state['modal_buttons']:
-            out['modal_buttons'] = [s for s in state['modal_buttons'] if isinstance(s, str)]
+        _copy_modal_fields(out, state)
         if borrow_in_progress:
             out['borrow_in_progress'] = True
         elif out['alive']:
@@ -1155,6 +1175,8 @@ class GeminiDockService:
                        error_message=str(state.get('message') or ''))
         if 'approval_buttons' in state:
             out['approval_buttons'] = state['approval_buttons']
+        from .dock_uia import _sanitize_controls_summary
+
         clean_summary = _sanitize_controls_summary(state.get('controls_summary'))
         if clean_summary:
             out['controls_summary'] = clean_summary
@@ -1183,40 +1205,22 @@ class GeminiDockService:
         cfg_err = _config_error_message(cfg)
         if cfg_err:
             return {**base, 'ok': False, 'error_code': 'config_error', 'error_message': cfg_err}
-        probe_timeout = float(self._BORROW_PROBE_TIMEOUT)
-        lock_deadline = time.monotonic() + probe_timeout
-        borrow_in_progress = not self._dispatch_lock.acquire(timeout=probe_timeout)
-        if borrow_in_progress:
-            return {
-                **base,
-                'alive': True,
-                'borrow_in_progress': True,
-                'message': '当前正有其他任务借用 Gemini Desktop 窗口，请稍后重试 UIA 诊断。',
-            }
-        try:
-            try:
-                with self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic())):
-                    raw = self._diagnose_driver_uia(timeout=timeout)
-            except BusBusy:
+        with self._try_borrow_locks() as acquired:
+            if not acquired:
                 return {
                     **base,
                     'alive': True,
                     'borrow_in_progress': True,
                     'message': '当前正有其他任务借用 Gemini Desktop 窗口，请稍后重试 UIA 诊断。',
                 }
-        finally:
-            self._dispatch_lock.release()
+            raw = self._diagnose_driver_uia(timeout=timeout)
 
-        err_code = str(raw.get('error_code') or raw.get('error') or '')
-        if 'alive' in raw:
-            alive = bool(raw['alive'])
-        elif err_code == 'dock_not_running':
-            alive = False
-        else:
-            alive = bool(raw.get('ok') or raw.get('has_doc') or raw.get('iconic') or raw.get('window_visible'))
+        from .dock_uia import _sanitize_doc_candidates
+
+        err_code = str(raw.get('error') or '')
         out = {
             **base,
-            'alive': alive,
+            'alive': bool(raw.get('alive', False)),
             'pid': raw.get('pid'),
             'has_doc': bool(raw.get('has_doc', False)),
             'url': _redact_dock_url(str(raw.get('url') or '')),
@@ -1227,18 +1231,15 @@ class GeminiDockService:
             'needs_approval': bool(raw.get('needs_approval', False)),
             'ui_mode': str(raw.get('ui_mode') or ''),
             'model_label': str(raw.get('model_label') or ''),
-            'doc_candidates': _sanitize_dock_doc_candidates(raw.get('doc_candidates')),
+            'doc_candidates': _sanitize_doc_candidates(raw.get('doc_candidates')),
             'landmarks': raw.get('landmarks') if isinstance(raw.get('landmarks'), dict) else {},
         }
-        if raw.get('modal_blocked'):
-            out['modal_blocked'] = True
-        if isinstance(raw.get('modal_buttons'), list) and raw['modal_buttons']:
-            out['modal_buttons'] = [s for s in raw['modal_buttons'] if isinstance(s, str)]
+        _copy_modal_fields(out, raw)
         if err_code or (raw.get('ok') is False and raw.get('has_doc') is not False):
             out.update(
                 ok=False,
                 error_code=err_code or 'diagnose_failed',
-                error_message=str(raw.get('error_message') or raw.get('message') or ''),
+                error_message=str(raw.get('message') or ''),
             )
         elif raw.get('message'):
             out['message'] = str(raw['message'])
@@ -1280,9 +1281,8 @@ class GeminiDockService:
         cloak_fn = getattr(self.driver, 'temporary_primary_cloak', None)
         if not callable(cloak_fn):
             return {'ok': False, 'error_code': 'cloak_not_supported', 'error_message': '当前驱动不支持隐身借用测试。'}
-        kwargs = {'lease_seconds': 30} if _fn_accepts_kwarg(cloak_fn, 'lease_seconds') else {}
         try:
-            with cloak_fn(**kwargs) as opened:
+            with cloak_fn(lease_seconds=30) as opened:
                 opened_dict = opened if isinstance(opened, dict) else {}
                 already_fg = bool(opened_dict.get('already_foreground'))
                 cloaked = bool(opened_dict.get('cloaked')) or (not already_fg and self.has_active_primary_cloak())
@@ -1330,16 +1330,9 @@ class GeminiDockService:
             return {'ok': True, 'skipped': True, 'reason': 'borrow_in_progress'}
         if not alive:
             return {'ok': True, 'skipped': True, 'reason': 'not_running'}
-        probe_timeout = float(self._BORROW_PROBE_TIMEOUT)
-        lock_deadline = time.monotonic() + probe_timeout
-        if self._dispatch_lock.acquire(timeout=probe_timeout):
-            try:
-                with self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic())):
-                    return self._cloak_roundtrip()
-            except BusBusy:
-                pass
-            finally:
-                self._dispatch_lock.release()
+        with self._try_borrow_locks() as acquired:
+            if acquired:
+                return self._cloak_roundtrip()
         return {'ok': True, 'skipped': True, 'reason': 'borrow_in_progress'}
 
     def smoke_check(self, *, test_cloak: bool = False) -> dict:
@@ -1435,15 +1428,6 @@ class GeminiDockService:
             'sessions': rows,
         }
 
-    def _commit_reply(
-        self, task_id: str, *, reply_text: str, reply_source: str, summary: str, finished_at: str,
-        model: str = '', reconcile: bool = False,
-    ) -> tuple[bool, int | None]:
-        return self.db.commit_dock_reply(
-            task_id, reply_text=reply_text, reply_source=reply_source, summary=summary,
-            finished_at=finished_at, model=model, reconcile=reconcile,
-        )
-
     def _reconcile_result(self, row: dict) -> bool:
         if not row.get('cwd') or not row.get('result_path') or self.db.read_only:
             return False
@@ -1452,7 +1436,7 @@ class GeminiDockService:
         def result_signature() -> tuple[int, int] | None:
             _validate_handoff_ancestors(root, path)
             st = path.lstat()
-            if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_RESULT_BYTES:
+            if not _is_regular_result_stat(st) or not 0 < st.st_size <= MAX_RESULT_BYTES:
                 return None
             return st.st_size, st.st_mtime_ns
 
@@ -1469,7 +1453,7 @@ class GeminiDockService:
         if error or not read or not reply or not _has_done_marker(reply):
             return False
         with self._state_lock:
-            saved, _ = self._commit_reply(
+            saved, _ = self.db.commit_dock_reply(
                 row['task_id'], reply_text=reply, reply_source='result_file', summary=_summarize_reply(reply),
                 finished_at=utc_now(), reconcile=True,
             )
@@ -1519,6 +1503,8 @@ class GeminiDockService:
                         entry['cancel_event'].set()
         out = dict(row)
         out.pop('request_sha', None)
+        out.pop('mode', None)
+        out.pop('reply_source', None)
         if not out.get('request_id'):
             out.pop('request_id', None)
         if not out.get('send_invoked_at'):
@@ -1527,7 +1513,7 @@ class GeminiDockService:
             out['ambiguous'] = True
         else:
             out.pop('ambiguous', None)
-        out['host_commands'] = bool(out.get('host_commands', 1))
+        out['host_commands'] = bool(out['host_commands'])
         out['found'] = True
         if reconciled and row['status'] == 'completed':
             out['reconciled'] = True
@@ -1540,9 +1526,6 @@ class GeminiDockService:
             out['conversation_id'] = sess['conversation_id']
             out['conversation_url'] = sess['conversation_url']
             out['turns'] = sess['turns']
-            if not out.get('model'):
-                out['model'] = str(sess.get('model') or DEFAULT_DOCK_MODEL)
-        out['mode'] = row.get('mode') or 'task'
         if row['status'] == 'needs_login':
             out['needs_login'] = True
         if row['status'] == 'needs_approval':
@@ -1559,7 +1542,7 @@ class GeminiDockService:
         """Bounded long-poll status query; cancelling only ends waiting without stopping the task."""
         wait = max(0.0, float(wait_seconds or 0.0))
         res = self.get_task_status(task_id)
-        if wait <= 0.0 or not res.get('found') or _is_task_wait_terminal(res):
+        if wait <= 0.0 or is_dock_task_terminal(res):
             return res
         deadline = time.monotonic() + wait
         interval = 0.25
@@ -1583,7 +1566,7 @@ class GeminiDockService:
                 time.sleep(step)
             interval = min(1.0, interval * 2.0)
             res = self.get_task_status(task_id)
-            if not res.get('found') or _is_task_wait_terminal(res):
+            if is_dock_task_terminal(res):
                 return res
 
     def _find_local_session_task(
@@ -1625,11 +1608,7 @@ class GeminiDockService:
         if not conversation_id:
             return {'ok': False, 'stopped': False, 'error': 'missing_conversation_id'}
         try:
-            stop = self.driver.stop_conversation
-            kwargs = {}
-            if _fn_accepts_kwarg(stop, 'deadline'):
-                kwargs['deadline'] = time.monotonic() + self._STOP_TIMEOUT
-            res = stop(conversation_id, return_to_original=True, **kwargs)
+            res = self.driver.stop_conversation(conversation_id, deadline=time.monotonic() + self._STOP_TIMEOUT)
         except Exception as exc:
             return {'ok': False, 'stopped': False, 'error': 'stop_exception', 'message': f'停止生成时出错。{exc}'}
         if isinstance(res, dict):
@@ -1691,11 +1670,7 @@ class GeminiDockService:
             if timeout is None:
                 timeout = min(self._MAX_STOP_LOCK_WAIT, self._STOP_TIMEOUT * self._stop_waiters)
         try:
-            deadline = time.monotonic() + timeout
-            with (
-                self._acquire_dispatch_lock(timeout=timeout),
-                self._acquire_cross_process_lock(timeout=max(0.0, deadline - time.monotonic())),
-            ):
+            with self._acquire_ui_locks(timeout=timeout):
                 if task_id:
                     return self._stop_task_under_lock(task_id=task_id, fallback_conv_id=conversation_id)
                 return self._stop_driver_locked(conversation_id)
@@ -1781,11 +1756,7 @@ class GeminiDockService:
             for entry in matches:
                 entry['cancel_event'].set()
                 tid = entry['task_id']
-                needs_stop = bool(
-                    entry.get('submitted') or entry.get('submitting')
-                    or (entry.get('status', 'running') == 'running' and entry.get('conversation_id')
-                        and 'submitted' not in entry)
-                )
+                needs_stop = bool(entry.get('submitted') or entry.get('submitting'))
                 if entry.get('status') == 'queued' and self.db.update_dock_task(
                     tid, expected_status='queued', status='cancelled', finished_at=utc_now(),
                     error_code='cancelled', error_message='已按请求取消任务。',
@@ -1818,7 +1789,7 @@ class GeminiDockService:
                         lambda: not entry.get('submitting') and not entry.get('stop_in_progress'),
                         timeout=self._MAX_STOP_LOCK_WAIT + self._STOP_TIMEOUT,
                     )
-                    if entry.get('stop_dispatched') or (ready and not entry.get('submitted', True)):
+                    if entry.get('stop_dispatched') or (ready and not entry.get('submitted')):
                         if status := self._confirm_cancelled_stop(tid):
                             finalized[tid] = status
                         continue
@@ -2200,7 +2171,7 @@ class GeminiDockService:
             task.session = self.db.create_dock_session({
                 'session_id': cur_session_id, 'conversation_id': '', 'conversation_url': '',
                 'title': extract_task_title(prompt) or task_id, 'cwd': str(resolved_cwd), 'model': eff_model,
-                'mode': 'task', 'turns': 0, 'status': 'active',
+                'turns': 0, 'status': 'active',
             })
         return task.run(outbound_text, pointer_text, on_task_created, wait=wait)
 
@@ -2389,8 +2360,8 @@ class GeminiDockService:
             )
             return inspected, None, self._ensure_cancelled_stopped(active_entry, blocked)
 
-        def completed(text: str, source: str) -> dict:
-            out = finish('completed', reply_text=text, reply_source=source, increment_turn=True)
+        def completed(text: str) -> dict:
+            out = finish('completed', reply_text=text, increment_turn=True)
             return self._ensure_cancelled_stopped(active_entry, out)
 
         check_file = self._watch_result_file(
@@ -2405,7 +2376,7 @@ class GeminiDockService:
                 return self._end_wait(active_entry, finish, lease_lost=lease_lost)
             now = time.monotonic()
             expired = now >= deadline
-            result, no_usable_file, _ = check_file(expired)
+            result, no_usable_file = check_file(expired)
             if result:
                 return result
             if expired:
@@ -2420,7 +2391,7 @@ class GeminiDockService:
                 next_check = now + recheck
                 check_due = False
             if expired or check_due:
-                state, other_tab, early, expired, _ = self._inspect_and_recheck(
+                state, other_tab, early, expired = self._inspect_and_recheck(
                     run_inspection, check_file, expired, deadline,
                 )
                 if early:
@@ -2458,9 +2429,7 @@ class GeminiDockService:
         heartbeat: Callable[[], bool], cancelled: Callable[[], bool], deadline: float, finish: Callable[..., dict],
     ) -> dict | None:
         idle = state.get('ok') is not False and not state.get('error') and state.get('busy') is False
-        action_count = state.get('response_action_count')
-        has_actions = bool(state.get('has_response_actions')) or (type(action_count) is int and action_count > 0)
-        if not (idle and has_actions):
+        if not (idle and state.get('has_response_actions')):
             return None
         if current_size > nudge_state['last_size']:
             nudge_state['no_progress'] = 0
@@ -2513,25 +2482,17 @@ class GeminiDockService:
             'and append a standalone `DONE` on the final line only when completely finished.'
         )
         lock_timeout = min(25.0, remaining)
-        lock_args = {'task_id': active_entry['task_id'], 'cancel_event': combined_cancel, 'heartbeat': heartbeat}
         with suppress(Exception):
-            lock_deadline = time.monotonic() + lock_timeout
-            with (
-                self._acquire_dispatch_lock(timeout=lock_timeout, **lock_args),
-                self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic()), **lock_args),
+            with self._acquire_ui_locks(
+                timeout=lock_timeout, task_id=active_entry['task_id'],
+                cancel_event=combined_cancel, heartbeat=heartbeat,
             ):
                 if cancelled() or time.monotonic() >= deadline:
                     return {'cancelled': cancelled()}
-                kwargs: dict = {}
-                if _fn_accepts_kwarg(submit_fn, 'cwd'):
-                    kwargs['cwd'] = str(resolved_cwd)
-                if _fn_accepts_kwarg(submit_fn, 'cancel_event'):
-                    kwargs['cancel_event'] = combined_cancel
-                if _fn_accepts_kwarg(submit_fn, 'deadline'):
-                    kwargs['deadline'] = deadline
                 res = submit_fn(
                     nudge_text, new_conversation=False, conversation_id=conv_id,
-                    model=str(session.get('model') or DEFAULT_DOCK_MODEL), return_to_original=True, **kwargs,
+                    model=str(session.get('model') or DEFAULT_DOCK_MODEL),
+                    cwd=str(resolved_cwd), cancel_event=combined_cancel, deadline=deadline,
                 )
                 return res if isinstance(res, dict) else {}
         return {}
@@ -2544,24 +2505,14 @@ class GeminiDockService:
         lock_timeout = 15.0 if visit_deadline is None else min(15.0, max(0.0, visit_deadline - time.monotonic()))
         inspect_fn = getattr(self.driver, 'inspect_conversation', None)
         if conv_id and callable(inspect_fn):
-            lock_args = {
-                'task_id': active_entry['task_id'], 'cancel_event': combined_cancel,
-                'heartbeat': heartbeat,
-            }
             with suppress(Exception):
-                lock_deadline = time.monotonic() + lock_timeout
-                with (
-                    self._acquire_dispatch_lock(timeout=lock_timeout, **lock_args),
-                    self._acquire_cross_process_lock(timeout=max(0.0, lock_deadline - time.monotonic()), **lock_args),
+                with self._acquire_ui_locks(
+                    timeout=lock_timeout, task_id=active_entry['task_id'],
+                    cancel_event=combined_cancel, heartbeat=heartbeat,
                 ):
                     if cancelled() or (visit_deadline is not None and time.monotonic() >= visit_deadline):
                         return {}
-                    inspect_kwargs = {}
-                    if _fn_accepts_kwarg(inspect_fn, 'cancel_event'):
-                        inspect_kwargs['cancel_event'] = combined_cancel
-                    if visit_deadline is not None and _fn_accepts_kwarg(inspect_fn, 'deadline'):
-                        inspect_kwargs['deadline'] = visit_deadline
-                    res = inspect_fn(conv_id, return_to_original=True, **inspect_kwargs)
+                    res = inspect_fn(conv_id, cancel_event=combined_cancel, deadline=visit_deadline)
                 if isinstance(res, dict):
                     return res
         return {}
@@ -2569,35 +2520,33 @@ class GeminiDockService:
     @staticmethod
     def _inspect_and_recheck(
         run_inspection: Callable, check_file: Callable, expired: bool, deadline: float,
-    ) -> tuple[dict, dict | None, dict | None, bool, bool]:
+    ) -> tuple[dict, dict | None, dict | None, bool]:
         state, other_tab, early = run_inspection(None if expired else deadline)
         if early:
-            return state, other_tab, early, expired, False
+            return state, other_tab, early, expired
         # A reply may have arrived while the UI was being inspected.
         was_expired = expired
         expired = time.monotonic() >= deadline
-        result, _, file_missing = check_file(expired)
+        result, _ = check_file(expired)
         if not result and expired and not was_expired and not other_tab and (not state or state.get('error') == 'timed_out'):
             state, other_tab, result = run_inspection(None)
             if not result:
-                result, _, file_missing = check_file(True)
-        return state, other_tab, result, expired, file_missing
+                result, _ = check_file(True)
+        return state, other_tab, result, expired
 
     def _watch_result_file(
         self, active_entry: dict, resolved_cwd: Path, result_path: Path, combined_cancel: threading.Event | _CombinedCancelEvent,
         finish: Callable, completed: Callable, watch_state: dict | None = None,
-    ) -> Callable[[bool], tuple[dict | None, bool, bool]]:
+    ) -> Callable[[bool], tuple[dict | None, bool]]:
         def file_error(code: str, message: str) -> dict:
             return finish('failed', error_code=code, error_message=message, stop_confirmed=self._stop_once(active_entry))
 
         incomplete_signature: tuple[int, int] | None = None
         last_signature: tuple[int, int] | None = None
         unchanged = 0
-        file_missing = False
 
         def result_signature() -> tuple[tuple[int, int] | None, dict | None]:
-            nonlocal incomplete_signature, file_missing
-            file_missing = False
+            nonlocal incomplete_signature
             try:
                 _validate_handoff_ancestors(resolved_cwd, result_path)
                 st = result_path.lstat()
@@ -2607,13 +2556,10 @@ class GeminiDockService:
                 if getattr(exc, 'winerror', None) not in (5, 32, 33):
                     return None, file_error('invalid_result_file', f'{result_path}: {exc.strerror or exc}')
                 st = None
-            except FileNotFoundError:
-                file_missing = True
-                st = None
             except OSError:
                 st = None
             if st is not None:
-                if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
+                if not _is_regular_result_stat(st):
                     return None, file_error('invalid_result_file', f'拒绝读取链接或非普通文件: {result_path}')
                 if st.st_size > MAX_RESULT_BYTES:
                     return None, file_error('result_too_large', f'文件超过体积上限 ({MAX_RESULT_BYTES} B): {result_path}')
@@ -2653,18 +2599,18 @@ class GeminiDockService:
             if err_code:
                 return file_error(err_code, err_msg)
             if reply and _has_done_marker(reply):
-                return completed(reply, 'result_file')
+                return completed(reply)
             if was_read:
                 incomplete_signature = signature
             return None
 
-        def check(expired: bool) -> tuple[dict | None, bool, bool]:
+        def check(expired: bool) -> tuple[dict | None, bool]:
             result = check_result(expired=expired)
             if watch_state is not None:
-                watch_state['has_partial'] = (not file_missing) and (last_signature is not None)
-                watch_state['size'] = last_signature[0] if watch_state['has_partial'] and last_signature else 0
+                watch_state['has_partial'] = last_signature is not None
+                watch_state['size'] = last_signature[0] if last_signature is not None else 0
             no_usable_file = last_signature is None or last_signature == incomplete_signature
-            return result, no_usable_file, file_missing
+            return result, no_usable_file
 
         return check
 
@@ -2672,7 +2618,7 @@ class GeminiDockService:
         self, session: dict, res: dict, finish: Callable[..., dict], *, sync_identity: bool = True,
         approval_dir: Path | None = None,
     ) -> dict | None:
-        login = res.get('needs_login') or res.get('status') == 'needs_login'
+        login = bool(res.get('needs_login'))
         other_tab = res.get('error') == 'window_blocked_by_approval'
         # Readiness checks can see a blocking card before the driver gets to borrow the tab.
         if not sync_identity and not other_tab and res.get('needs_approval'):
@@ -2681,7 +2627,7 @@ class GeminiDockService:
             if not sess_conv_id or not _same_conv_id(current_id, sess_conv_id):
                 other_tab = True
                 res = {**res, 'blocked_url': res.get('url')}
-        if not (login or other_tab or res.get('needs_approval') or res.get('status') == 'needs_approval'):
+        if not (login or other_tab or res.get('needs_approval')):
             return None
         if sync_identity and not other_tab:
             url = str(res.get('url') or session.get('conversation_url') or '')
@@ -2747,19 +2693,19 @@ class GeminiDockService:
         return self.db.get_dock_task(task_id) or committed
 
     def _commit_completed_reply(
-        self, task_id: str, *, reply_text: str, reply_source: str, summary: str, finished_at: str, model: str,
+        self, task_id: str, *, reply_text: str, summary: str, finished_at: str, model: str,
     ) -> tuple[bool, int | None]:
-        saved, new_turns = self._commit_reply(
-            task_id, reply_text=reply_text, reply_source=reply_source, summary=summary,
+        saved, new_turns = self.db.commit_dock_reply(
+            task_id, reply_text=reply_text, reply_source='result_file', summary=summary,
             finished_at=finished_at, model=model,
         )
-        if not saved and reply_source == 'result_file':
+        if not saved:
             existing = self.db.get_dock_task(task_id)
             if existing and (existing['status'], existing.get('error_code')) in (
                 ('interrupted', 'owner_exited'), ('interrupted', 'stale_lease_expired'),
             ):
-                return self._commit_reply(
-                    task_id, reply_text=reply_text, reply_source=reply_source, summary=summary,
+                return self.db.commit_dock_reply(
+                    task_id, reply_text=reply_text, reply_source='result_file', summary=summary,
                     finished_at=finished_at, model=model, reconcile=True,
                 )
         return saved, new_turns
@@ -2771,7 +2717,6 @@ class GeminiDockService:
         session: dict,
         status: str,
         reply_text: str = '',
-        reply_source: str = '',
         error_code: str = '',
         error_message: str = '',
         increment_turn: bool = False,
@@ -2797,7 +2742,7 @@ class GeminiDockService:
                 status = error_code = 'cancelled'
                 error_message = '已按请求取消任务。'
                 increment_turn = False
-                reply_text = reply_source = ''
+                reply_text = ''
             if error_code == 'dock_busy':
                 error_message = 'Gemini 正在前台生成回复。请等待完成、切离当前对话或取消当前任务。'
             entry = self._active_tasks.get(task_id)
@@ -2811,14 +2756,14 @@ class GeminiDockService:
             summary = _summarize_reply(reply_text) if reply_text else error_message
             if status == 'completed' and increment_turn:
                 saved, new_turns = self._commit_completed_reply(
-                    task_id, reply_text=reply_text, reply_source=reply_source, summary=summary,
+                    task_id, reply_text=reply_text, summary=summary,
                     finished_at=db_finished_at, model=eff_model,
                 )
             else:
                 saved, new_turns = self.db.finish_dock_task(
                     task_id, session_id=session['session_id'], increment_turn=increment_turn,
-                    expected_statuses=('queued', 'running'), status=status, model=eff_model, mode='task',
-                    summary=summary, reply_text=reply_text, reply_source=reply_source, error_code=error_code,
+                    expected_statuses=('queued', 'running'), status=status, model=eff_model,
+                    summary=summary, reply_text=reply_text, error_code=error_code,
                     error_message=error_message, finished_at=db_finished_at,
                     send_invoked_at=send_invoked_at, ambiguous=int(eff_ambiguous),
                 )
@@ -2838,7 +2783,6 @@ class GeminiDockService:
                 summary = committed['summary']
                 reply_text = committed['reply_text']
                 finished_at = committed['finished_at']
-                reply_source = committed.get('reply_source', '')
                 send_invoked_at = str(committed.get('send_invoked_at') or send_invoked_at)
                 eff_ambiguous = bool(committed.get('ambiguous')) and status != 'completed'
                 latest = self.db.get_dock_session(session['session_id'])
@@ -2847,12 +2791,12 @@ class GeminiDockService:
             else:
                 status = error_code = 'cancelled'
                 summary = error_message = '已按请求取消任务。'
-                reply_text = reply_source = ''
+                reply_text = ''
 
         return self._build_finish_output(
             task_id=task_id, session=session, eff_model=eff_model, cwd=cwd, prompt_path=prompt_path,
             result_path=result_path, host_commands=host_commands, request_id=request_id, status=status,
-            reply_source=reply_source, summary=summary, reply_text=reply_text, finished_at=finished_at,
+            summary=summary, reply_text=reply_text, finished_at=finished_at,
             send_invoked_at=send_invoked_at, ambiguous=eff_ambiguous,
             borrow_seconds=borrow_seconds, blocked_url=blocked_url, approval_buttons=approval_buttons,
             error_code=error_code, error_message=error_message,
@@ -2860,7 +2804,7 @@ class GeminiDockService:
 
     def _build_finish_output(
         self, *, task_id: str, session: dict, eff_model: str, cwd: Path | str | None, prompt_path: Path | None,
-        result_path: Path | None, host_commands: bool, request_id: str, status: str, reply_source: str,
+        result_path: Path | None, host_commands: bool, request_id: str, status: str,
         summary: str, reply_text: str, finished_at: str, send_invoked_at: str, ambiguous: bool,
         borrow_seconds: float | None, blocked_url: str, approval_buttons: list | None,
         error_code: str, error_message: str,
@@ -2872,7 +2816,7 @@ class GeminiDockService:
                 task_id, session, eff_model, cwd, prompt_path, result_path,
                 host_commands=host_commands, request_id=request_id,
             ),
-            'status': status, 'reply_source': reply_source, 'summary': summary,
+            'status': status, 'summary': summary,
             'reply_text': reply_text, 'finished_at': finished_at,
         }
         if send_invoked_at:
@@ -2895,7 +2839,7 @@ class GeminiDockService:
             out['stop_confirmed'] = _dock_stop_confirmed(out)
         _attach_result_progress(out)
         self._log_event(
-            task_id, 'task_finished', status=status, error_code=error_code, reply_source=reply_source,
+            task_id, 'task_finished', status=status, error_code=error_code,
             reply_chars=len(reply_text) if reply_text else None, ambiguous=ambiguous or None,
             stop_confirmed=out.get('stop_confirmed'),
         )
@@ -2965,14 +2909,12 @@ class _DockTask:
             self.finalized = True
             err_code = str(kwargs.get('error_code') or '')
             err_msg = str(kwargs.get('error_message') or '')
-            reply_text = str(kwargs.get('reply_text') or '')
             out = {
                 'ok': False,
                 **self._metadata(),
                 'status': status,
-                'reply_source': '',
-                'summary': _summarize_reply(reply_text) if reply_text else err_msg,
-                'reply_text': reply_text,
+                'summary': err_msg,
+                'reply_text': '',
                 'finished_at': utc_now(),
             }
             if err_code:
@@ -3001,7 +2943,7 @@ class _DockTask:
         return True
 
     def approval_dir_for(self, state: dict) -> Path | None:
-        if state.get('needs_approval') or state.get('status') == 'needs_approval':
+        if state.get('needs_approval'):
             with suppress(Exception):
                 if not self.service.driver.is_folder_mounted(self.cwd):
                     return self.cwd
@@ -3014,7 +2956,7 @@ class _DockTask:
                 svc.db.create_dock_task({
                     'task_id': self.task_id, 'session_id': self.session['session_id'], 'status': 'queued',
                     'owner_pid': os.getpid(), 'owner_token': svc._owner_token, 'heartbeat_at': utc_now(),
-                    'cwd': str(self.cwd), 'model': self.model, 'mode': 'task',
+                    'cwd': str(self.cwd), 'model': self.model,
                     'host_commands': self.host_commands, 'request_id': self.request_id, 'request_sha': self.request_sha,
                     'prompt_path': str(self.prompt_path) if self.prompt_path else '',
                     'result_path': str(self.result_path) if self.result_path else '',
@@ -3118,10 +3060,11 @@ class _DockTask:
 
     def _dispatch(self, outbound_text: str, pointer_text: str, *, wait: bool) -> dict:
         svc = self.service
-        lock_args = {'task_id': self.task_id, 'cancel_event': self.combined_cancel, 'heartbeat': self.heartbeat}
         with (
-            svc._acquire_dispatch_lock(timeout=max(0.0, self.deadline - time.monotonic()), **lock_args),
-            svc._acquire_cross_process_lock(timeout=max(0.0, self.deadline - time.monotonic()), **lock_args),
+            svc._acquire_ui_locks(
+                timeout=max(0.0, self.deadline - time.monotonic()),
+                task_id=self.task_id, cancel_event=self.combined_cancel, heartbeat=self.heartbeat,
+            ),
             ExitStack() as borrow,
         ):
             if time.monotonic() >= self.deadline:
@@ -3133,9 +3076,6 @@ class _DockTask:
             if not need_new_conv and not open_target:
                 return self.finish('failed', error_code='missing_conversation_id',
                                    error_message=f"会话 {self.session['session_id']} 缺少已保存的对话 ID，无法继续。")
-            # A legacy session without a saved directory has no verified folder for this turn.
-            if not need_new_conv and not str(self.session.get('cwd') or '').strip():
-                pointer_text = ''
             self._update_session()
             if error := self._ensure_ready(borrow):
                 return error
@@ -3200,7 +3140,7 @@ class _DockTask:
                 self.model = DEFAULT_DOCK_MODEL
         with svc._state_lock:
             if not svc.db.update_dock_task(
-                self.task_id, expected_status='queued', status='running', model=self.model, mode='task',
+                self.task_id, expected_status='queued', status='running', model=self.model,
             ):
                 return self.finish('cancelled', error_code='cancelled', error_message='任务已在排队时取消。')
             self.entry.update(status='running', conversation_id=cur_conv_id)
@@ -3213,13 +3153,8 @@ class _DockTask:
         return None
 
     def _update_session(self) -> None:
-        sess_upd = {'last_task_id': self.task_id, 'mode': 'task'}
-        if not self.session.get('cwd'):
-            sess_upd['cwd'] = str(self.cwd)
-        if not self.session.get('model') and not self.explicit_model:
-            sess_upd['model'] = self.model
-        self.service.db.update_dock_session(self.session['session_id'], **sess_upd)
-        self.session.update(sess_upd)
+        self.service.db.update_dock_session(self.session['session_id'], last_task_id=self.task_id)
+        self.session['last_task_id'] = self.task_id
 
     def _ensure_ready(self, borrow: ExitStack) -> dict | None:
         svc = self.service
@@ -3228,14 +3163,10 @@ class _DockTask:
         # launch has no window yet and will acquire its cloak in fast_submit_task.
         cloak = getattr(svc.driver, 'temporary_primary_cloak', None)
         if callable(cloak):
-            cloak_kwargs = {}
-            if _fn_accepts_kwarg(cloak, 'lease_seconds'):
-                startup_s = float(getattr(svc.driver, 'startup_timeout', 60.0))
-                rem = max(0.0, deadline - time.monotonic())
-                cloak_kwargs['lease_seconds'] = max(90, min(3600, math.ceil(min(rem, startup_s + 120.0) + 60.0)))
-            if _fn_accepts_kwarg(cloak, 'deadline'):
-                cloak_kwargs['deadline'] = deadline
-            opened = borrow.enter_context(cloak(**cloak_kwargs))
+            startup_s = float(getattr(svc.driver, 'startup_timeout', 60.0))
+            rem = max(0.0, deadline - time.monotonic())
+            lease_seconds = max(90, min(3600, math.ceil(min(rem, startup_s + 120.0) + 60.0)))
+            opened = borrow.enter_context(cloak(lease_seconds=lease_seconds, deadline=deadline))
             if opened and opened.get('ok') is False and opened.get('error') != 'dock_not_running':
                 if opened.get('error') == 'timed_out':
                     return self.finish(
@@ -3246,7 +3177,7 @@ class _DockTask:
                     )
                 return self.finish('failed', error_code=opened.get('error') or 'cloak_failed',
                                    error_message=opened.get('message') or '无法进入后台操作模式。')
-        started = svc._ensure_driver_running(visible=False, cancel_event=self.combined_cancel, deadline=deadline)
+        started = svc._ensure_driver_running(cancel_event=self.combined_cancel, deadline=deadline)
         if started.get('cancelled') or started.get('error') == 'cancelled' or self.cancelled():
             return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
         if started.get('error') == 'timed_out':
@@ -3260,8 +3191,8 @@ class _DockTask:
         if started.get('ok') is False or started.get('alive') is False:
             return self.finish(
                 'failed',
-                error_code=started.get('error') or started.get('error_code') or 'dock_start_failed',
-                error_message=started.get('message') or started.get('error_message') or '无法启动 Gemini Desktop。',
+                error_code=started.get('error') or 'dock_start_failed',
+                error_message=started.get('message') or '无法启动 Gemini Desktop。',
             )
         if self.cancelled():
             return self.finish('cancelled', error_code='cancelled', error_message='任务已取消。')
@@ -3271,28 +3202,12 @@ class _DockTask:
                                error_message=_format_timeout_message(eff_timeout, session.get('conversation_url', '')))
         return None
 
-    def _submit_arguments(self, submit_fn: Callable, outbound_text: str, pointer_text: str) -> tuple[str, dict]:
-        submit_kwargs = {}
-        if _fn_accepts_kwarg(submit_fn, 'cwd'):
-            submit_kwargs['cwd'] = str(self.cwd)
-        if _fn_accepts_kwarg(submit_fn, 'cancel_event'):
-            submit_kwargs['cancel_event'] = self.combined_cancel
-        if _fn_accepts_kwarg(submit_fn, 'deadline'):
-            submit_kwargs['deadline'] = self.deadline
-        if pointer_text:
-            if _fn_accepts_kwarg(submit_fn, 'pointer_text'):
-                submit_kwargs['pointer_text'] = pointer_text
-            else:
-                # Legacy drivers only accept one message. Probe under both dispatch locks.
-                with suppress(Exception):
-                    if self.service.driver.is_folder_mounted(self.cwd):
-                        outbound_text = pointer_text
-        return outbound_text, submit_kwargs
-
     def _submit(self, outbound_text: str, pointer_text: str, need_new_conv: bool, open_target: str) -> dict:
         svc = self.service
         submit_fn = svc.driver.fast_submit_task
-        outbound_text, submit_kwargs = self._submit_arguments(submit_fn, outbound_text, pointer_text)
+        submit_kwargs: dict = {'cwd': str(self.cwd), 'cancel_event': self.combined_cancel, 'deadline': self.deadline}
+        if pointer_text:
+            submit_kwargs['pointer_text'] = pointer_text
         with svc._state_lock:
             if self.cancelled():
                 return {'ok': False, 'error': 'cancelled'}
@@ -3303,7 +3218,7 @@ class _DockTask:
             res = submit_fn(
                 outbound_text, new_conversation=need_new_conv,
                 conversation_id='' if need_new_conv else open_target,
-                model=self.model, return_to_original=True, **submit_kwargs,
+                model=self.model, **submit_kwargs,
             )
             res = dict(res) if isinstance(res, dict) else {}
             conv_id = str(res.get('conversation_id') or _extract_conversation_id(str(res.get('url') or '')))
@@ -3352,8 +3267,8 @@ class _DockTask:
 
     def _send_failed(self, res: dict, *, stop_confirmed: bool = False) -> dict:
         return self.finish(
-            'failed', stop_confirmed=stop_confirmed, error_code=res.get('error') or res.get('error_code') or 'send_failed',
-            error_message=res.get('message') or res.get('error_message') or '无法提交 Gemini 任务。',
+            'failed', stop_confirmed=stop_confirmed, error_code=res.get('error') or 'send_failed',
+            error_message=res.get('message') or '无法提交 Gemini 任务。',
         )
 
     def _check_submission(self, res: dict, open_target: str) -> dict | None:

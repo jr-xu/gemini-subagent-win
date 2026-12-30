@@ -175,19 +175,6 @@ class TestDockService(IsolatedBusTestCase):
             svc._ensure_project_watched(self.proj, cancel_event=cancel)
             wait.assert_called_once_with(0.05)
 
-    def test_commit_reply_delegates_the_whole_transaction_to_db(self):
-        fields = dict(reply_text='answer', reply_source='result_file', summary='summary',
-                      finished_at=cfg_mod.utc_now(), model='carbon', reconcile=True)
-        with (
-            mock.patch.object(self.db, 'commit_dock_reply', return_value=(True, 3)) as commit,
-            mock.patch.object(self.db, '_ensure_conn') as connect,
-            mock.patch.object(self.db, '_tx') as transaction,
-        ):
-            self.assertEqual(self.svc._commit_reply('task', **fields), (True, 3))
-            commit.assert_called_once_with('task', **fields)
-            connect.assert_not_called()
-            transaction.assert_not_called()
-
     def test_reply_does_not_migrate_an_initialized_schema(self):
         self.db.create_dock_task(dict(task_id='active', status='running'))
         with mock.patch.object(self.db, '_migrate_dock_task_columns') as migrate:
@@ -439,7 +426,7 @@ class TestDockService(IsolatedBusTestCase):
 
     def test_cancel_after_watcher_stop_confirms_without_second_stop(self):
         self.db.create_dock_task(dict(task_id='stopped', status='running'))
-        entry = dict(task_id='stopped', conversation_id='conv123', submitted=True, cancel_event=threading.Event())
+        entry = dict(task_id='stopped', status='running', conversation_id='conv123', submitted=True, cancel_event=threading.Event())
         self.svc._active_tasks['stopped'] = entry
         self.assertTrue(self.svc._stop_once(entry))
         self.assertTrue(self.svc._stop_once(entry))
@@ -454,7 +441,7 @@ class TestDockService(IsolatedBusTestCase):
     def test_repeat_cancel_excludes_confirmed_task_while_runner_exits(self):
         self.db.create_dock_task(dict(task_id='first', status='running'))
         self.svc._active_tasks['first'] = dict(
-            task_id='first', submitted=True, conversation_id='conv123', cancel_event=threading.Event(),
+            task_id='first', status='running', submitted=True, conversation_id='conv123', cancel_event=threading.Event(),
         )
         first = self.svc.cancel_task('first')
         self.assertTrue(first['cancelled'] and first['stop_confirmed'])
@@ -464,7 +451,9 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual((repeat['cancelled'], repeat['status'], repeat['stop_confirmed']), (False, 'cancelled', True))
 
         self.db.create_dock_task(dict(task_id='next', status='queued'))
-        self.svc._active_tasks['next'] = dict(task_id='next', status='queued', cancel_event=threading.Event())
+        self.svc._active_tasks['next'] = dict(
+            task_id='next', status='queued', submitted=False, cancel_event=threading.Event(),
+        )
         batch = self.svc.cancel_task('')
         self.assertEqual((batch['cancelled'], batch['task_id']), (True, 'next'))
         self.assertNotIn('task_ids', batch)
@@ -514,8 +503,8 @@ class TestDockService(IsolatedBusTestCase):
 
     def test_cancel_reports_completion_that_wins_before_or_during_stop(self):
         def finish_and_stop(*args, **kwargs):
-            self.svc._commit_reply(tid, reply_text='done', reply_source='result_file', summary='done',
-                                   finished_at=cfg_mod.utc_now(), reconcile=True)
+            self.db.commit_dock_reply(tid, reply_text='done', reply_source='result_file', summary='done',
+                                      finished_at=cfg_mod.utc_now(), reconcile=True)
             return stop(*args, **kwargs)
 
         for method in ('_stop_task_under_lock', '_stop_driver_locked'):
@@ -527,8 +516,10 @@ class TestDockService(IsolatedBusTestCase):
                         self.db.create_dock_session(dict(session_id=tid, conversation_id=tid))
                         self.db.create_dock_task(dict(task_id=tid, session_id=tid, status='running'))
                         if local:
-                            self.svc._active_tasks[tid] = dict(task_id=tid, submitted=True, conversation_id=tid,
-                                                               cancel_event=threading.Event())
+                            self.svc._active_tasks[tid] = dict(
+                                task_id=tid, status='running', submitted=True, conversation_id=tid,
+                                cancel_event=threading.Event(),
+                            )
                         result = self.svc.cancel_task(tid)
                         self.assertTrue(result['ok'] and result['stop_confirmed'], result)
                         self.assertFalse(result['cancelled'])
@@ -551,8 +542,8 @@ class TestDockService(IsolatedBusTestCase):
                 all_waiting.set()
             return lock(timeout=timeout)
 
-        def stop(conv_id, *, return_to_original, deadline):
-            deadlines.append((conv_id, return_to_original, deadline - time.monotonic()))
+        def stop(conv_id, *, deadline):
+            deadlines.append((conv_id, deadline - time.monotonic()))
             return {'ok': True, 'stopped': True}
 
         with (
@@ -567,21 +558,18 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertTrue(future.result(4)['stop_confirmed'])
         self.assertEqual(sorted(waits), [20, 40, 60, 75])
         self.assertEqual(self.svc._stop_waiters, 0)
-        self.assertCountEqual([conv for conv, _, _ in deadlines], tids)
-        self.assertTrue(all(restore and 0 < remaining <= 20 for _, restore, remaining in deadlines))
-
-        def legacy_stop(conv_id, return_to_original=True):
-            return dict(ok=return_to_original, stopped=True, conversation_id=conv_id)
-
-        with mock.patch.object(self.driver, 'stop_conversation', legacy_stop):
-            self.assertTrue(self.svc._stop_driver('legacy')['ok'])
+        self.assertCountEqual([conv for conv, _ in deadlines], tids)
+        self.assertTrue(all(0 < remaining <= 20 for _, remaining in deadlines))
 
     def test_concurrent_cancellation_waits_and_retries_only_unconfirmed_stop(self):
         for confirmed in (True, False):
             tid = f'stop-{confirmed}'
             entered, waiting, release = threading.Event(), threading.Event(), threading.Event()
             self.db.create_dock_task({'task_id': tid, 'status': 'running'})
-            self.svc._active_tasks[tid] = dict(task_id=tid, conversation_id='conv123', cancel_event=threading.Event())
+            self.svc._active_tasks[tid] = dict(
+                task_id=tid, status='running', submitted=True, conversation_id='conv123',
+                cancel_event=threading.Event(),
+            )
 
             def stop(_, **kwargs):
                 if not entered.is_set():
@@ -713,15 +701,16 @@ class TestDockService(IsolatedBusTestCase):
         self.driver.on_fast_submit = write_on_nudge
         ok = self.svc.followup(first['session_id'], 'third', timeout=500, cancel_event=threading.Event())
         self.assertTrue(ok['ok'], ok)
-        self.assertEqual((ok['status'], ok['reply_source'], ok['reply_text']), ('completed', 'result_file', 'nudged result\nDONE'))
+        self.assertEqual((ok['status'], ok['reply_text']), ('completed', 'nudged result\nDONE'))
+        self.assertNotIn('reply_source', ok)
 
     def test_f17_cancel_lock_timeout_allows_retry_before_finalizing(self):
         drv = FakeFastSubmitDriver()
         svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
         tid = 'busy-stop'
-        self.db.create_dock_task({'task_id': tid, 'mode': 'task', 'status': 'running'})
+        self.db.create_dock_task({'task_id': tid, 'status': 'running'})
         entry = svc._active_tasks[tid] = {
-            'task_id': tid, 'fast_submit': True, 'conversation_id': 'conv123',
+            'task_id': tid, 'status': 'running', 'submitted': True, 'conversation_id': 'conv123',
             'cancel_event': threading.Event(), 'stop_dispatched': False,
         }
         with svc._dispatch_lock, mock.patch.object(svc, '_stop_driver', partial(svc._stop_driver, timeout=0.02)):
@@ -908,8 +897,8 @@ class TestDockService(IsolatedBusTestCase):
                 result = self.svc.run_task('wait', cwd=str(self.proj), timeout=300, cancel_event=threading.Event())
             if write_result:
                 self.assertEqual(visits, [75, 165])
-                self.assertEqual((result['status'], result['reply_source'], result['reply_text']),
-                                 ('completed', 'result_file', 'disk\nDONE'))
+                self.assertEqual((result['status'], result['reply_text']), ('completed', 'disk\nDONE'))
+                self.assertNotIn('reply_source', result)
             else:
                 self.assertEqual(visits, [75, 165, 255])
                 self.assertEqual((result['status'], result['error_code']), ('failed', 'missing_done_marker'))
@@ -943,7 +932,7 @@ class TestDockService(IsolatedBusTestCase):
         ):
             result = self.svc.run_task('at deadline', cwd=str(self.proj), timeout=0.25, cancel_event=threading.Event())
         self.assertIn(0.15, delays)
-        self.assertEqual(result['reply_source'], 'result_file')
+        self.assertNotIn('reply_source', result)
         self.assertEqual(result['reply_text'], 'at deadline\nDONE')
 
     def test_f32_other_tab_approval_does_not_abort_fast_submit(self):
@@ -951,7 +940,7 @@ class TestDockService(IsolatedBusTestCase):
         svc = dock_mod.GeminiDockService(db=self.db, driver=drv, cfg=self.cfg)
         svc._MOUNTED_HEALTH_CHECK_AFTER = svc._MOUNTED_HEALTH_RECHECK_INTERVAL = 0
 
-        def inspect(conv_id, *, return_to_original=True, deadline=None):
+        def inspect(conv_id, *, cancel_event=None, deadline=None):
             drv.inspect_conv_calls.append(conv_id)
             if len(drv.inspect_conv_calls) == 1:
                 return {'ok': False, 'error': 'window_blocked_by_approval',
@@ -962,7 +951,8 @@ class TestDockService(IsolatedBusTestCase):
         drv.inspect_conversation = inspect
         res = svc.run_task('wait for file', cwd=str(self.proj), timeout=2)
         self.assertEqual(res['status'], 'completed', res)
-        self.assertEqual((res['reply_source'], res['reply_text']), ('result_file', 'finished on disk\nDONE'))
+        self.assertEqual(res['reply_text'], 'finished on disk\nDONE')
+        self.assertNotIn('reply_source', res)
         self.assertEqual(drv.inspect_conv_calls, [drv.fast_submits[0]['conv_id']] * 2)
         self.assertFalse(drv.stop_conv_calls)
 
@@ -1292,7 +1282,7 @@ class TestDockService(IsolatedBusTestCase):
         submitted = self.driver.fast_submits[0]
         self.assertEqual(first, dict(
             ok=True, status='running', task_id=tid, session_id=sid, conversation_id=submitted['conv_id'],
-            conversation_url=submitted['url'], model='carbon', mode='task', host_commands=True, cwd=str(self.proj),
+            conversation_url=submitted['url'], model='carbon', host_commands=True, cwd=str(self.proj),
             prompt_path=str(submitted['prompt_path']), result_path=str(submitted['result_path']), turns=0, wait=False,
         ))
         self.assertTrue(submitted['prompt_path'].is_file())
@@ -1312,8 +1302,7 @@ class TestDockService(IsolatedBusTestCase):
         self.assertFalse(self.svc.has_active_tasks())
         self.assertFalse(self.svc._watchers)
         row = self.db.get_dock_task(tid)
-        self.assertEqual((row['status'], row['reply_source'], row['reply_text']),
-                         ('completed', 'result_file', 'background reply\nDONE'))
+        self.assertEqual((row['status'], row['reply_text']), ('completed', 'background reply\nDONE'))
         self.assertFalse(self.driver.stop_conv_calls)
 
         follow = self.svc.followup(sid, 'next', wait=False)
@@ -1377,7 +1366,8 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertEqual(row['status'], status, row)
                 self.assertTrue(row['stop_confirmed'])
                 if status == 'completed':
-                    self.assertEqual((row['reply_text'], row['reply_source']), ('FILE reply\nDONE', 'result_file'))
+                    self.assertEqual(row['reply_text'], 'FILE reply\nDONE')
+                    self.assertNotIn('reply_source', row)
                 self.assertFalse(self.svc._watchers)
         self.assertEqual(self.driver.stop_conv_calls, [out['conversation_id']])
 
@@ -1398,7 +1388,8 @@ class TestDockService(IsolatedBusTestCase):
         Path(running['result_path']).write_text('Approved report\nDONE\n', encoding='utf-8')
         done = self.svc.get_task_status(tid)
         self.assertTrue(done['ok'])
-        self.assertEqual((done['status'], done['reply_source'], done['turns']), ('completed', 'result_file', 1))
+        self.assertEqual((done['status'], done['turns']), ('completed', 1))
+        self.assertNotIn('reply_source', done)
         self.assertEqual((done['reply_text'], done['error_code'], done['error_message']), ('Approved report\nDONE', '', ''))
         self.assertIs(done.get('reconciled'), True)
         self.assertEqual(self.svc.get_task_status(tid), {k: v for k, v in done.items() if k != 'reconciled'})
@@ -1428,7 +1419,8 @@ class TestDockService(IsolatedBusTestCase):
                     Path(before['result_path']).write_bytes(b'late reply\nDONE\n')
                     done = restarted.get_task_status(tid)
                     self.assertEqual((done['status'], done['turns']), ('completed', 3))
-                    self.assertEqual((done['reply_source'], done['reply_text']), ('result_file', 'late reply\nDONE'))
+                    self.assertEqual(done['reply_text'], 'late reply\nDONE')
+                    self.assertNotIn('reply_source', done)
                     self.assertEqual((done['error_code'], done['error_message']), ('', ''))
                     self.assertIs(done.get('reconciled'), True)
                     self.assertEqual(restarted.get_task_status(tid), {k: v for k, v in done.items() if k != 'reconciled'})
@@ -1455,7 +1447,8 @@ class TestDockService(IsolatedBusTestCase):
             read.assert_not_called()
         done = self.svc.get_task_status('late')
         self.assertEqual((done['status'], done['turns'], done['error_code']), ('completed', 1, ''))
-        self.assertEqual((done['reply_source'], done['reply_text']), ('result_file', 'late reply\nDONE'))
+        self.assertEqual(done['reply_text'], 'late reply\nDONE')
+        self.assertNotIn('reply_source', done)
         self.assertIs(done.get('reconciled'), True)
         self.assertEqual(self.svc.get_task_status('late'), {k: v for k, v in done.items() if k != 'reconciled'})
 
@@ -1522,8 +1515,8 @@ class TestDockService(IsolatedBusTestCase):
                     results = [pool.submit(service.get_task_status, tid) for service in (self.svc, other)]
                     for query in results:
                         row = query.result(6)
-                        self.assertEqual((row['status'], row['reply_source'], row['turns']),
-                                         ('completed', 'result_file', 1))
+                        self.assertEqual((row['status'], row['turns']), ('completed', 1))
+                        self.assertNotIn('reply_source', row)
                 self.assertNotIn(tid, self.svc._active_tasks)
                 self.assertFalse(self.svc._find_busy_session_task(sid))
             finally:
@@ -1549,7 +1542,8 @@ class TestDockService(IsolatedBusTestCase):
             path.write_bytes(b'\xef\xbb\xbf answer\nnext line\nDONE\n')
             done = self.svc.get_task_status(tid)
             self.assertTrue(done['ok'] and done['found'] and done['stop_confirmed'])
-            self.assertEqual((done['status'], done['reply_source'], done['turns']), ('completed', 'result_file', turn))
+            self.assertEqual((done['status'], done['turns']), ('completed', turn))
+            self.assertNotIn('reply_source', done)
             self.assertEqual((done['reply_text'], done['summary']), ('answer\nnext line\nDONE', 'answer next line DONE'))
             self.assertEqual((done['error_code'], done['error_message']), ('', ''))
             self.assertTrue(done['finished_at'])
@@ -1659,7 +1653,8 @@ class TestDockService(IsolatedBusTestCase):
     def test_file_handoff_archives_prompt_and_embeds_file_instructions(self):
         prompt = 'Run full repo audit and report findings 中文'
         result = self.svc.run_task(prompt, cwd=str(self.proj))
-        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'FILE_REPLY_OK\nDONE'))
+        self.assertEqual(result['reply_text'], 'FILE_REPLY_OK\nDONE')
+        self.assertNotIn('reply_source', result)
         channel = self.proj / '.gemini-bus'
         folder = channel / 'dock' / result['task_id']
         self.assertEqual(Path(result['result_path']), folder / 'result.md')
@@ -1682,7 +1677,7 @@ class TestDockService(IsolatedBusTestCase):
                 self.driver.mounted = mounted
                 prompt = 'Review\n  files'.ljust(length - 4, 'x') + 'TAIL'
                 result = self.svc.run_task(prompt, cwd=str(self.proj), cancel_event=threading.Event())
-                self.assertEqual(result['reply_source'], 'result_file', result)
+                self.assertEqual(result['status'], 'completed', result)
                 record = self.driver.fast_submits[-1]
                 text = record['text']
                 prompt_path = Path(result['prompt_path'])
@@ -1693,29 +1688,12 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertIn(dock_mod._bus_instructions(self.proj, result_path), text)
                 if mounted and length > 6000:
                     self.assertIn(f'`view_file` on `{prompt_path}`', text)
-                    self.assertIn(dock_mod._make_title(prompt, limit=160), text)
+                    self.assertIn(dock_mod._summarize_reply(prompt, limit=160), text)
                     self.assertNotIn('TAIL', text)
                 else:
                     self.assertEqual(text, dock_mod._render_inline_bus_message(
                         self.proj, prompt_path, result_path, prompt,
                     ))
-
-    def test_legacy_submit_selects_pointer_only_for_mounted_folder(self):
-        PollClock(self)
-        original = self.driver.fast_submit_task
-
-        def legacy_submit(text, *, new_conversation, conversation_id, model, return_to_original):
-            return original(text, new_conversation=new_conversation, conversation_id=conversation_id,
-                            model=model, return_to_original=return_to_original)
-
-        with mock.patch.object(self.driver, 'fast_submit_task', legacy_submit):
-            for mounted in (True, False):
-                self.driver.mounted = mounted
-                result = self.svc.run_task('x' * 6001 + 'TAIL', cwd=str(self.proj))
-                self.assertTrue(result['ok'], result)
-                text = self.driver.fast_submits[-1]['text']
-                self.assertEqual(f"`view_file` on `{result['prompt_path']}`" in text, mounted)
-                self.assertEqual(text.endswith('TAIL'), not mounted)
 
     def test_large_prompt_waits_for_locked_driver_and_preserves_inline_fallback(self):
         PollClock(self)
@@ -1761,7 +1739,7 @@ class TestDockService(IsolatedBusTestCase):
         original = {
             'ok': True, 'has_doc': True, 'has_quill': True, 'conversation_id': 'conv123',
             'url': 'https://gemini.google.com/app/conv123', 'ui_mode': 'chat', 'current_model': 'auto',
-            'busy': False, 'last_reply': 'same', 'resp_count': 1, 'response_action_count': 1,
+            'busy': False, 'last_reply': 'same', 'resp_count': 1, 'has_response_actions': True, 'response_action_count': 1,
         }
         task = dict(original, ui_mode='task', current_model='neon')
         created = []
@@ -1779,7 +1757,7 @@ class TestDockService(IsolatedBusTestCase):
                 clock.wait(1)
                 result_path = self.db.get_dock_task(created[0])['result_path']
                 Path(result_path).write_text('on time\nDONE\n', encoding='utf-8')
-                return dict(task, response_action_count=2)
+                return dict(task, has_response_actions=True, response_action_count=2)
             if sent:
                 restored.append((action, args[0], kwargs['timeout']))
                 return dict(original, current_model='neon') if action == 'set_mode' else original
@@ -1888,6 +1866,7 @@ class TestDockService(IsolatedBusTestCase):
 
     def test_model_selection_defaults_override_legacy_and_fail_closed(self):
         # 1. dock_info exposes current_model and default_model='neon'
+        self.driver.current_model = 'auto'
         info0 = self.svc.dock_info()
         self.assertEqual(info0['current_model'], 'auto')
         self.assertEqual(info0['default_model'], 'neon')
@@ -1928,39 +1907,7 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(self.driver.current_model, 'auto')
         self.assertEqual(self.db.get_dock_session(r2['session_id'])['model'], 'auto')
 
-        # 5. Legacy session with empty model='' defaults strictly to 'neon' on followup
-        legacy_conv = 'convlegacy99'
-        self.driver.conversations[legacy_conv] = ['old turn']
-        self.db.create_dock_session({
-            'session_id': 'sess_legacy_empty',
-            'conversation_id': legacy_conv,
-            'conversation_url': f'https://gemini.google.com/app/{legacy_conv}',
-            'title': 'Legacy', 'cwd': str(self.proj),
-            'turns': 1,
-        })
-        # Force empty model string directly via SQLite to simulate a pre-existing legacy row
-        with closing(self.db._connect()) as conn:
-            conn.execute("UPDATE dock_sessions SET model = '' WHERE session_id = 'sess_legacy_empty'")
-        # Failed explicit override on legacy empty-model session must NOT persist the failed model
-        self.driver.next_fast_submit_result = {
-            'ok': False,
-            'error': 'model_select_failed',
-            'current_model': 'auto',
-            'message': 'Mode picker failed for helium.',
-        }
-        r_leg_fail = self.svc.followup('sess_legacy_empty', 'Legacy helium fail', model='helium')
-        self.assertFalse(r_leg_fail['ok'])
-        self.assertEqual(r_leg_fail['error_code'], 'model_select_failed')
-        self.assertEqual(self.db.get_dock_session('sess_legacy_empty')['model'], '')
-
-        self.driver.current_model = 'auto'
-        r_leg = self.svc.followup('sess_legacy_empty', 'Legacy followup')
-        self.assertTrue(r_leg['ok'])
-        self.assertEqual(r_leg['model'], 'neon')
-        self.assertEqual(self.driver.current_model, 'neon')
-        self.assertEqual(self.db.get_dock_session('sess_legacy_empty')['model'], 'neon')
-
-        # 6. Invalid model rejected immediately before touching driver
+        # 5. Invalid model rejected immediately before touching driver
         calls_before = len(self.driver.calls)
         r_bad = self.svc.run_task('Bad model', cwd=str(self.proj), new_chat=True, model='unknown-model')
         self.assertFalse(r_bad['ok'])
@@ -2065,12 +2012,12 @@ class TestDockService(IsolatedBusTestCase):
 
         self.assertTrue(results['a']['ok'])
         self.assertTrue(results['b']['ok'])
-        self.assertEqual(results['a']['reply_source'], 'result_file')
-        self.assertEqual(results['b']['reply_source'], 'result_file')
+        self.assertNotIn('reply_source', results['a'])
+        self.assertNotIn('reply_source', results['b'])
+        self.assertNotIn('mode', results['a'])
+        self.assertNotIn('mode', results['b'])
         self.assertEqual(results['a']['reply_text'], 'RESULT_A_DONE\nDONE')
         self.assertEqual(results['b']['reply_text'], 'RESULT_B_DONE\nDONE')
-        self.assertEqual(results['a']['mode'], 'task')
-        self.assertEqual(results['b']['mode'], 'task')
         self.assertEqual(results['a']['model'], 'neon')
         self.assertEqual(results['b']['model'], 'neon')
         self.assertNotEqual(results['a']['conversation_id'], results['b']['conversation_id'])
@@ -2142,7 +2089,7 @@ class TestDockService(IsolatedBusTestCase):
                 t_c.join(timeout=5.0)
                 t_d.join(timeout=5.0)
         self.assertTrue(results['d']['ok'])
-        self.assertEqual(results['d']['reply_source'], 'result_file')
+        self.assertNotIn('reply_source', results['d'])
         self.assertEqual(results['d']['reply_text'], 'RESULT_D_SURVIVED\nDONE')
         self.assertNotIn(submits_seen[1]['conv_id'], drv.stop_conv_calls)
 
@@ -2201,7 +2148,8 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(read.call_count, 2)
         self.assertGreaterEqual(len(driver.inspect_conv_calls), 2)
         self.assertEqual(result['status'], 'completed', result)
-        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'FINAL_REAL_ANSWER\nDONE'))
+        self.assertEqual(result['reply_text'], 'FINAL_REAL_ANSWER\nDONE')
+        self.assertNotIn('reply_source', result)
 
     def test_f60_sharing_violation_retries_unchanged_result(self):
         driver = FakeFastSubmitDriver()
@@ -2227,7 +2175,8 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(attempts[0][0], attempts[1][0])
         self.assertEqual(attempts[0][1], ('', '', '', False))
         self.assertEqual(result['status'], 'completed', result)
-        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'AVAILABLE\nDONE'))
+        self.assertEqual(result['reply_text'], 'AVAILABLE\nDONE')
+        self.assertNotIn('reply_source', result)
 
     def test_result_arriving_during_final_inspection_takes_precedence_over_uia(self):
         PollClock(self)
@@ -2240,7 +2189,8 @@ class TestDockService(IsolatedBusTestCase):
 
         with mock.patch.object(self.driver, 'inspect_conversation', side_effect=inspect):
             result = self.svc.run_task('late disk reply', cwd=str(self.proj), timeout=0.15, cancel_event=threading.Event())
-        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'FINAL_DISK_REPLY\nDONE'))
+        self.assertEqual(result['reply_text'], 'FINAL_DISK_REPLY\nDONE')
+        self.assertNotIn('reply_source', result)
         self.assertFalse(self.driver.stop_conv_calls)
 
     def test_f56_debounce_partial_result_until_two_unchanged_polls(self):
@@ -2255,7 +2205,8 @@ class TestDockService(IsolatedBusTestCase):
         with mock.patch.object(dock_mod, '_read_result_file_checked', wraps=dock_mod._read_result_file_checked) as read:
             result, tick = self._poll_fast_result(driver, write_segment)
         self.assertEqual(result['status'], 'completed')
-        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'COMPLETE_ANSWER\nDONE'))
+        self.assertEqual(result['reply_text'], 'COMPLETE_ANSWER\nDONE')
+        self.assertNotIn('reply_source', result)
         self.assertEqual(tick, 6)
         read.assert_called_once()
 
@@ -2330,8 +2281,8 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(r_to['error_code'], 'timed_out')
         self.assertEqual(drv.stop_conv_calls, [r_to['conversation_id']])
 
-    def test_db_mode_migration(self):
-        # 1. Idempotent DB migration adding `mode` column to dock_sessions & dock_tasks
+    def test_db_opens_legacy_schema_idempotently(self):
+        # Legacy DB with old use_bus column opens idempotently and supports new dock tasks.
         legacy_db_path = self.tmp / 'legacy_no_mode.db'
         with closing(sqlite3.connect(str(legacy_db_path))) as conn:
             conn.execute(
@@ -2377,9 +2328,9 @@ class TestDockService(IsolatedBusTestCase):
             conn.commit()
         db_m1 = self.enterContext(db_mod.BusDB(legacy_db_path))
         db_m2 = self.enterContext(db_mod.BusDB(legacy_db_path))
-        self.assertEqual(db_m2.get_dock_session('s_mig')['mode'], '')
-        db_m1.create_dock_task({'task_id': 't_mode', 'session_id': 's_mig', 'status': 'completed', 'model': 'neon', 'mode': 'task'})
-        self.assertEqual(db_m2.get_dock_task('t_mode')['mode'], 'task')
+        self.assertEqual(db_m2.get_dock_session('s_mig')['conversation_id'], 'c_mig')
+        db_m1.create_dock_task({'task_id': 't_mig_ok', 'session_id': 's_mig', 'status': 'completed', 'model': 'neon'})
+        self.assertEqual(db_m2.get_dock_task('t_mig_ok')['model'], 'neon')
 
     def test_followup_requires_result_file_and_never_accepts_chat_only_reply(self):
         clock = PollClock(self)
@@ -2416,8 +2367,9 @@ class TestDockService(IsolatedBusTestCase):
         drv.on_fast_submit = lambda rec: rec['result_path'].write_text('TURN2_FILE_RESULT\nDONE\n', encoding='utf-8')
         r2_ok = svc.followup(sess_id, 'Follow-up with result file', timeout=2.0, cancel_event=threading.Event())
         self.assertTrue(r2_ok['ok'])
-        self.assertEqual((r2_ok['status'], r2_ok['reply_source'], r2_ok['reply_text'], r2_ok['turns']),
-                         ('completed', 'result_file', 'TURN2_FILE_RESULT\nDONE', 2))
+        self.assertEqual((r2_ok['status'], r2_ok['reply_text'], r2_ok['turns']),
+                         ('completed', 'TURN2_FILE_RESULT\nDONE', 2))
+        self.assertNotIn('reply_source', r2_ok)
         self.assertGreaterEqual(clock.now, 100.0)
 
     def test_session_busy_approval_identity_and_cas(self):
@@ -2475,9 +2427,9 @@ class TestDockService(IsolatedBusTestCase):
 
         # 3. P1-3: _finish_task CAS never overwrites 'cancelled' (even when finishing as timed_out/completed)
         sess_cas = self.db.create_dock_session({
-            'session_id': 'sess_cas_1', 'conversation_id': 'casconv1', 'turns': 0, 'mode': 'task',
+            'session_id': 'sess_cas_1', 'conversation_id': 'casconv1', 'turns': 0,
         })
-        self.db.create_dock_task({'task_id': 'task_cas_1', 'session_id': 'sess_cas_1', 'status': 'running', 'mode': 'task'})
+        self.db.create_dock_task({'task_id': 'task_cas_1', 'session_id': 'sess_cas_1', 'status': 'running'})
         self.assertTrue(self.db.update_dock_task(
             'task_cas_1', expected_status='running', status='cancelled', finished_at=cfg_mod.utc_now(),
             error_code='cancelled', error_message='Cancelled by request.',
@@ -2490,9 +2442,9 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(self.db.get_dock_task('task_cas_1')['status'], 'cancelled')
         self.assertEqual(self.db.get_dock_session('sess_cas_1')['turns'], 0)
 
-        # Cross-process cancel on running mode='task' with empty conv_id leaves finished_at='' and skips unlocked stop_generation
-        self.db.create_dock_session({'session_id': 'sess_xproc', 'conversation_id': '', 'mode': 'task'})
-        self.db.create_dock_task({'task_id': 'task_xproc', 'session_id': 'sess_xproc', 'status': 'running', 'mode': 'task'})
+        # Cross-process cancel on running task with empty conv_id leaves finished_at='' and skips unlocked stop
+        self.db.create_dock_session({'session_id': 'sess_xproc', 'conversation_id': ''})
+        self.db.create_dock_task({'task_id': 'task_xproc', 'session_id': 'sess_xproc', 'status': 'running'})
         drv.stop_called.clear()
         xcan = svc.cancel_task('task_xproc')
         self.assertFalse(xcan['stop_confirmed'])
@@ -2533,19 +2485,18 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual(drv.stop_conv_calls, [r_junc['conversation_id']])
         drv.on_fast_submit = None
 
-    def test_legacy_session_resumes_in_task_mode_and_config_fails_closed(self):
+    def test_session_followup_and_config_fails_closed(self):
         drv = self.driver
         svc = self.svc
         drv.conversations['legconv1'] = ['old']
         self.db.create_dock_session({
-            'session_id': 'sess_legacy_mode', 'conversation_id': 'legconv1',
+            'session_id': 'sess_followup_ok', 'conversation_id': 'legconv1',
             'conversation_url': 'https://gemini.google.com/app/legconv1',
-            'cwd': str(self.proj), 'mode': '', 'turns': 1,
+            'cwd': str(self.proj), 'turns': 1,
         })
-        r_leg = svc.followup('sess_legacy_mode', 'Continue legacy session')
+        r_leg = svc.followup('sess_followup_ok', 'Continue session')
         self.assertTrue(r_leg['ok'])
-        self.assertEqual(r_leg['mode'], 'task')
-        self.assertEqual(self.db.get_dock_session('sess_legacy_mode')['mode'], 'task')
+        self.assertNotIn('mode', r_leg)
 
         # 5. P1-9: load_config() parse error fails closed in validate_cwd()
         (self.state / 'config.json').write_text('{corrupt json!!!', encoding='utf-8')
@@ -2560,7 +2511,7 @@ class TestDockService(IsolatedBusTestCase):
             for bad_to in ('nan', 'inf', '0', '-3'):
                 with self.assertRaises(SystemExit):
                     cli.build_parser().parse_args(['dock', 'run', 'hi', '--cwd', str(self.proj), '--timeout', bad_to])
-        self.db.create_dock_task({'task_id': 'remote_active_1', 'session_id': 'sess_legacy_mode', 'status': 'running', 'mode': 'task'})
+        self.db.create_dock_task({'task_id': 'remote_active_1', 'session_id': 'sess_followup_ok', 'status': 'running'})
         info = svc.dock_info()
         self.assertIn('remote_active_1', info['db_active_task_ids'])
         self.assertIn('remote_active_1', info['active_task_ids'])
@@ -2805,7 +2756,7 @@ class TestDockService(IsolatedBusTestCase):
         # 1. Validated result.md survives a concurrent stale_lease_expired reap right before commit.
         self.driver.on_fast_submit = lambda rec: rec['result_path'].write_text('VALIDATED_AFTER_REAP\nDONE\n', encoding='utf-8')
         other_db = self.enterContext(db_mod.BusDB(self.db.path))
-        orig_commit = self.svc._commit_reply
+        orig_commit = self.db.commit_dock_reply
         reaped = [False]
 
         def reap_before_commit(task_id, **kwargs):
@@ -2816,20 +2767,20 @@ class TestDockService(IsolatedBusTestCase):
                 self.assertEqual(other_db.get_dock_task(task_id)['error_code'], 'stale_lease_expired')
             return orig_commit(task_id, **kwargs)
 
-        with mock.patch.object(self.svc, '_commit_reply', side_effect=reap_before_commit):
+        with mock.patch.object(self.db, 'commit_dock_reply', side_effect=reap_before_commit):
             res = self.svc.run_task('reaped race', cwd=str(self.proj), new_chat=True)
         self.assertTrue(reaped[0])
         self.assertTrue(res['ok'], res)
-        self.assertEqual((res['status'], res['reply_source'], res['reply_text'], res['turns']),
-                         ('completed', 'result_file', 'VALIDATED_AFTER_REAP\nDONE', 1))
+        self.assertEqual((res['status'], res['reply_text'], res['turns']),
+                         ('completed', 'VALIDATED_AFTER_REAP\nDONE', 1))
+        self.assertNotIn('reply_source', res)
         self.assertEqual(self.db.get_dock_task(res['task_id'])['status'], 'completed')
 
-        # 2. owner_exited reaped row also reconciles for result_file, while UIA and confirmed stops never overwrite.
-        for label, status_in, code_in, fin_in, source, expected_status, expected_turns in (
-            ('owner_exited_file', 'interrupted', 'owner_exited', cfg_mod.utc_now(), 'result_file', 'completed', 1),
-            ('stale_uia', 'interrupted', 'stale_lease_expired', cfg_mod.utc_now(), 'uia', 'interrupted', 0),
-            ('interrupted_stopped_file', 'interrupted', 'interrupted_stopped', cfg_mod.utc_now(), 'result_file', 'interrupted', 0),
-            ('confirmed_cancelled_file', 'cancelled', 'cancelled', cfg_mod.utc_now(), 'result_file', 'cancelled', 0),
+        # 2. owner_exited reaped row reconciles, while confirmed stops never overwrite.
+        for label, status_in, code_in, fin_in, expected_status, expected_turns in (
+            ('owner_exited_file', 'interrupted', 'owner_exited', cfg_mod.utc_now(), 'completed', 1),
+            ('interrupted_stopped_file', 'interrupted', 'interrupted_stopped', cfg_mod.utc_now(), 'interrupted', 0),
+            ('confirmed_cancelled_file', 'cancelled', 'cancelled', cfg_mod.utc_now(), 'cancelled', 0),
         ):
             with self.subTest(case=label):
                 sid = f'sess_f18_{label}'
@@ -2840,7 +2791,7 @@ class TestDockService(IsolatedBusTestCase):
                 ))
                 out = self.svc._finish_task(
                     task_id=tid, session=dict(sess), status='completed', reply_text='RECONCILED_OK',
-                    reply_source=source, increment_turn=True, cwd=self.proj,
+                    increment_turn=True, cwd=self.proj,
                 )
                 self.assertEqual(out['status'], expected_status)
                 self.assertEqual(self.db.get_dock_session(sid)['turns'], expected_turns)
@@ -3055,7 +3006,7 @@ class TestDockService(IsolatedBusTestCase):
         self.assertEqual((failed['status'], failed['error_code']), ('failed', 'missing_done_marker'))
         self.assertIs(failed.get('result_has_done'), False)
         self.assertGreater(failed.get('result_bytes', 0), 0)
-        self.assertFalse(cli_mod._dock_snapshot_final(failed))
+        self.assertFalse(dock_mod.is_dock_snapshot_final(failed))
         # Initial submit + 2 automatic continue nudges = 3 fast_submits total.
         self.assertEqual(len(driver.fast_submits), 3)
         self.assertTrue(driver.fast_submits[1]['text'].startswith('[Continue] '))
@@ -3257,7 +3208,7 @@ class TestDockService(IsolatedBusTestCase):
         self.assertIs(failed.get('ambiguous'), True)
         self.assertTrue(failed.get('send_invoked_at'))
         self.assertTrue(failed.get('event_log_path'))
-        self.assertFalse(cli_mod._dock_snapshot_final(failed))
+        self.assertFalse(dock_mod.is_dock_snapshot_final(failed))
 
         st = self.svc.get_task_status(failed['task_id'])
         self.assertEqual(st['status'], 'failed')
@@ -3269,7 +3220,8 @@ class TestDockService(IsolatedBusTestCase):
         Path(failed['result_path']).write_bytes(b'LATE_AMBIGUOUS_SUCCESS\nDONE\n')
         recovered = self.svc.get_task_status(failed['task_id'])
         self.assertTrue(recovered['ok'])
-        self.assertEqual((recovered['status'], recovered['reply_source']), ('completed', 'result_file'))
+        self.assertEqual(recovered['status'], 'completed')
+        self.assertNotIn('reply_source', recovered)
         self.assertNotIn('ambiguous', recovered)
         self.assertEqual(recovered['reply_text'], 'LATE_AMBIGUOUS_SUCCESS\nDONE')
 
@@ -3291,7 +3243,7 @@ class TestDockService(IsolatedBusTestCase):
         with mock.patch.object(self.driver, 'fast_submit_task', side_effect=presend_fail):
             pre_fail = self.svc.run_task('presend fail', cwd=str(self.proj), wait=True, timeout=5.0)
         self.assertNotIn('ambiguous', pre_fail)
-        self.assertTrue(cli_mod._dock_snapshot_final(pre_fail))
+        self.assertTrue(dock_mod.is_dock_snapshot_final(pre_fail))
         Path(pre_fail['result_path']).write_bytes(b'SHOULD_NOT_RECONCILE\nDONE\n')
         self.assertEqual(self.svc.get_task_status(pre_fail['task_id'])['status'], 'failed')
 

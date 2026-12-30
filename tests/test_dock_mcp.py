@@ -83,8 +83,11 @@ class TestRepoHygiene(IsolatedBusTestCase):
 
         # 4. Zero clipboard hijacking APIs in dock / mcp modules (including all split C# helper files)
         cs_files = ('dock_uia_helper.cs', 'dock_uia_selectors.cs', 'dock_uia_win32.cs')
-        self.assertEqual(uia_mod.HELPER_CS, REPO_ROOT / 'gemini_bus/dock_uia_helper.cs')
-        self.assertEqual(tuple(uia_mod.HELPER_CS_FILES), tuple(REPO_ROOT / 'gemini_bus' / n for n in cs_files))
+        self.assertEqual(uia_mod.HELPER_CS.resolve(), REPO_ROOT / 'gemini_bus/dock_uia_helper.cs')
+        self.assertEqual(
+            tuple(p.resolve() for p in uia_mod.HELPER_CS_FILES),
+            tuple(REPO_ROOT / 'gemini_bus' / n for n in cs_files),
+        )
         clipboard_tokens = ('clipboard', 'pyperclip', 'clip.exe', '.setfocus(')
         for mod_name in ('dock.py', 'dock_uia.py', 'dock_uia_win32.py', 'mcp_server.py', *cs_files):
             p = REPO_ROOT / 'gemini_bus' / mod_name
@@ -99,9 +102,6 @@ class TestRepoHygiene(IsolatedBusTestCase):
             for forbidden in ('codex', 'app-server', 'sandboxpolicy'):
                 self.assertNotIn(forbidden, low, f'Forbidden Codex reference {forbidden!r} in {mod_name}')
             self.assertNotIn('.SetFocus(', text, mod_name)
-
-        helper = (REPO_ROOT / 'gemini_bus/dock_uia_helper.cs').read_text(encoding='utf-8')
-        self.assertEqual(uia_mod._HELPER_CS, helper)
 
         paths = list((REPO_ROOT / 'gemini_bus').glob('*.py'))
         paths.extend((REPO_ROOT / 'gemini_bus').glob('*.cs'))

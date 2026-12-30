@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext, suppress
-import inspect
 import json
 import math
 import os
@@ -55,7 +54,6 @@ from .config import (
     load_config,
     load_json,
     loads_unique,
-    normalize_config,
     read_small_file,
     safe_remove_real_dir,
     safe_unlink_real_file,
@@ -67,6 +65,13 @@ from .config import (
     worker_is_alive,
 )
 from .db import DOCK_TERMINAL_STATUSES, TERMINAL_STATUSES, BusDB, format_task_result
+from .dock import (
+    GeminiDockService,
+    build_worker_argv,
+    compact_dock_status,
+    is_dock_snapshot_final,
+    is_dock_task_terminal,
+)
 from .logs import read_log_slice
 from .shims import add_git_exclude, sync_channel
 from .startup import install_startup, is_installed, startup_entry, uninstall_startup, validate_startup_entry
@@ -101,22 +106,11 @@ def _positive_int(raw: str) -> int:
 
 
 def _load_config(*, read_only: bool = False) -> dict:
-    if read_only:
-        if 'read_only' in inspect.signature(load_config).parameters:
-            return load_config(read_only=True)
-        if not os.path.lexists(CONFIG_FILE):
-            return normalize_config()
-    return load_config()
+    return load_config(read_only=read_only)
 
 
 def _open_db(path: Path | None = None, *, read_only: bool = False) -> BusDB:
-    target = DB_FILE if path is None else path
-    if read_only:
-        if 'read_only' in inspect.signature(BusDB.__init__).parameters:
-            return BusDB(target, read_only=True)
-        if not os.path.lexists(target):
-            raise FileNotFoundError(target)
-    return BusDB(target)
+    return BusDB(DB_FILE if path is None else path, read_only=read_only)
 
 
 def _has_valid_pid(meta: dict) -> bool:
@@ -146,6 +140,36 @@ def _cleanup_stopped_state_files() -> None:
 
 _POPEN_TYPE = subprocess.Popen
 _START_HINT = '请查看 state/worker.log 或运行 gemini-bus.cmd doctor。'
+
+
+def _spawn_detached_process(argv: list[str], *, cwd: Path | None = None) -> subprocess.Popen:
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
+    target_cwd = _config_mod.APP_ROOT if cwd is None else cwd
+    last_exc: OSError | None = None
+    for creationflags in (flags | breakaway, flags):
+        try:
+            return subprocess.Popen(
+                argv,
+                cwd=str(target_cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                close_fds=True,
+            )
+        except OSError as exc:
+            last_exc = exc
+            if getattr(exc, 'winerror', None) == 5 and creationflags != flags:
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _reap_detached_process(proc: subprocess.Popen, name: str) -> None:
+    if isinstance(proc, _POPEN_TYPE) and proc.returncode is None:
+        threading.Thread(target=proc.wait, name=name, daemon=True).start()
 
 
 def _claim_worker_start(stale_pid: int | None, stale_token: str | None) -> int | None:
@@ -207,32 +231,16 @@ def cmd_start(args) -> int:
     if pyw is None:
         print('错误：未找到可用的 Python 运行时。', file=sys.stderr)
         return 1
-    entry = APP_ROOT / 'gemini_bus' / 'run.py'
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-    breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
-    for creationflags in (flags | breakaway, flags):
-        try:
-            proc = subprocess.Popen(
-                [str(pyw), '-I', '-B', '-X', 'utf8', str(entry), 'worker'],
-                cwd=str(APP_ROOT),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-                close_fds=True,
-            )
-            break
-        except OSError as exc:
-            if getattr(exc, 'winerror', None) == 5 and creationflags != flags:
-                continue
-            print(f'后台启动失败：{exc}。{_START_HINT}', file=sys.stderr)
-            return 1
+    try:
+        proc = _spawn_detached_process(build_worker_argv(pyw, app_root=APP_ROOT), cwd=APP_ROOT)
+    except OSError as exc:
+        print(f'后台启动失败：{exc}。{_START_HINT}', file=sys.stderr)
+        return 1
 
     try:
         return _await_worker_start(proc, stale_pid, stale_token)
     finally:
-        if isinstance(proc, _POPEN_TYPE) and proc.returncode is None:
-            threading.Thread(target=proc.wait, name='gemini-worker-wait', daemon=True).start()
+        _reap_detached_process(proc, 'gemini-worker-wait')
 
 
 def _await_worker_start(proc: subprocess.Popen, stale_pid: int | None, stale_token: str | None) -> int:
@@ -687,8 +695,15 @@ def _primary_gemini_running() -> bool:
     return bool(implicit - excluded)
 
 
+_AGENT_CLIENT_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    'antigravity': (('.gemini', 'config', 'mcp_config.json'), ('.gemini', 'config', 'skills', 'gemini-subagent')),
+    'claude': (('.claude.json',), ('.claude', 'skills', 'gemini-subagent')),
+    'cursor': (('.cursor', 'mcp.json'), ('.cursor', 'skills', 'gemini-subagent')),
+}
+
+
 def _gemini_dock_readiness() -> dict:
-    mcp_file = Path.home() / '.gemini' / 'config' / 'mcp_config.json'
+    mcp_file = Path.home().joinpath(*_AGENT_CLIENT_PRESETS['antigravity'][0])
     info = {
         'gemini_exe': '', 'primary_running': False, 'mounted_folders': [],
         'mcp_registered': False, 'mcp_command_exists': False, 'mcp_config_file': str(mcp_file),
@@ -700,7 +715,7 @@ def _gemini_dock_readiness() -> dict:
         drv = GeminiDockDriver(state_dir=STATE_DIR, recover_on_init=False)
         with suppress(Exception):
             info['gemini_exe'] = str(drv.discover_gemini_exe() or '')
-        info['mounted_folders'] = [str(p) for p in getattr(drv, 'list_mounted_folders', lambda: [])()]
+        info['mounted_folders'] = [str(p) for p in drv.list_mounted_folders()]
     with suppress(Exception):
         info['primary_running'] = _primary_gemini_running()
     with suppress(Exception):
@@ -736,8 +751,7 @@ def _print_mounted_folders(folders: list[str], indent: str = '  ') -> None:
 
 
 def _check_app_root_acl() -> dict:
-    check = getattr(_config_mod, 'check_app_root_acl', None)
-    return check(APP_ROOT) if callable(check) else check_dir_acl(APP_ROOT)
+    return _config_mod.check_app_root_acl(APP_ROOT)
 
 
 def cmd_doctor(args) -> int:
@@ -1195,13 +1209,6 @@ def cmd_mcp(args) -> int:
     return run_mcp_stdio()
 
 
-_AGENT_CLIENT_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    'antigravity': (('.gemini', 'config', 'mcp_config.json'), ('.gemini', 'config', 'skills', 'gemini-subagent')),
-    'claude': (('.claude.json',), ('.claude', 'skills', 'gemini-subagent')),
-    'cursor': (('.cursor', 'mcp.json'), ('.cursor', 'skills', 'gemini-subagent')),
-}
-
-
 def _norm_compare_path(path: Path) -> Path:
     resolved = _strip_extended_prefix(path.resolve(strict=False))
     return Path(os.path.normcase(os.path.abspath(resolved)))
@@ -1328,9 +1335,7 @@ def cmd_setup_agent(args) -> int:
     return 0
 
 
-def _build_dock_service(args):
-    from .dock import GeminiDockService
-
+def _build_dock_service():
     ensure_real_dir(STATE_DIR)
     db = BusDB(DB_FILE)
     try:
@@ -1386,33 +1391,13 @@ class _DockTerminated(BaseException):
     pass
 
 
-_READ_ONLY_DOCK_ACTIONS = frozenset({'info', 'status', 'diagnose-uia', 'sessions', 'task-status', 'wait'})
+_READ_ONLY_DOCK_ACTIONS = frozenset({'status', 'diagnose-uia', 'sessions', 'task-status', 'wait'})
 _DOCK_DETACH_DIR_NAME = 'dock_detached'
 _DOCK_DETACH_WAIT_SECONDS = 45.0
 
 
 def _spawn_detached_dock_child(argv: list[str]) -> subprocess.Popen:
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-    breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
-    last_exc: OSError | None = None
-    for creationflags in (flags | breakaway, flags):
-        try:
-            return subprocess.Popen(
-                argv,
-                cwd=str(_config_mod.APP_ROOT),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-                close_fds=True,
-            )
-        except OSError as exc:
-            last_exc = exc
-            if getattr(exc, 'winerror', None) == 5 and creationflags != flags:
-                continue
-            raise
-    assert last_exc is not None
-    raise last_exc
+    return _spawn_detached_process(argv)
 
 
 def _build_detached_dock_argv(
@@ -1447,7 +1432,7 @@ def _poll_detached_dock_child(
     row: dict | None = None
 
     def ready_snap(task_row: dict) -> dict:
-        snap = _compact_dock_status(svc.get_task_status(task_row['task_id']))
+        snap = compact_dock_status(svc.get_task_status(task_row['task_id']))
         snap.update(detached=True, watcher_pid=watcher_pid)
         return snap
 
@@ -1480,8 +1465,7 @@ def _poll_detached_dock_child(
                 }
             time.sleep(min(0.1, remaining))
     finally:
-        if isinstance(proc, _POPEN_TYPE) and proc.returncode is None:
-            threading.Thread(target=proc.wait, name='gemini-dock-detach-wait', daemon=True).start()
+        _reap_detached_process(proc, 'gemini-dock-detach-wait')
 
 
 def _dock_detach_run(svc, args, action: str) -> dict:
@@ -1500,7 +1484,7 @@ def _dock_detach_run(svc, args, action: str) -> dict:
         model=model, host_commands=host_commands, request_id=request_id,
     )
     if early is not None:
-        return _compact_dock_status(early)
+        return compact_dock_status(early)
     pyw = discover_pythonw()
     if pyw is None:
         return {'ok': False, 'status': 'failed', 'error_code': 'python_not_found', 'error_message': '未找到可用的 Python 运行时。'}
@@ -1580,7 +1564,7 @@ def cmd_dock(args) -> int:
                 sig = getattr(signal, name, None)
                 if sig is not None:
                     previous[sig] = signal.signal(sig, terminate)
-        svc = _build_dock_service(args)
+        svc = _build_dock_service()
         try:
             return _run_dock_action(svc, args, action, as_json)
         finally:
@@ -1796,7 +1780,7 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
                 request_id=request_id,
             )
         compact = (action == 'task-status' and not include_reply) or (action in ('run', 'followup') and omit_reply)
-        out_res = _compact_dock_status(res) if compact else res
+        out_res = compact_dock_status(res) if compact else res
         return _print_dock_task_result(out_res, as_json)
 
     if action == 'sessions':
@@ -1820,37 +1804,6 @@ def _run_dock_action(svc, args, action: str, as_json: bool) -> int:
     return 1
 
 
-def _is_dock_task_terminal(res: dict) -> bool:
-    if not res.get('found'):
-        return True
-    status = str(res.get('status') or '')
-    if status not in DOCK_TERMINAL_STATUSES:
-        return False
-    return status != 'cancelled' or bool(res.get('stop_confirmed'))
-
-
-def _dock_snapshot_final(res: dict) -> bool:
-    if not _is_dock_task_terminal(res):
-        return False
-    status = res.get('status')
-    if status in ('needs_approval', 'timed_out') or (
-        status == 'failed' and (res.get('ambiguous') or res.get('error_code') == 'missing_done_marker')
-    ):
-        return False
-    if status == 'interrupted':
-        return bool(res.get('stop_confirmed')) and res.get('error_code') not in ('owner_exited', 'stale_lease_expired')
-    return True
-
-
-def _compact_dock_status(res: dict) -> dict:
-    out = dict(res)
-    if 'reply_text' in out:
-        reply_text = str(out.pop('reply_text') or '')
-        out['reply_omitted'] = True
-        out['reply_chars'] = len(reply_text)
-    return out
-
-
 def _dock_wait(svc, args, as_json: bool) -> int:
     raw_ids = [str(tid or '').strip() for tid in (getattr(args, 'task_ids', None) or ())]
     if not raw_ids or any(not tid for tid in raw_ids):
@@ -1867,12 +1820,12 @@ def _dock_wait(svc, args, as_json: bool) -> int:
         ready_ids: list[str] = []
         pending_ids: list[str] = []
         for tid in task_ids:
-            if tid in snapshots and _dock_snapshot_final(snapshots[tid]):
+            if tid in snapshots and is_dock_snapshot_final(snapshots[tid]):
                 ready_ids.append(tid)
                 continue
             status = svc.get_task_status(tid)
             snapshots[tid] = status
-            if _is_dock_task_terminal(status):
+            if is_dock_task_terminal(status):
                 ready_ids.append(tid)
             else:
                 pending_ids.append(tid)
@@ -1884,7 +1837,7 @@ def _dock_wait(svc, args, as_json: bool) -> int:
             break
         time.sleep(min(interval, remaining))
 
-    tasks = [_compact_dock_status(snapshots[tid]) for tid in task_ids]
+    tasks = [compact_dock_status(snapshots[tid]) for tid in task_ids]
     checked = [snapshots[tid] for tid in (ready_ids if wait_any else task_ids)]
     ok = (not timed_out) and bool(checked) and all(bool(item.get('ok')) for item in checked)
     payload = {
@@ -1985,7 +1938,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst = sub.add_parser('install-startup', help='开启当前用户 Windows 登录静默自启（HKCU Run + pythonw.exe）')
     p_inst.add_argument('--force', action='store_true', help='忽略安装目录 ACL 过宽检查并强制安装登录自启')
     p_inst.set_defaults(func=cmd_install_startup)
-    sub.add_parser('uninstall-startup', help='关闭当前用户 Windows 登录自启并清理旧版启动脚本').set_defaults(func=cmd_uninstall_startup)
+    sub.add_parser('uninstall-startup', help='关闭当前用户 Windows 登录自启').set_defaults(func=cmd_uninstall_startup)
 
     p_mcp = sub.add_parser('mcp', help='运行标准 MCP stdio JSON-RPC 2.0 服务（Gemini Dock 子代理）')
     p_mcp.set_defaults(func=cmd_mcp)
