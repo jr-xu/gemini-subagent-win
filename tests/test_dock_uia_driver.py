@@ -50,7 +50,9 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
 
     def test_tightened_helper_cache_excludes_readers_and_rejects_surviving_files(self):
         stub = 'class Helper {}'
-        digest = hashlib.sha256(stub.encode()).hexdigest()[:12]
+        stub_cs = self.tmp / 'helper.cs'
+        stub_cs.write_text(stub, encoding='utf-8')
+        digest = win32_mod.helper_sources_digest([(stub_cs.name, stub)])
         exe = self.state / f'dock_uia_helper_{digest}.exe'
         sha = exe.with_suffix('.sha256')
         exe.write_bytes(b'old')
@@ -77,12 +79,15 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             mock.patch.object(win32_mod, '_verify_helper_integrity') as verify,
             self.assertRaises(win32_mod._UiaHelperUnsafeError),
         ):
-            win32_mod.ensure_compiled_helper(self.state, helper_cs=stub, find_csc=win32_mod._find_csc)
+            win32_mod.ensure_compiled_helper(self.state, helper_cs_files=(stub_cs,), find_csc=win32_mod._find_csc)
         acl.assert_called_once_with(self.state)
         self.assertEqual(lock_states, [False, True])
         verify.assert_not_called()
 
     def test_compile_timeout_respects_remaining_budget_without_tripping_breaker(self):
+        stub_cs = self.tmp / 'helper_timeout.cs'
+        stub_cs.write_text('class Helper {}', encoding='utf-8')
+
         def check_acl(target):
             clock.monotonic.return_value += 0.25
             return {'ok': True}
@@ -90,7 +95,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         with (
             mock.patch.object(win32_mod, 'time') as clock,
             mock.patch.object(uia_mod, 'time', clock),
-            mock.patch.object(uia_mod, '_HELPER_CS', 'class Helper {}'),
+            mock.patch.object(uia_mod, 'HELPER_CS_FILES', (stub_cs,)),
             mock.patch.object(win32_mod, 'ensure_private_dir_acl', check_acl),
             mock.patch.object(uia_mod, '_find_csc', return_value=(Path('csc.exe'), Path('WPF'))),
             mock.patch.object(win32_mod, '_compile_helper', wraps=win32_mod._compile_helper) as compile_helper,
@@ -108,7 +113,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             result = self.real_run_helper(self.drv, 'inspect', timeout=0.5)
             self.assertEqual(result['error'], 'uia_timeout')
             self.assertEqual(self.drv._helper_fail_error, '')
-            with self.assertRaises(win32_mod._UiaCompileFailedError):
+            with self.assertRaises(RuntimeError):
                 uia_mod._ensure_compiled_helper(self.state, lock_timeout=31.0)
             self.assertEqual(run.call_args.kwargs['timeout'], 30.0)
         self.assertFalse(list(self.state.glob('.tmp_dock_uia_*')))
@@ -245,7 +250,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             mock.patch.object(uia_mod, 'time') as clock,
         ):
             clock.monotonic.side_effect = [0, 1, 6]
-            result = drv.ensure_running(visible=False)
+            result = drv.ensure_running()
         self.assertFalse(result['ok'])
         self.assertEqual(result['error'], 'startup_timeout')
 
@@ -319,9 +324,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             self.assertFalse(uia_mod._wake_stalled(state))
             timeout = uia_mod._startup_timeout(state, 10, suspended=True)
             self.assertNotIn('挂起', timeout['message'])
-            self.assertFalse(timeout['webview_blank'])
-            self.assertTrue(uia_mod._startup_timeout(
-                dict(has_doc=True, controls_summary=dict(edits=0, buttons=0, hyperlinks=0)), 10)['webview_blank'])
+            self.assertNotIn('webview_blank', timeout)
             inspect = self.drv.inspect_state()
             self.assertEqual(inspect['controls_summary'], summary)
             submitted = self.drv.fast_submit_task('test')
@@ -450,7 +453,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 minimized, begin_cloaked, ready, {'ok': True, 'restored': True},
             ]) as helper,
         ):
-            res = drv.ensure_running(visible=False)
+            res = drv.ensure_running()
         self.assertTrue(res['ok'] and res['was_cloaked_for_ready'], res)
         self.assertIsNone(getattr(drv._pid_cache, 'entry', None))
         self.assertEqual([c.args[0] for c in helper.call_args_list], ['inspect', 'primary_cloak', 'inspect', 'primary_cloak'])
@@ -494,7 +497,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             with drv.temporary_primary_cloak() as outer:
                 self.assertTrue(outer.get('already_foreground'))
                 self.assertEqual(drv._pid_cache.entry, (42, (42,)))
-                res2 = drv.ensure_running(visible=False)
+                res2 = drv.ensure_running()
                 self.assertTrue(res2['ok'], res2)
                 self.assertEqual(res2['pid'], 99)
                 # Fresh PID update (99) preserved inside outer borrow, NOT rolled back to 42.
@@ -505,7 +508,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
 
     def test_f55_fast_submit_timeouts_switch_races_and_approval_safe_restore(self):
         orig = self._doc('orig_conv')
-        target = self._doc('target_conv', resp_count=1, last_reply='old')
+        target = self._doc('target_conv', resp_count=1)
         wrong = self._doc('other_conv')
         bare = self._doc()
         for stage, error in [
@@ -540,7 +543,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 if stage == 'pre':
                     helper.assert_not_called()
                 else:
-                    self.assertEqual([c.args[0] for c in helper.call_args_list], ['send', 'poll'])
+                    self.assertEqual([c.args[0] for c in helper.call_args_list], ['send', 'inspect'])
                 restore.assert_called_once()
                 self.assertEqual(restore.call_args.args[1], 'orig_conv')
                 self.assertIs(restore.call_args.kwargs['observed_needs_approval'], stage == 'approval')
@@ -713,14 +716,19 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
     def test_f04_fast_submit_cancels_before_start_and_during_poll(self):
         cancel = threading.Event()
         cancel.set()
+        sent = False
 
         def helper(command, *args, **kwargs):
+            nonlocal sent
+            if command == 'send':
+                sent = True
+                return {'ok': True}
             if command == 'inspect':
+                if sent:
+                    cancel.set()
+                    return self._doc('sent1234')
                 return {'ok': True, 'has_doc': True, 'has_quill': True, 'resp_count': 0,
                         'url': 'https://gemini.google.com/app', 'ui_mode': 'task', 'current_model': 'neon'}
-            if command == 'poll':
-                cancel.set()
-                return self._doc('sent1234')
             return {'ok': True}
 
         with (
@@ -735,7 +743,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             run.assert_not_called()
             cancel.clear()
             mid = self.drv.fast_submit_task('cancel during poll', cancel_event=cancel)
-        self.assertEqual([call.args[0] for call in run.call_args_list], ['inspect', 'send', 'poll', 'new_chat'])
+        self.assertEqual([call.args[0] for call in run.call_args_list], ['inspect', 'send', 'inspect', 'new_chat'])
         self.assertEqual(mid['conversation_id'], 'sent1234')
         self.assertIs(restore.call_args.kwargs['cancel_event'], cancel)
         for result in (pre, mid):
@@ -837,7 +845,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 mock.patch.object(prim, 'discover_gemini_exe', return_value=self.tmp / 'Gemini.exe'),
                 mock.patch.object(uia_mod, '_spawn_detached_win32', side_effect=AssertionError('duplicate launch')) as spawn,
             ):
-                result = prim.ensure_running(visible=False)
+                result = prim.ensure_running()
                 self.assertFalse(result['ok'])
                 self.assertFalse(result['launched'])
                 self.assertEqual(result['error'], code)
@@ -861,7 +869,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 state['url'] = 'https://gemini.google.com/app/new12345'
             elif command == 'new_chat':
                 state['url'] = 'https://gemini.google.com/app'
-            elif command not in ('inspect', 'poll'):
+            elif command != 'inspect':
                 self.fail(command)
             return state.copy()
 
@@ -893,7 +901,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             reply = prim.fast_submit_task('preserve draft')
         self.assertFalse(reply['ok'])
         self.assertEqual(reply['error'], 'user_draft_present')
-        self.assertEqual(reply['input_draft_len'], 7)
+        self.assertNotIn('input_draft_len', reply)
         self.assertEqual([c.args[0] for c in run.call_args_list], ['primary_cloak', 'inspect'])
 
     def test_f39_f42_primary_followup_reuses_current_mixed_case_conversation(self):
@@ -913,13 +921,15 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         self.assertEqual(reply['conversation_id'], 'abcd1234')
         find.assert_called_once_with()
         navigate.assert_not_called()
-        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'poll', 'send', 'poll'])
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'inspect', 'send', 'inspect'])
         restore.assert_not_called()
 
     def test_conversation_id_and_version_helpers(self):
         self.assertEqual(uia_mod._extract_conversation_id('https://gemini.google.com/app/a80847583f12b293'), 'a80847583f12b293')
         self.assertEqual(uia_mod._extract_conversation_id('a80847583f12b293'), 'a80847583f12b293')
         self.assertEqual(uia_mod._extract_conversation_id('https://gemini.google.com/app'), '')
+        self.assertEqual(uia_mod._normalize_model('自动'), 'auto')
+        self.assertEqual(uia_mod._normalize_model('自動'), 'auto')
         self.assertGreater(uia_mod._version_sort_key('app-1.29.3'), uia_mod._version_sort_key('app-1.9.9'))
 
     def test_mode_and_model_selection_reuse_state_retry_and_fail_closed(self):
@@ -970,7 +980,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 },
             ),
         ):
-            r_att = drv_def.ensure_running(visible=False)
+            r_att = drv_def.ensure_running()
         self.assertTrue(r_att['ok'])
         self.assertFalse(r_att['launched'])
         self.assertEqual([c[0] for c in helper_calls], ['inspect'])
@@ -995,7 +1005,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 },
             ),
         ):
-            r_cold = drv_def.ensure_running(visible=False)
+            r_cold = drv_def.ensure_running()
         self.assertTrue(r_cold['ok'])
         self.assertTrue(r_cold['launched'])
         self.assertEqual(len(spawn_argv), 1)
@@ -1059,9 +1069,9 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         for conv_id, replies, commands, error in (
             ('', [self._doc(), generating, origin], ['new_chat', 'send', 'open_conv'], ''),
             ('target01', [target, target, target, generating, origin],
-             ['open_conv', 'poll', 'send', 'poll', 'open_conv'], ''),
+             ['open_conv', 'inspect', 'send', 'inspect', 'open_conv'], ''),
             ('ORIGIN01', [], [], 'dock_busy'),
-            ('target01', [target, generating, origin], ['open_conv', 'poll', 'open_conv'], 'dock_busy'),
+            ('target01', [target, generating, origin], ['open_conv', 'inspect', 'open_conv'], 'dock_busy'),
         ):
             with (
                 self.subTest(conv_id=conv_id, error=error),
@@ -1199,8 +1209,8 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
 
     def test_hidden_toggle_skips_selection_and_forwards_action_count(self):
         initial = self._doc('conv123', ui_mode='', controls_summary={'has_ui_mode_toggle': False},
-                            response_action_count=2, last_reply='old', resp_count=1)
-        after = dict(initial, has_response_actions=True, response_action_count=4, last_reply='new', busy=False)
+                            response_action_count=2, resp_count=1)
+        after = dict(initial, has_response_actions=True, response_action_count=4, busy=False)
         with (
             mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
             mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
@@ -1209,38 +1219,40 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         ):
             sent = self.drv.fast_submit_task('follow', new_conversation=False, conversation_id='conv123')
             self.assertTrue(sent['ok'], sent)
-            self.assertEqual(sent['baseline_response_action_count'], 2)
+            self.assertNotIn('baseline_response_action_count', sent)
             visited = self.drv.inspect_conversation('conv123')
             self.assertTrue(visited['has_response_actions'])
             self.assertEqual(visited['response_action_count'], 4)
 
     def test_followup_without_mode_toggle_uses_fresh_baseline_and_checks_mode(self):
-        target = self._doc('conv555', ui_mode='', resp_count=3, last_reply='old reply')
+        origin = self._doc('other123')
+        target = self._doc('conv555', ui_mode='', resp_count=3)
         missing = {'ok': False, 'error': 'mode_button_not_found'}
         for mode in ('', 'task', 'chat'):
             with self.subTest(mode=mode):
                 before = dict(target, ui_mode=mode)
-                responses = [self._doc('other123'), target, missing, missing, missing, before]
+                responses = [origin, target, missing, missing, missing, before]
                 if mode != 'chat':
-                    responses.extend([target, dict(target, busy=True)])
+                    responses.extend([target, dict(target, resp_count=4), origin])
+                else:
+                    responses.append(origin)
                 with (
                     mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])) as find,
                     mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
                     mock.patch.object(self.drv, '_run_helper', side_effect=responses) as run,
                     mock.patch.object(uia_mod, '_wait_or_cancel', return_value=False),
                 ):
-                    reply = self.drv.fast_submit_task('follow', new_conversation=False,
-                                                      conversation_id='conv555', return_to_original=False)
+                    reply = self.drv.fast_submit_task('follow', new_conversation=False, conversation_id='conv555')
                 find.assert_called_once_with()
                 commands = [c.args[0] for c in run.call_args_list]
-                self.assertEqual(commands[:6], ['inspect', 'open_conv', 'set_mode', 'set_mode', 'set_mode', 'poll'])
+                self.assertEqual(commands[:6], ['inspect', 'open_conv', 'set_mode', 'set_mode', 'set_mode', 'inspect'])
                 if mode == 'chat':
                     self.assertEqual(reply['error'], 'mode_select_failed')
-                    self.assertNotIn('send', commands)
+                    self.assertEqual(commands[6:], ['open_conv'])
                 else:
                     self.assertTrue(reply['ok'], reply)
-                    self.assertEqual((reply['baseline_reply'], reply['baseline_resp_count']), ('old reply', 3))
-                    self.assertEqual(commands[6:], ['send', 'poll'])
+                    self.assertNotIn('baseline_resp_count', reply)
+                    self.assertEqual(commands[6:], ['send', 'inspect', 'open_conv'])
                     self.assertEqual(run.call_args_list[6].args, ('send', '-', '--conversation=conv555', '42'))
 
     def test_switch_mode_rechecks_model_then_restores_before_uncloaking(self):
@@ -1269,7 +1281,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         ):
             reply = self.drv.fast_submit_task('task')
         self.assertTrue(reply['ok'], reply)
-        self.assertEqual(events, ['begin', 'inspect', 'set_mode', 'set_model', 'poll', 'send',
+        self.assertEqual(events, ['begin', 'inspect', 'set_mode', 'set_model', 'inspect', 'send',
                                   'new_chat', 'set_mode', 'end'])
         self.assertEqual([c.args[1] for c in run.call_args_list if c.args[0] == 'set_mode'], ['task', 'chat'])
 
@@ -1335,7 +1347,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 error = self.drv._submit_from_composer(
                     ['42'], self._doc(ui_mode=mode, current_model='auto'), '',
                     {'model': 'neon', 'needs_approval': False}, lambda code, state: state,
-                    'task', '', None, return_to_original=True, cancel_event=None, deadline=10.0,
+                    'task', '', None, cancel_event=None, deadline=10.0,
                 )
                 self.assertEqual(error['error'], 'timed_out')
                 run.assert_not_called()
@@ -1349,8 +1361,8 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             ('mode_button_not_found', [self._doc(ui_mode='')] + [{'ok': False, 'error': 'mode_button_not_found'}] * 3,
              ['new_chat'] + ['set_mode'] * 3),
             ('model_select_failed', [new, new], ['new_chat', 'set_model']),
-            ('uia_exec_failed', [new, self._doc(), failure], ['new_chat', 'set_model', 'poll']),
-            ('user_draft_present', [new, self._doc(), self._doc(input_has_draft=True)], ['new_chat', 'set_model', 'poll']),
+            ('uia_exec_failed', [new, self._doc(), failure], ['new_chat', 'set_model', 'inspect']),
+            ('user_draft_present', [new, self._doc(), self._doc(input_has_draft=True)], ['new_chat', 'set_model', 'inspect']),
             ('send_failed', [self._doc(), {'ok': False, 'error': 'send_failed'}], ['new_chat', 'send']),
         ]:
             with (
@@ -1368,7 +1380,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
     def test_inspect_conversation_restores_view_and_guards_other_tabs(self):
         original = self._doc('original')
         target = self._doc('target123')
-        ready = dict(target, last_reply='answer', resp_count=1)
+        ready = dict(target, resp_count=1)
         for final, expected in [(ready, ''), (original, 'conversation_switch_mismatch'),
                                 (dict(original, needs_approval=True), 'window_blocked_by_approval')]:
             with (
@@ -1383,9 +1395,10 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 self.assertEqual(reply['error'], expected)
                 if not expected:
                     self.assertTrue(reply['ok'])
-                    self.assertEqual((reply['last_reply'], reply['resp_count']), ('answer', 1))
+                    self.assertEqual(reply['resp_count'], 1)
+                    self.assertNotIn('last_reply', reply)
                 self.assertEqual([c.args[0] for c in run.call_args_list],
-                                 ['find_primary_pids', 'primary_cloak', 'inspect', 'open_conv', 'poll', 'poll', 'open_conv'])
+                                 ['find_primary_pids', 'primary_cloak', 'inspect', 'open_conv', 'inspect', 'inspect', 'open_conv'])
 
     def test_restore_after_borrow_leaves_pending_approval_and_user_draft_alone(self):
         for field in ('needs_approval', 'needs_login', 'input_has_draft'):
@@ -1495,7 +1508,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             mock.patch.object(prim, '_find_primary_pids', return_value=(None, [])),
             mock.patch.object(prim, 'discover_gemini_exe', return_value=None),
         ):
-            r_nf = prim.ensure_running(visible=False)
+            r_nf = prim.ensure_running()
             r_fs_dead = prim.fast_submit_task('hello')
             r_ic_dead = prim.inspect_conversation('conv123456')
         self.assertEqual(r_nf['error'], 'gemini_not_found')
@@ -1587,7 +1600,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             mock.patch.object(self.drv, 'discover_gemini_exe', return_value=fake_exe),
             mock.patch.object(uia_mod, '_spawn_detached_win32', side_effect=OSError('spawn denied')),
         ):
-            launch_res = self.drv.ensure_running(visible=False)
+            launch_res = self.drv.ensure_running()
         self.assertFalse(launch_res['ok'])
         self.assertEqual(launch_res['error'], 'launch_failed')
         self.assertIn('spawn denied', launch_res['message'])
@@ -1615,7 +1628,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
             if selection:
                 steps.append(('set_folder', selection))
             if bound and not selection['already_selected']:
-                steps.append(('poll', bare))
+                steps.append(('inspect', bare))
             steps.extend([('send', sent), ('new_chat', bare)])
             with (
                 self.subTest(selection=selection),
@@ -1631,7 +1644,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                     self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(uia_mod._norm_path(self.app)))
 
         for mounted in (True, False):
-            before = self._doc('conv123', last_reply='unchanged', response_action_count=2)
+            before = self._doc('conv123', response_action_count=2)
             after = dict(before, response_action_count=3)
             with (
                 self.subTest(followup=True, mounted=mounted),
@@ -1642,8 +1655,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                     'inline', new_conversation=False, conversation_id='conv123', pointer_text='pointer', cwd=self.app,
                 )
                 self.assertTrue(result['ok'], result)
-                self.assertEqual(result['baseline_response_action_count'], 2)
-                self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'poll', 'send', 'poll'])
+                self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'inspect', 'send', 'inspect'])
                 self.assertEqual(run.call_args_list[2].kwargs['stdin_text'], 'pointer' if mounted else 'inline')
 
     def test_folder_errors_abort_before_send(self):
@@ -1665,8 +1677,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 self.assertFalse(result['submitted'])
                 self.assertEqual(result['error'], code)
                 self.assertEqual([c.args[0] for c in run.call_args_list], expected_cmds)
-                if code == 'user_draft_present':
-                    self.assertEqual(result['input_draft_len'], 5)
+                self.assertNotIn('input_draft_len', result)
         with mock.patch.object(
             self.drv, '_run_helper', side_effect=[self._doc(), {'ok': False, 'error': 'uia_timeout', 'clicked': False}],
         ) as run:
@@ -1818,8 +1829,10 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
 
     def test_f02_helper_rechecks_hash_rebuilds_and_refuses_unsafe_acl(self):
         stub = 'class Helper {\n    static void Main() {}\n}\n'
-        self.enterContext(mock.patch.object(uia_mod, '_HELPER_CS', stub))
-        digest = hashlib.sha256(stub.encode()).hexdigest()[:12]
+        stub_cs = self.tmp / 'stub_helper.cs'
+        stub_cs.write_text(stub, encoding='utf-8', newline='\n')
+        self.enterContext(mock.patch.object(uia_mod, 'HELPER_CS_FILES', (stub_cs,)))
+        digest = win32_mod.helper_sources_digest([(stub_cs.name, stub)])
 
         def assert_verified(e_path, s_path):
             self.assertEqual(s_path.read_text(encoding='ascii').strip(), hashlib.sha256(e_path.read_bytes()).hexdigest())
@@ -1866,7 +1879,7 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
         # Each subdir owns its own real helper_compile.lock; run valid-cache check and both real csc.exe rebuilds concurrently.
         with (
             mock.patch.object(win32_mod, 'ensure_private_dir_acl', return_value={'ok': True}),
-            mock.patch.object(win32_mod, '_COMPILE_LOCK', nullcontext()),
+            mock.patch.object(win32_mod, '_COMPILE_LOCK', threading.Lock()),
             mock.patch.object(subprocess, 'run', side_effect=spy_run),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
@@ -2021,7 +2034,7 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
             first = self.drv._run_helper('inspect')
             self.assertIs(first['ok'], False)
             self.assertEqual(first['error'], 'uia_dotnet_missing')
-            self.assertEqual(self.drv._run_helper('poll'), first)
+            self.assertEqual(self.drv._run_helper('diagnose_uia'), first)
             self.assertEqual(self.drv._run_helper('primary_cloak', 'end', '0', '0', '42'), first)
             compile_helper.assert_called_once()
             find.assert_called_once()
@@ -2070,8 +2083,10 @@ class TestDockUiaDriverCompiled(CompiledHelperCase):
                 compiler_args.extend(argv)
             return run(argv, **kwargs)
 
+        stub_cs = self.tmp / 'check_helper.cs'
+        stub_cs.write_text('class Check { static void Main() {} }', encoding='utf-8')
         with (
-            mock.patch.object(uia_mod, '_HELPER_CS', 'class Check { static void Main() {} }'),
+            mock.patch.object(uia_mod, 'HELPER_CS_FILES', (stub_cs,)),
             mock.patch.object(win32_mod, 'single_instance_lock', wraps=cfg_mod.single_instance_lock) as lock,
             mock.patch.object(subprocess, 'run', side_effect=check_compile),
         ):

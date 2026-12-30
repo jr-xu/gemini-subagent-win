@@ -9,7 +9,6 @@ using System.Web.Script.Serialization;
 using System.Windows.Automation;
 
 partial class GeminiDockUiaHelper {
-    const int MAX_RESPONSE_CHARS = 2000000;
     const int MAX_SEND_STDIN_CHARS = 2000000;
 
     static Stopwatch _cmdSw = null;
@@ -36,10 +35,9 @@ partial class GeminiDockUiaHelper {
     static Dictionary<string, object> BeforeDispatchTimeout(string cmd, string message) {
         var res = CommandTimedOutResult(message);
         if (cmd == "set_mode" || cmd == "set_model") res["clicked"] = false;
-        if (cmd == "inspect" || cmd == "poll" || cmd == "diagnose_uia") {
+        if (cmd == "inspect" || cmd == "diagnose_uia") {
             res["modal_blocked"] = false;
             res["modal_buttons"] = new List<string>();
-            res["controls_summary"] = new Dictionary<string, object> { { "modal_blocked", false } };
         }
         return res;
     }
@@ -77,86 +75,10 @@ partial class GeminiDockUiaHelper {
         return Encoding.UTF8.GetString(Convert.FromBase64String(s));
     }
 
-    static bool CollectTextFallback(AutomationElement el, StringBuilder sb, int d, int maxD, int maxChars,
-            ref bool truncated, out string uiaError) {
-        var cache = new CacheRequest();
-        cache.Add(AutomationElement.ControlTypeProperty);
-        cache.Add(AutomationElement.NameProperty);
-        cache.TreeScope = TreeScope.Element | TreeScope.Children;
-        cache.TreeFilter = Automation.RawViewCondition;
-        int nodeBudget = 4096;
-        using (cache.Activate()) {
-            return CollectTextNodes(el, sb, d, maxD, maxChars, ref truncated, out uiaError, cache, ref nodeBudget);
-        }
-    }
-
-    static bool CollectTextNodes(AutomationElement el, StringBuilder sb, int d, int maxD, int maxChars,
-            ref bool truncated, out string uiaError, CacheRequest cache, ref int nodeBudget) {
-        uiaError = "";
-        if (el == null) return true;
-        if (IsCommandTimedOut()) {
-            uiaError = "uia_timeout";
-            return false;
-        }
-        if (d > maxD || sb.Length >= maxChars || nodeBudget <= 0) {
-            truncated = true;
-            return true;
-        }
-        nodeBudget--;
-        ControlType ct;
-        AutomationElementCollection children;
-        try {
-            // The initial element may come from the response-group cache.
-            try { ct = el.Cached.ControlType; }
-            catch (InvalidOperationException) { ct = el.Current.ControlType; }
-            if (ct == ControlType.Text) {
-                string n;
-                try { n = el.Cached.Name; }
-                catch (InvalidOperationException) { n = el.Current.Name; }
-                if (!string.IsNullOrEmpty(n)) {
-                    int remaining = maxChars - sb.Length;
-                    if (n.Length > remaining) truncated = true;
-                    sb.Append(n, 0, Math.Min(n.Length, remaining));
-                }
-                return true;
-            }
-            children = el.GetUpdatedCache(cache).CachedChildren;
-        } catch (ElementNotAvailableException ex) {
-            if (d == 0) { uiaError = ex.Message; return false; }
-            return true;
-        } catch (InvalidOperationException ex) {
-            if (d == 0) { uiaError = ex.Message; return false; }
-            return true;
-        } catch (COMException ex) {
-            if (d == 0) { uiaError = ex.Message; return false; }
-            return true;
-        }
-        bool isBlock = ct == ControlType.Group || ct == ControlType.ListItem || ct == ControlType.Header || ct == ControlType.Document;
-        int beforeLen = sb.Length;
-        foreach (AutomationElement child in children) {
-            if (IsCommandTimedOut()) {
-                uiaError = "uia_timeout";
-                return false;
-            }
-            if (d >= maxD || sb.Length >= maxChars || nodeBudget <= 0) {
-                truncated = true;
-                break;
-            }
-            if (!CollectTextNodes(child, sb, d + 1, maxD, maxChars, ref truncated, out uiaError, cache, ref nodeBudget))
-                return false;
-        }
-        if (isBlock && sb.Length > beforeLen && sb[sb.Length - 1] != '\n') {
-            if (sb.Length < maxChars) sb.Append('\n');
-            else truncated = true;
-        }
-        return true;
-    }
-
     class DocCandidate {
         public AutomationElement Doc;
         public IntPtr Hwnd;
         public string Url;
-        public string Name;
         public int Score;
         public bool Offscreen;
         public bool HasValidBounds;
@@ -165,7 +87,6 @@ partial class GeminiDockUiaHelper {
     static CacheRequest MakeWalkDocCache() {
         var cr = new CacheRequest();
         cr.Add(AutomationElement.ControlTypeProperty);
-        cr.Add(AutomationElement.NameProperty);
         cr.Add(AutomationElement.AutomationIdProperty);
         cr.Add(AutomationElement.IsOffscreenProperty);
         cr.Add(AutomationElement.BoundingRectangleProperty);
@@ -189,11 +110,9 @@ partial class GeminiDockUiaHelper {
             string url = CachedValue(el);
             if (string.IsNullOrEmpty(url)) url = TryValue(el);
             string aid = "";
-            string name = "";
             bool docOffscreen = true;
             bool hasBounds = false;
             try { aid = el.Cached.AutomationId ?? ""; } catch { aid = SafeProp(el, AutomationElement.AutomationIdProperty); }
-            try { name = el.Cached.Name ?? ""; } catch { name = SafeProp(el, AutomationElement.NameProperty); }
             try {
                 docOffscreen = el.Cached.IsOffscreen;
                 hasBounds = HasValidBounds(el.Cached.BoundingRectangle);
@@ -220,7 +139,7 @@ partial class GeminiDockUiaHelper {
                     else if (winVis && hasBounds) score += 5;
                     else if (winVis) score += 2;
                     found.Add(new DocCandidate {
-                        Doc = el, Hwnd = hWnd, Url = url ?? "", Name = name ?? "", Score = score,
+                        Doc = el, Hwnd = hWnd, Url = url ?? "", Score = score,
                         Offscreen = docOffscreen, HasValidBounds = hasBounds
                     });
                     // Only a truly visible, non-zero-size Gemini app document can short-circuit discovery.
@@ -264,11 +183,7 @@ partial class GeminiDockUiaHelper {
             long exStyle = GetExStyle(hWnd);
             if (!IsPrimaryMainWindowMeta(clsName, title, w, h, exStyle)) return true;
             bool vis = IsWindowVisible(hWnd);
-            int fbScore = (vis ? 16 : 0)
-                + ((w >= 800 && h >= 600) ? 8 : 0)
-                + (string.Equals(title.Trim(), "Gemini", StringComparison.OrdinalIgnoreCase) ? 4
-                    : (title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0 ? 2 : 0))
-                + ((exStyle & WS_EX_TOPMOST) == 0 ? 1 : 0);
+            int fbScore = (vis ? 16 : 0) + ScorePrimaryMainWindowMeta(title, w, h, exStyle);
             long fbArea = (long)w * h;
             if (fbScore > bestFallbackScore || (fbScore == bestFallbackScore && fbArea > bestFallbackArea)) {
                 bestFallbackScore = fbScore;
@@ -314,79 +229,6 @@ partial class GeminiDockUiaHelper {
         return FindMainDocWithCandidates(pids, out primaryWinHwnd, out unused, stopOnBestVisible: true);
     }
 
-    static bool ReadResponses(AutomationElement doc, out int respCount, out string lastReply,
-            out bool truncated, out string uiaError) {
-        respCount = 0;
-        lastReply = "";
-        truncated = false;
-        uiaError = "";
-        if (doc == null) {
-            uiaError = "no_main_doc";
-            return false;
-        }
-        if (IsCommandTimedOut()) {
-            uiaError = "uia_timeout";
-            return false;
-        }
-        try {
-            var cr = new CacheRequest();
-            cr.Add(AutomationElement.AutomationIdProperty);
-            cr.Add(AutomationElement.ClassNameProperty);
-            cr.TreeScope = TreeScope.Element;
-            using (cr.Activate()) {
-                var groups = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
-                var primary = new List<AutomationElement>();
-                var fallback = new List<AutomationElement>();
-                foreach (AutomationElement g in groups) {
-                    if (IsCommandTimedOut()) {
-                        uiaError = "uia_timeout";
-                        return false;
-                    }
-                    try {
-                        bool isPrimary;
-                        if (IsResponseGroup(g, out isPrimary)) (isPrimary ? primary : fallback).Add(g);
-                    } catch (ElementNotAvailableException) { continue; }
-                    catch (InvalidOperationException) { continue; }
-                    catch (COMException) { continue; }
-                }
-                var targets = primary.Count > 0 ? primary : fallback;
-                respCount = targets.Count;
-                if (respCount == 0) return true;
-                if (IsCommandTimedOut()) {
-                    uiaError = "uia_timeout";
-                    return false;
-                }
-                var last = targets[targets.Count - 1];
-                string txt;
-                if (!TryReadText(last, MAX_RESPONSE_CHARS, out txt, out uiaError)) {
-                    return false;
-                }
-                if (txt.Length > MAX_RESPONSE_CHARS) {
-                    txt = txt.Substring(0, MAX_RESPONSE_CHARS);
-                    truncated = true;
-                }
-                lastReply = CleanText(txt);
-                if (lastReply.Length == 0) {
-                    if (IsCommandTimedOut()) {
-                        uiaError = "uia_timeout";
-                        return false;
-                    }
-                    var sb = new StringBuilder();
-                    string fallbackErr;
-                    if (!CollectTextFallback(last, sb, 0, 48, MAX_RESPONSE_CHARS, ref truncated, out fallbackErr)) {
-                        uiaError = fallbackErr;
-                        return false;
-                    }
-                    lastReply = CleanText(sb.ToString());
-                }
-                return true;
-            }
-        } catch (Exception ex) {
-            uiaError = ex.Message;
-            return false;
-        }
-    }
-
     static int CountResponseGroups(AutomationElement doc) {
         if (doc == null || IsCommandTimedOut()) return -1;
         try {
@@ -422,8 +264,31 @@ partial class GeminiDockUiaHelper {
         return outObj;
     }
 
-    static Dictionary<string, object> InspectionTimedOut(Dictionary<string, object> outObj, string message) {
-        return CommandTimedOutResult(message, outObj);
+    static Condition MakeInteractiveControlCondition() {
+        return new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)
+        );
+    }
+
+    static bool EvaluateNeedsApproval(AutomationElement doc, List<AutomationElement> approvalEls,
+            List<AutomationElement> highConfApprovalEls, List<AutomationElement> strongDenyEls,
+            List<AutomationElement> weakDenyEls) {
+        if (approvalEls.Count == 0) return false;
+        if (highConfApprovalEls.Count > 0) return true;
+        if (approvalEls.Exists(a => strongDenyEls.Exists(d => SharePermissionContainer(a, d, 4, false, doc)))) return true;
+        return approvalEls.Exists(a => weakDenyEls.Exists(d => SharePermissionContainer(a, d, 3, true, doc)));
+    }
+
+    static bool TryReadDraftLength(AutomationElement edit, bool isBlank, string initialValue, out int length, out string error) {
+        length = 0;
+        error = "";
+        if (edit == null || isBlank) return true;
+        string draft = initialValue ?? "";
+        if (draft.Length == 0 && !TryReadText(edit, 256, out draft, out error)) return false;
+        length = CleanInputText(draft).Length;
+        return true;
     }
 
     static void SetModalState(Dictionary<string, object> result, AutomationElement doc, IntPtr hwnd,
@@ -435,7 +300,10 @@ partial class GeminiDockUiaHelper {
             scanGenericContainers: !hasInput);
         result["modal_blocked"] = blocked;
         result["modal_buttons"] = buttons;
-        ((Dictionary<string, object>)result["controls_summary"])["modal_blocked"] = blocked;
+        object csObj;
+        if (result.TryGetValue("controls_summary", out csObj) && csObj is Dictionary<string, object>) {
+            ((Dictionary<string, object>)csObj)["modal_blocked"] = blocked;
+        }
     }
 
     static void SetLoginState(Dictionary<string, object> result, string url, bool hasLoginBtn,
@@ -447,7 +315,7 @@ partial class GeminiDockUiaHelper {
             && (hasAccount || hasNewChat || (hasQuill && IsGeminiAppUrl(url)));
     }
 
-    static Dictionary<string, object> InspectDoc(DocCandidate cand, bool includeResponses, IntPtr primaryHwnd = default(IntPtr)) {
+    static Dictionary<string, object> InspectDoc(DocCandidate cand, IntPtr primaryHwnd = default(IntPtr)) {
         var outObj = new Dictionary<string, object> {
             { "has_folder_selection", false }, { "modal_blocked", false }, { "modal_buttons", new List<string>() },
             { "controls_summary", new Dictionary<string, object> { { "modal_blocked", false } } }
@@ -455,7 +323,6 @@ partial class GeminiDockUiaHelper {
         if (cand == null || cand.Doc == null || cand.Score < 40) {
             outObj["ok"] = false;
             outObj["has_doc"] = false;
-            if (includeResponses) outObj["response_truncated"] = false;
             outObj["url"] = "";
             outObj["conversation_id"] = "";
             outObj["logged_in"] = false;
@@ -474,7 +341,6 @@ partial class GeminiDockUiaHelper {
             outObj["approval_buttons"] = new List<string>();
             IntPtr targetHwnd = primaryHwnd != IntPtr.Zero ? primaryHwnd : (cand != null ? cand.Hwnd : IntPtr.Zero);
             if (targetHwnd != IntPtr.Zero && IsWindow(targetHwnd)) {
-                outObj["hwnd"] = targetHwnd.ToInt64();
                 outObj["iconic"] = IsIconic(targetHwnd);
                 outObj["window_visible"] = IsWindowVisible(targetHwnd);
             } else {
@@ -482,27 +348,20 @@ partial class GeminiDockUiaHelper {
                 outObj["window_visible"] = false;
             }
             outObj["controls_summary"] = new Dictionary<string, object> {
-                { "modal_blocked", false }, { "ui_mode", "" }, { "has_ui_mode_toggle", false }, { "approval_buttons", outObj["approval_buttons"] }
+                { "modal_blocked", false }, { "has_ui_mode_toggle", false }
             };
             return outObj;
         }
-        if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "检查 Gemini 页面状态超时。");
+        if (IsCommandTimedOut()) return CommandTimedOutResult("检查 Gemini 页面状态超时。", outObj);
 
         string url = TryValue(cand.Doc);
         if (string.IsNullOrEmpty(url)) url = cand.Url;
         string convId = ExtractConvId(url);
         IntPtr docHwnd = cand.Hwnd != IntPtr.Zero ? cand.Hwnd : primaryHwnd;
-        outObj["hwnd"] = docHwnd.ToInt64();
         outObj["iconic"] = false;
         if (docHwnd != IntPtr.Zero && IsWindow(docHwnd)) {
-            long exSt = GetExStyle(docHwnd);
-            int winAlpha = GetWindowAlpha(docHwnd);
-            bool winVis = IsWindowVisible(docHwnd);
-            bool winIconic = IsIconic(docHwnd);
-            outObj["ex_style"] = exSt;
-            outObj["alpha"] = winAlpha;
-            outObj["window_visible"] = winVis;
-            outObj["iconic"] = winIconic;
+            outObj["window_visible"] = IsWindowVisible(docHwnd);
+            outObj["iconic"] = IsIconic(docHwnd);
         }
         outObj["url"] = url;
         outObj["conversation_id"] = convId;
@@ -528,11 +387,7 @@ partial class GeminiDockUiaHelper {
         var approvalNames = new List<string>();
         int editCount = 0, btnCount = 0, linkCount = 0;
 
-        var cond = new OrCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)
-        );
+        var cond = MakeInteractiveControlCondition();
         AutomationElement bestInput = null;
         int bestInputScore = -1;
         bool bestInputQuill = false;
@@ -541,7 +396,7 @@ partial class GeminiDockUiaHelper {
             using (MakeCtrlCache().Activate()) {
                 var all = cand.Doc.FindAll(TreeScope.Subtree, cond);
                 foreach (AutomationElement el in all) {
-                    if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "遍历 Gemini 页面控件超时。");
+                    if (IsCommandTimedOut()) return CommandTimedOutResult("遍历 Gemini 页面控件超时。", outObj);
                     try {
                         var ct = el.Cached.ControlType;
                         string name = (el.Cached.Name ?? "").Trim();
@@ -627,53 +482,30 @@ partial class GeminiDockUiaHelper {
                     catch (COMException) { continue; }
                 }
                 if (bestInput != null) {
-                    if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "读取输入框草稿超时。");
+                    if (IsCommandTimedOut()) return CommandTimedOutResult("读取输入框草稿超时。", outObj);
                     hasInput = true;
                     hasQuill = bestInputQuill;
-                    if (bestInputQuillBlank) {
-                        inputDraftLen = 0;
-                    } else {
-                        string rawDraft = CachedValue(bestInput);
-                        if (string.IsNullOrEmpty(rawDraft)) {
-                            string draftErr;
-                            if (!TryReadText(bestInput, 256, out rawDraft, out draftErr))
-                                return InspectionFailed(outObj, draftErr);
-                        }
-                        inputDraftLen = CleanInputText(rawDraft).Length;
-                    }
+                    string draftErr;
+                    if (!TryReadDraftLength(bestInput, bestInputQuillBlank, CachedValue(bestInput), out inputDraftLen, out draftErr))
+                        return InspectionFailed(outObj, draftErr);
                 }
             }
         } catch (Exception ex) {
             return InspectionFailed(outObj, ex.Message);
         }
 
-        if (includeResponses) {
-            if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "读取 Gemini 回复超时。");
-            int respCount;
-            bool responseTruncated;
-            string lastReply, respError;
-            if (!ReadResponses(cand.Doc, out respCount, out lastReply, out responseTruncated, out respError)) {
-                if (respError == "uia_timeout" || IsCommandTimedOut())
-                    return InspectionTimedOut(outObj, "读取 Gemini 回复超时。");
-                return InspectionFailed(outObj, respError);
-            }
-            outObj["response_truncated"] = responseTruncated;
-            outObj["resp_count"] = respCount;
-            outObj["last_reply"] = lastReply;
-        } else if (string.IsNullOrEmpty(convId) && IsBareAppUrl(url)) {
-            if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "统计 Gemini 回复数量超时。");
+        if (!string.IsNullOrEmpty(convId) || IsBareAppUrl(url)) {
+            if (IsCommandTimedOut()) return CommandTimedOutResult("统计 Gemini 回复数量超时。", outObj);
             int count = CountResponseGroups(cand.Doc);
             if (count < 0) {
-                if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "统计 Gemini 回复数量超时。");
+                if (IsCommandTimedOut()) return CommandTimedOutResult("统计 Gemini 回复数量超时。", outObj);
                 return InspectionFailed(outObj, "无法读取 Gemini 回复数量。");
             }
             outObj["resp_count"] = count;
         }
 
         SetLoginState(outObj, url, hasLoginBtn, hasAccount, hasNewChat, hasQuill);
-        bool hasStrongPairedDeny = approvalEls.Exists(a => strongDenyEls.Exists(d => SharePermissionContainer(a, d, 4, false, cand.Doc)));
-        bool hasTightWeakDeny = !hasStrongPairedDeny && approvalEls.Exists(a => weakDenyEls.Exists(d => SharePermissionContainer(a, d, 3, true, cand.Doc)));
-        bool needsApproval = approvalEls.Count > 0 && (hasStrongPairedDeny || hasTightWeakDeny || highConfApprovalEls.Count > 0);
+        bool needsApproval = EvaluateNeedsApproval(cand.Doc, approvalEls, highConfApprovalEls, strongDenyEls, weakDenyEls);
 
         outObj["ok"] = true;
         outObj["has_doc"] = true;
@@ -697,14 +529,11 @@ partial class GeminiDockUiaHelper {
             { "has_new_chat", hasNewChat },
             { "has_mode_picker", hasModePicker },
             { "has_ui_mode_toggle", hasUiModeToggle },
-            { "ui_mode", uiMode },
-            { "current_model", currentModel },
-            { "has_account", hasAccount },
-            { "approval_buttons", outObj["approval_buttons"] }
+            { "has_account", hasAccount }
         };
         try { SetModalState(outObj, cand.Doc, docHwnd, hasInput, editCount); }
         catch (Exception ex) { return InspectionFailed(outObj, ex.Message); }
-        if (IsCommandTimedOut()) return InspectionTimedOut(outObj, "检查阻塞对话框超时。");
+        if (IsCommandTimedOut()) return CommandTimedOutResult("检查阻塞对话框超时。", outObj);
         return outObj;
     }
 
@@ -803,7 +632,6 @@ partial class GeminiDockUiaHelper {
         var outObj = new Dictionary<string, object> {
             { "ok", false },
             { "has_doc", false },
-            { "hwnd", hasWindow ? targetHwnd.ToInt64() : 0L },
             { "url", "" },
             { "window_visible", winVis },
             { "iconic", winIconic },
@@ -812,9 +640,7 @@ partial class GeminiDockUiaHelper {
             { "needs_approval", false },
             { "ui_mode", "" },
             { "model_label", "" },
-            { "current_model", "" },
             { "modal_blocked", false }, { "modal_buttons", new List<string>() },
-            { "controls_summary", new Dictionary<string, object> { { "modal_blocked", false } } },
             { "doc_candidates", SummarizeDocCandidates(docCandidates, cand) },
             { "landmarks", EmptyDiagnoseLandmarks() }
         };
@@ -856,11 +682,7 @@ partial class GeminiDockUiaHelper {
         var strongDenyEls = new List<AutomationElement>();
         var weakDenyEls = new List<AutomationElement>();
 
-        var cond = new OrCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink)
-        );
+        var cond = MakeInteractiveControlCondition();
         try {
             using (MakeCtrlCache().Activate()) {
                 if (IsCommandTimedOut()) return CommandTimedOutResult("UIA 地标诊断超时。", outObj);
@@ -893,8 +715,9 @@ partial class GeminiDockUiaHelper {
                             if (sendScore >= 0) {
                                 sendEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, sendScore, name, false));
                             }
-                            if (IsDocumentStopButton(el, cand.Doc, name, cls, aid)) {
-                                int stopScore = (IsInputAreaStop(el, cand.Doc) ? 2 : 0)
+                            bool stopInInput;
+                            if (IsDocumentStopButton(el, cand.Doc, name, cls, aid, out stopInInput)) {
+                                int stopScore = (stopInInput ? 2 : 0)
                                     + (MatchesAnySub(name, STOP_EXACT_OR_SUB) ? 1 : 0)
                                     + (enabled && !offscreen ? 4 : 0);
                                 stopEntries.Add(MakeLandmarkEntry(ct, aid, cls, enabled, offscreen, stopScore, name, false));
@@ -995,9 +818,7 @@ partial class GeminiDockUiaHelper {
         }
 
         SetLoginState(outObj, rawUrl, hasLoginBtn, hasAccount, hasNewChat, hasQuill);
-        bool hasStrongPairedDeny = approvalEls.Exists(a => strongDenyEls.Exists(d => SharePermissionContainer(a, d, 4, false, cand.Doc)));
-        bool hasTightWeakDeny = !hasStrongPairedDeny && approvalEls.Exists(a => weakDenyEls.Exists(d => SharePermissionContainer(a, d, 3, true, cand.Doc)));
-        bool needsApproval = approvalEls.Count > 0 && (hasStrongPairedDeny || hasTightWeakDeny || highConfApprovalEls.Count > 0);
+        bool needsApproval = EvaluateNeedsApproval(cand.Doc, approvalEls, highConfApprovalEls, strongDenyEls, weakDenyEls);
 
         outObj["ok"] = true;
         outObj["has_doc"] = true;
@@ -1007,7 +828,6 @@ partial class GeminiDockUiaHelper {
         catch (Exception ex) { return InspectionFailed(outObj, ex.Message); }
         if (IsCommandTimedOut()) return CommandTimedOutResult("检查阻塞对话框超时。", outObj);
         outObj["model_label"] = RedactNamePreview(bestPickerLabel, false);
-        outObj["current_model"] = ParseModelFromLabel(bestPickerLabel);
         outObj["landmarks"] = new Dictionary<string, object> {
             { "input_edit", SummarizeLandmark(inputEntries) },
             { "send_button", SummarizeLandmark(sendEntries) },
@@ -1156,19 +976,13 @@ partial class GeminiDockUiaHelper {
             return true;
         }
         if (edit == null) return false;
-        if (IsQuillBlankEditor(edit)) return false;
-        string draft = TryValue(edit);
-        if (draft.Length == 0) {
-            string textErr;
-            if (!TryReadText(edit, 256, out draft, out textErr)) {
-                res["ok"] = false;
-                res["error"] = "uia_inspect_failed";
-                res["uia_error"] = textErr;
-                res["message"] = textErr;
-                return true;
-            }
+        int draftLen;
+        string textErr;
+        if (!TryReadDraftLength(edit, IsQuillBlankEditor(edit), TryValue(edit), out draftLen, out textErr)) {
+            InspectionFailed(res, textErr);
+            return true;
         }
-        return RefuseDraft(res, CleanInputText(draft).Length);
+        return RefuseDraft(res, draftLen);
     }
 
     static bool ComposerBlocked(Dictionary<string, object> pre, Dictionary<string, object> res) {
@@ -1243,19 +1057,11 @@ partial class GeminiDockUiaHelper {
         }
     }
 
-    static bool ClearUnsentPrompt(AutomationElement doc, AutomationElement edit) {
-        return ClearUnsentPrompt(doc, edit, null, false);
-    }
-
     static bool RefuseConcurrentDraft(Dictionary<string, object> res, string written, string expected) {
         string clean = CleanInputText(written);
         if (clean == expected || !RefuseDraft(res, clean.Length)) return false;
         res["concurrent_user_input"] = true;
         return true;
-    }
-
-    static string ClearUnsentPromptStatus(AutomationElement doc, AutomationElement edit) {
-        return ClearUnsentPrompt(doc, edit) ? "已清空未发送草稿。" : "未确认清空未发送草稿。";
     }
 
     static Dictionary<string, object> CmdSend(DocCandidate cand, string text, string expectedId) {
@@ -1266,7 +1072,7 @@ partial class GeminiDockUiaHelper {
             res["message"] = "Gemini 主窗口尚未就绪。";
             return res;
         }
-        var pre = InspectDoc(cand, false);
+        var pre = InspectDoc(cand);
         if (ComposerBlocked(pre, res)) return res;
         string preConvId = (string)pre["conversation_id"];
         if (!string.Equals(preConvId, expectedId, StringComparison.OrdinalIgnoreCase)
@@ -1398,8 +1204,6 @@ partial class GeminiDockUiaHelper {
             res["message"] = "未找到可用的发送按钮。";
             return res;
         }
-        string sendName = "";
-        try { sendName = sendBtn.Cached.Name ?? ""; } catch {}
         bool invokeAttempted;
         bool invoked = InvokeElDetailed(sendBtn, out invokeAttempted);
         if (!invokeAttempted) {
@@ -1407,7 +1211,6 @@ partial class GeminiDockUiaHelper {
             cleanup();
             res["ok"] = false;
             res["invoked"] = false;
-            res["send_button"] = sendName;
             res["url"] = failUrl;
             res["conversation_id"] = ExtractConvId(failUrl);
             res["error"] = "send_invoke_failed";
@@ -1537,7 +1340,6 @@ partial class GeminiDockUiaHelper {
         bool effectiveInvoked = invoked || invokeAttempted;
         res["ok"] = effectiveInvoked && confirmed;
         res["invoked"] = effectiveInvoked;
-        res["send_button"] = sendName;
         res["url"] = urlAfter;
         res["conversation_id"] = ExtractConvId(urlAfter);
         if (!(bool)res["ok"]) {
@@ -1618,7 +1420,7 @@ partial class GeminiDockUiaHelper {
         if (IsCommandTimedOut()) {
             res = CommandTimedOutResult("新建对话导航超时。", res);
         } else if (clicked && IsBareAppUrl(url)) {
-            res = InspectDoc(cand, false);
+            res = InspectDoc(cand);
             if (sidebarExpanded) res["sidebar_expanded"] = true;
         } else {
             res["ok"] = false;
@@ -1634,9 +1436,9 @@ partial class GeminiDockUiaHelper {
     static Dictionary<string, object> CmdCollapseSidebar(DocCandidate cand) {
         if (cand == null || cand.Doc == null || cand.Score < 40)
             return new Dictionary<string, object> { { "ok", false }, { "error", "no_main_doc" } };
-        bool collapsed = TryCollapseSidebar(cand.Doc);
+        TryCollapseSidebar(cand.Doc);
         if (IsCommandTimedOut()) return CommandTimedOutResult("收起侧边栏超时。");
-        return new Dictionary<string, object> { { "ok", true }, { "collapsed", collapsed } };
+        return new Dictionary<string, object> { { "ok", true } };
     }
 
     static Dictionary<string, object> CmdOpenConv(DocCandidate cand, string targetId) {
@@ -1657,9 +1459,7 @@ partial class GeminiDockUiaHelper {
         string curUrl = TryValue(cand.Doc);
         string curId = ExtractConvId(curUrl);
         if (string.Equals(curId, targetId, StringComparison.OrdinalIgnoreCase)) {
-            var already = InspectDoc(cand, false);
-            if (Convert.ToBoolean(already["ok"])) already["already_open"] = true;
-            return already;
+            return InspectDoc(cand);
         }
 
         bool sidebarExpanded = false;
@@ -1769,7 +1569,7 @@ partial class GeminiDockUiaHelper {
         if (IsCommandTimedOut()) {
             res = CommandTimedOutResult("切换对话导航超时。", res);
         } else if (clicked && string.Equals(ExtractConvId(urlAfter), targetId, StringComparison.OrdinalIgnoreCase)) {
-            res = InspectDoc(cand, false);
+            res = InspectDoc(cand);
             if (sidebarExpanded) res["sidebar_expanded"] = true;
         } else {
             res["ok"] = false;
@@ -1898,7 +1698,7 @@ partial class GeminiDockUiaHelper {
 
     static Dictionary<string, object> CmdSetMode(DocCandidate cand, string rawMode) {
         string target = NormalizeUiMode(rawMode);
-        var res = new Dictionary<string, object> { { "ok", false }, { "clicked", false }, { "target_mode", target }, { "ui_mode", "" } };
+        var res = new Dictionary<string, object> { { "ok", false }, { "clicked", false }, { "ui_mode", "" } };
         if (target == "") {
             res["error"] = "invalid_mode";
             return res;
@@ -1907,7 +1707,7 @@ partial class GeminiDockUiaHelper {
             res["error"] = "no_main_doc";
             return res;
         }
-        var pre = InspectDoc(cand, false);
+        var pre = InspectDoc(cand);
         if (ComposerBlocked(pre, res)) return res;
         res["ui_mode"] = pre["ui_mode"];
         string btnName;
@@ -1918,7 +1718,6 @@ partial class GeminiDockUiaHelper {
             res["error"] = "mode_button_not_found";
             return res;
         }
-        res["button_name"] = btnName;
         if (IsButtonToggledOn(btn)) {
             res["ok"] = true;
             res["already_selected"] = true;
@@ -1966,6 +1765,33 @@ partial class GeminiDockUiaHelper {
         } catch {}
     }
 
+    static AutomationElement ResolveSearchScope(DocCandidate cand, out AutomationElement winRoot) {
+        winRoot = null;
+        if (cand.Hwnd != IntPtr.Zero) {
+            try { winRoot = AutomationElement.FromHandle(cand.Hwnd); } catch {}
+        }
+        return winRoot ?? cand.Doc;
+    }
+
+    static bool TryExpandDropdown(AutomationElement trigger, Func<bool> isAlreadyOpen) {
+        bool expanded = false;
+        try {
+            object pat;
+            if (trigger.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                var ecp = (ExpandCollapsePattern)pat;
+                if (ecp.Current.ExpandCollapseState != ExpandCollapseState.Expanded) {
+                    ecp.Expand();
+                }
+                expanded = true;
+            }
+        } catch {}
+        if (!expanded && !IsCommandTimedOut()) {
+            expanded = isAlreadyOpen() || (!IsCommandTimedOut() && InvokeEl(trigger));
+        }
+        ReleaseCloakFocusNow();
+        return expanded;
+    }
+
     static Dictionary<string, object> CmdSetModel(DocCandidate cand, string rawModel) {
         var res = new Dictionary<string, object> { { "clicked", false } };
         string target = NormalizeModel(rawModel);
@@ -1982,7 +1808,7 @@ partial class GeminiDockUiaHelper {
             return res;
         }
 
-        var pre = InspectDoc(cand, false);
+        var pre = InspectDoc(cand);
         if (ComposerBlocked(pre, res)) return res;
 
         string pickerName;
@@ -1992,7 +1818,6 @@ partial class GeminiDockUiaHelper {
             res["ok"] = false;
             res["error"] = "mode_picker_not_found";
             res["current_model"] = "";
-            res["target_model"] = target;
             res["message"] = "未找到模型选择按钮。";
             return res;
         }
@@ -2002,8 +1827,6 @@ partial class GeminiDockUiaHelper {
             res["ok"] = true;
             res["already_selected"] = true;
             res["current_model"] = curModel;
-            res["target_model"] = target;
-            res["picker_name"] = pickerName;
             return res;
         }
 
@@ -2013,54 +1836,32 @@ partial class GeminiDockUiaHelper {
             res["ok"] = false;
             res["error"] = "model_select_failed";
             res["current_model"] = curModel;
-            res["target_model"] = target;
-            res["picker_name"] = pickerName;
             res["message"] = "模型选择按钮已禁用。";
             return res;
         }
 
-        AutomationElement winRoot = null;
-        if (cand.Hwnd != IntPtr.Zero) {
-            try { winRoot = AutomationElement.FromHandle(cand.Hwnd); } catch {}
-        }
-
-        AutomationElement searchScope = winRoot ?? cand.Doc;
+        AutomationElement winRoot;
+        AutomationElement searchScope = ResolveSearchScope(cand, out winRoot);
         if (IsCommandTimedOut()) return CommandTimedOutResult("展开模型选择菜单前超时。", res);
         bool switched = false;
         bool expanded = false;
         try {
-            try {
-                object pat;
-                if (picker.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
-                    var ecp = (ExpandCollapsePattern)pat;
-                    if (ecp.Current.ExpandCollapseState != ExpandCollapseState.Expanded) {
-                        ecp.Expand();
-                    }
-                    expanded = true;
-                }
-            } catch {}
-            if (!expanded && !IsCommandTimedOut()) {
-                expanded = HasVisibleModelOverlay(cand.Doc) || HasVisibleModelOverlay(searchScope) || InvokeEl(picker);
-            }
-            ReleaseCloakFocusNow();
+            expanded = TryExpandDropdown(picker, () => HasVisibleModelOverlay(cand.Doc) || HasVisibleModelOverlay(searchScope));
             if (!expanded) {
                 if (IsCommandTimedOut()) return CommandTimedOutResult("展开模型选择菜单超时。", res);
                 res["ok"] = false;
                 res["error"] = "model_select_failed";
                 res["current_model"] = curModel;
-                res["target_model"] = target;
-                res["picker_name"] = pickerName;
                 res["message"] = "无法展开模型选择菜单。";
                 return res;
             }
 
-            var seenOptions = new List<string>();
             AutomationElement option = null;
             string optName = "";
             bool optEnabled = false;
             var openSw = Stopwatch.StartNew();
             while (openSw.ElapsedMilliseconds < 1500 && option == null && !IsCommandTimedOut()) {
-                option = FindModelOptionDocFirst(cand.Doc, winRoot, target, seenOptions, out optName, out optEnabled,
+                option = FindModelOptionDocFirst(cand.Doc, winRoot, target, null, out optName, out optEnabled,
                     allowPlainListFallback: openSw.ElapsedMilliseconds >= 350);
                 if (option == null) SleepGuardingCloak(90);
             }
@@ -2070,9 +1871,6 @@ partial class GeminiDockUiaHelper {
                 res["ok"] = false;
                 res["error"] = "model_option_not_found";
                 res["current_model"] = curModel;
-                res["target_model"] = target;
-                res["picker_name"] = pickerName;
-                res["seen_options"] = seenOptions;
                 res["message"] = "模型菜单中未找到 " + target + "。";
                 return res;
             }
@@ -2081,9 +1879,6 @@ partial class GeminiDockUiaHelper {
                 res["ok"] = false;
                 res["error"] = "model_select_failed";
                 res["current_model"] = curModel;
-                res["target_model"] = target;
-                res["option_name"] = optName;
-                res["picker_name"] = pickerName;
                 res["message"] = "模型 " + target + " 已禁用。";
                 return res;
             }
@@ -2093,7 +1888,6 @@ partial class GeminiDockUiaHelper {
                 "InvokePattern.Invoke",
                 "TogglePattern.Toggle"
             };
-            string usedMethod = "";
             string afterName = pickerName;
             string afterModel = curModel;
 
@@ -2101,7 +1895,6 @@ partial class GeminiDockUiaHelper {
             foreach (string patName in activationPatterns) {
                 if (IsCommandTimedOut()) break;
                 if (!TryActivateOptionPatternDetailed(option, patName, ref clicked)) continue;
-                usedMethod = patName;
                 var patSw = Stopwatch.StartNew();
                 while (patSw.ElapsedMilliseconds < 1000 && !IsCommandTimedOut()) {
                     SleepGuardingCloak(120);
@@ -2115,7 +1908,7 @@ partial class GeminiDockUiaHelper {
                 if (switched || IsCommandTimedOut()) break;
                 if (!IsModePickerExpanded(cand.Doc, picker, searchScope)) break;
                 // Re-locate option before attempting next pattern while menu is still open
-                var refreshed = FindModelOptionDocFirst(cand.Doc, winRoot, target, seenOptions, out optName, out optEnabled);
+                var refreshed = FindModelOptionDocFirst(cand.Doc, winRoot, target, null, out optName, out optEnabled);
                 if (refreshed == null || !optEnabled) break;
                 option = refreshed;
             }
@@ -2138,13 +1931,8 @@ partial class GeminiDockUiaHelper {
             res["ok"] = switched;
             res["already_selected"] = false;
             res["current_model"] = afterModel;
-            res["target_model"] = target;
-            res["picker_name"] = afterName;
-            res["option_name"] = optName;
-            res["method"] = usedMethod;
             if (!switched) {
                 res["error"] = "model_select_failed";
-                res["seen_options"] = seenOptions;
                 res["message"] = "模型未能切换到 " + target + "，当前为 " + afterModel + "。";
             }
             return res;
@@ -2176,7 +1964,7 @@ partial class GeminiDockUiaHelper {
             return res;
         }
 
-        var pre = InspectDoc(cand, false);
+        var pre = InspectDoc(cand);
         if (ComposerBlocked(pre, res)) return res;
 
         string chipName, chipClass;
@@ -2197,30 +1985,13 @@ partial class GeminiDockUiaHelper {
             return res;
         }
 
-        AutomationElement winRoot = null;
-        if (cand.Hwnd != IntPtr.Zero) {
-            try { winRoot = AutomationElement.FromHandle(cand.Hwnd); } catch {}
-        }
-
-        AutomationElement searchScope = winRoot ?? cand.Doc;
+        AutomationElement winRoot;
+        AutomationElement searchScope = ResolveSearchScope(cand, out winRoot);
         if (IsCommandTimedOut()) return CommandTimedOutResult("展开文件夹列表前超时。");
         bool expanded = false;
         bool bound = false;
         try {
-            try {
-                object pat;
-                if (chip.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) {
-                    var ecp = (ExpandCollapsePattern)pat;
-                    if (ecp.Current.ExpandCollapseState != ExpandCollapseState.Expanded) {
-                        ecp.Expand();
-                    }
-                    expanded = true;
-                }
-            } catch {}
-            if (!expanded && !IsCommandTimedOut()) {
-                expanded = FolderListOpen(cand.Doc, searchScope) || (!IsCommandTimedOut() && InvokeEl(chip));
-            }
-            ReleaseCloakFocusNow();
+            expanded = TryExpandDropdown(chip, () => FolderListOpen(cand.Doc, searchScope));
             if (!expanded) {
                 if (IsCommandTimedOut()) return CommandTimedOutResult("展开文件夹列表超时。");
                 res["ok"] = true;
@@ -2260,9 +2031,6 @@ partial class GeminiDockUiaHelper {
                 res["ok"] = true;
                 res["bound"] = true;
                 res["already_selected"] = true;
-                res["folder_path"] = optNorm;
-                res["option_name"] = optName;
-                res["chip_name"] = chipName;
                 return res;
             }
 
@@ -2278,7 +2046,6 @@ partial class GeminiDockUiaHelper {
 
             string expectedLabel = !string.IsNullOrEmpty(optLabel) ? optLabel
                 : System.IO.Path.GetFileName(optNorm.TrimEnd('\\'));
-            string usedMethod = "";
             string afterName = chipName, afterClass = chipClass;
             foreach (string patName in new[] { "InvokePattern.Invoke", "SelectionItemPattern.Select" }) {
                 if (IsCommandTimedOut()) break;
@@ -2289,10 +2056,8 @@ partial class GeminiDockUiaHelper {
                     option = FindFolderOptionInScope(optionScope, targetNorm, out listFound,
                         out refreshedName, out optLabel, out refreshedNorm, out optSelected, out optOffscreen);
                     if (option == null || refreshedNorm != optNorm || IsCommandTimedOut()) break;
-                    optName = refreshedName;
                 }
                 if (!TryActivateOptionPattern(option, patName)) continue;
-                usedMethod = patName;
                 var patSw = Stopwatch.StartNew();
                 while (patSw.ElapsedMilliseconds < 1500 && !IsCommandTimedOut()) {
                     SleepGuardingCloak(100);
@@ -2313,10 +2078,6 @@ partial class GeminiDockUiaHelper {
             res["ok"] = true;
             res["bound"] = bound;
             res["already_selected"] = false;
-            res["folder_path"] = optNorm;
-            res["option_name"] = optName;
-            res["chip_name"] = afterName;
-            res["method"] = usedMethod;
             if (!bound) res["reason"] = "folder_select_unconfirmed";
             return res;
         } finally {
@@ -2329,22 +2090,10 @@ partial class GeminiDockUiaHelper {
     }
 
     static int Main(string[] args) {
-        var sw = Stopwatch.StartNew();
-        _cmdSw = sw;
+        _cmdSw = Stopwatch.StartNew();
         _cmdBudgetMs = 0;
         try {
-            var filtered = new List<string>(args.Length);
-            int idx = 0;
-            while (idx < args.Length) {
-                long parsedBudget;
-                if (TryParseTimeoutFlag(args[idx], out parsedBudget)) {
-                    if (parsedBudget > 0) _cmdBudgetMs = parsedBudget;
-                    idx++;
-                    continue;
-                }
-                break;
-            }
-            for (; idx < args.Length; idx++) filtered.Add(args[idx]);
+            var filtered = new List<string>(args);
             string cmd = filtered.Count > 0 ? filtered[0] : "";
             bool watchdog = cmd == "primary_cloak" && filtered.Count > 1 && filtered[1] == "watchdog";
             if (!watchdog && filtered.Count > 1) {
@@ -2379,15 +2128,13 @@ partial class GeminiDockUiaHelper {
             }
             EnableDpiAwareness();
             var result = RunCommand(cmdArgs, cmd, watchdog);
-            result["elapsed_ms"] = sw.ElapsedMilliseconds;
             var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
             Console.WriteLine(ser.Serialize(result));
             return 0;
         } catch (Exception ex) {
             var error = new Dictionary<string, object> {
                 { "ok", false }, { "error", "uia_unhandled_exception" },
-                { "exception_type", ex.GetType().Name }, { "message", ex.Message },
-                { "elapsed_ms", sw.ElapsedMilliseconds }
+                { "message", ex.Message }
             };
             try { Console.WriteLine(new JavaScriptSerializer().Serialize(error)); }
             catch (IOException) {}
@@ -2462,7 +2209,14 @@ partial class GeminiDockUiaHelper {
                 }
             } else {
                 string sendPayload = null;
-                if (cmd == "send" && arg1 == "-") {
+                if (cmd == "send") {
+                    if (arg1 != "-") {
+                        return new Dictionary<string, object> {
+                            { "ok", false },
+                            { "error", "invalid_send_args" },
+                            { "message", "send 命令必须通过 stdin ('-') 传入提示词。" }
+                        };
+                    }
                     if (!TryReadBoundedStdin(MAX_SEND_STDIN_CHARS, out sendPayload)) {
                         return new Dictionary<string, object> {
                             { "ok", false },
@@ -2499,11 +2253,10 @@ partial class GeminiDockUiaHelper {
                 }
                 _cloakFgLocked = fgLocked;
                 try {
-                    if (cmd == "inspect" || cmd == "poll") {
-                        result = InspectDoc(cand, cmd == "poll", primaryHwnd);
+                    if (cmd == "inspect") {
+                        result = InspectDoc(cand, primaryHwnd);
                     } else if (cmd == "send") {
-                        string payload = (arg1 == "-") ? sendPayload : DecodeB64(arg1);
-                        result = CmdSend(cand, payload, expectedId);
+                        result = CmdSend(cand, sendPayload, expectedId);
                     } else if (cmd == "new_chat") {
                         result = CmdNewChat(cand);
                     } else if (cmd == "open_conv") {

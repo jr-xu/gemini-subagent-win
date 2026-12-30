@@ -44,6 +44,7 @@ from .dock_uia_win32 import (
     _assert_not_reparse_regular,
     _assert_real_existing_dir,
     _find_csc,
+    _format_acl_warnings,
     _helper_sha_path,
     _is_window_win32,
     _spawn_detached_win32,
@@ -118,7 +119,7 @@ def _normalize_model(raw: str) -> str:
     if not isinstance(raw, str):
         return ''
     tok = raw.strip().lower()
-    if tok == '自动':
+    if tok in ('自动', '自動'):
         return 'auto'
     return tok if tok in _CANONICAL_MODELS else ''
 
@@ -129,8 +130,6 @@ HELPER_CS_FILES = (
     Path(__file__).with_name('dock_uia_selectors.cs'),
     Path(__file__).with_name('dock_uia_win32.cs'),
 )
-_HELPER_CS = HELPER_CS.read_text(encoding='utf-8')
-_DEFAULT_HELPER_CS = _HELPER_CS
 
 
 def _norm_path(path: Path | str) -> str:
@@ -311,8 +310,6 @@ def _startup_timeout(state: dict, timeout: float, *, suspended: bool = False) ->
         'error': 'startup_timeout', 'message': message, 'iconic': iconic,
         'has_doc': has_doc, 'has_quill': has_quill,
         'controls_summary': summary, 'modal_blocked': blocked, 'modal_buttons': _modal_buttons(state),
-        'webview_blank': not (iconic or suspended or blocked or has_quill) and has_doc
-                         and all(summary.get(key) == 0 for key in ('edits', 'buttons', 'hyperlinks')),
     }
 
 
@@ -340,9 +337,6 @@ def _approval_buttons(state: dict) -> list[str]:
 
 def _modal_buttons(state: dict) -> list[str]:
     buttons = state.get('modal_buttons')
-    summary = state.get('controls_summary')
-    if buttons is None and isinstance(summary, dict):
-        buttons = summary.get('modal_buttons')
     return [s for s in buttons if isinstance(s, str)] if isinstance(buttons, list) else []
 
 
@@ -450,8 +444,6 @@ def _b64(text: str) -> str:
 
 
 def _current_helper_digest() -> str:
-    if _HELPER_CS != _DEFAULT_HELPER_CS:
-        return hashlib.sha256(_HELPER_CS.encode('utf-8')).hexdigest()[:12]
     key = []
     for source in HELPER_CS_FILES:
         path = Path(os.path.abspath(source))
@@ -470,17 +462,18 @@ def _cached_source_digest(key: tuple) -> str:
 
 
 def _ensure_compiled_helper(
-    cache_dir: Path | None = None, *, expected_sha: str = '', lock_timeout: float = 30.0,
+    cache_dir: Path | None = None, *, lock_timeout: float = 30.0,
     helper_cs_files: Sequence[Path] | None = None,
 ) -> tuple[Path, str]:
-    if helper_cs_files is None and _HELPER_CS != _DEFAULT_HELPER_CS:
-        return dock_uia_win32.ensure_compiled_helper(
-            cache_dir or STATE_DIR, helper_cs=_HELPER_CS, find_csc=_find_csc,
-            expected_sha=expected_sha, lock_timeout=lock_timeout,
-        )
     return dock_uia_win32.ensure_compiled_helper(
         cache_dir or STATE_DIR, helper_cs_files=helper_cs_files or HELPER_CS_FILES, find_csc=_find_csc,
-        expected_sha=expected_sha, lock_timeout=lock_timeout,
+        lock_timeout=lock_timeout,
+    )
+
+
+def _is_uncloak_confirmed(res) -> bool:
+    return isinstance(res, dict) and (
+        bool(res.get('ok')) or bool(res.get('already_uncloaked')) or res.get('error') == 'no_window'
     )
 
 
@@ -603,7 +596,7 @@ class GeminiDockDriver:
             remaining = max(1.0, min(timeout, 5.0))
 
         argv = [str(exe), *args]
-        if args and args[:2] != ('primary_cloak', 'watchdog') and not any(a.startswith('--timeout-ms=') for a in args):
+        if args and not any(a.startswith('--timeout-ms=') for a in args):
             margin = min(1.5, remaining * 0.15)
             soft_ms = max(50, int((remaining - margin) * 1000))
             argv.append(f'--timeout-ms={soft_ms}')
@@ -766,11 +759,9 @@ class GeminiDockDriver:
         if actual != sha:
             dir_acl = check_dir_acl(self.state_dir)
             if not isinstance(dir_acl, dict) or dir_acl.get('ok') is not True:
-                warnings = dir_acl.get('warnings') if isinstance(dir_acl, dict) else None
-                detail = '; '.join(map(str, warnings)) if isinstance(warnings, list) else str(warnings or '')
                 raise _UiaHelperUnsafeError(
                     f'Refusing to spawn watchdog helper after SHA drift in unsafe directory ({self.state_dir}): '
-                    f'{detail or "ACL not verified"}'
+                    f'{_format_acl_warnings(dir_acl)}'
                 )
             with self._helper_lock:
                 if self._helper_exe == exe:
@@ -786,11 +777,6 @@ class GeminiDockDriver:
         was_topmost: bool = False, restore_maximized: bool = False, orig_prev_hwnd: int = 0,
         allowed_pids: set[int] | None = None, deadline: float | None = None,
     ) -> dict:
-        def is_confirmed(res) -> bool:
-            return isinstance(res, dict) and (
-                bool(res.get('ok')) or bool(res.get('already_uncloaked')) or res.get('error') in ('no_window', 'invalid_hwnd')
-            )
-
         flags = []
         if was_iconic:
             flags.append('--was-iconic')
@@ -830,7 +816,7 @@ class GeminiDockDriver:
                 )
             except Exception as exc:
                 res = {'ok': False, 'error': 'restore_failed', 'message': str(exc)}
-            if is_confirmed(res):
+            if _is_uncloak_confirmed(res):
                 return {**res, 'confirmed': True}
         if hwnd > 0 and os.name == 'nt':
             try:
@@ -842,7 +828,7 @@ class GeminiDockDriver:
                 res = {'ok': False, 'error': 'restore_failed', 'message': str(exc)}
         if not isinstance(res, dict):
             res = {'ok': False, 'error': 'restore_failed'}
-        return {**res, 'confirmed': is_confirmed(res)}
+        return {**res, 'confirmed': _is_uncloak_confirmed(res)}
 
     def emergency_uncloak_primary(
         self, *, force: bool = False, _ignore_transitioning: bool = False, deadline: float | None = None,
@@ -942,9 +928,7 @@ class GeminiDockDriver:
                         res = _uncloak_hwnd_win32_fallback(hwnd, orig_ex, was_iconic, was_visible, set(pids), **placement)
                     except Exception as exc:
                         res = {'ok': False, 'error': 'restore_failed', 'message': str(exc)}
-                    confirmed = bool(
-                        res.get('ok') or res.get('already_uncloaked') or res.get('error') in ('no_window', 'invalid_hwnd')
-                    )
+                    confirmed = _is_uncloak_confirmed(res)
                     recycled_non_gemini = False
                 elif not live_pids:
                     self._clear_cloak_state_locked(token)
@@ -1267,7 +1251,7 @@ class GeminiDockDriver:
             return {**state, **_inspect_error(state)}
         return state
 
-    def ensure_running(self, visible: bool = False, *, cancel_event: threading.Event | None = None,
+    def ensure_running(self, *, cancel_event: threading.Event | None = None,
                        deadline: float | None = None) -> dict:
         """Attach to or launch the primary desktop and wait for the composer or sign-in UI."""
         result = {
@@ -1304,13 +1288,13 @@ class GeminiDockDriver:
             try:
                 root_pid = _spawn_detached_win32(
                     [str(exe), '--force-renderer-accessibility'], exe.parent,
-                    show_window=1 if visible else 4,
+                    show_window=4,
                 )
             except OSError as exc:
                 return {**result, 'error': 'launch_failed', 'message': f'无法启动 Gemini.exe。{exc}'}
             result['launched'] = True
 
-        return self._wait_for_startup(result, root_pid, pids, visible, cancel_event, deadline)
+        return self._wait_for_startup(result, root_pid, pids, cancel_event, deadline)
 
     def _enter_startup_cloak(self, stack: ExitStack, lease: float, deadline: float | None) -> dict:
         kwargs = {'deadline': deadline} if deadline is not None else {}
@@ -1322,7 +1306,7 @@ class GeminiDockDriver:
                 stack.enter_context(pending.pop_all())
             return cloak
 
-    def _wait_for_startup(self, result: dict, root_pid: int | None, pids: list[int], visible: bool,
+    def _wait_for_startup(self, result: dict, root_pid: int | None, pids: list[int],
                           cancel_event: threading.Event | None, deadline: float | None) -> dict:
         start = time.monotonic()
         wait_deadline = start + self.startup_timeout
@@ -1355,7 +1339,7 @@ class GeminiDockDriver:
             hidden_or_iconic = bool(last_state.get('iconic') or last_state.get('window_visible') is False)
             if hidden_or_iconic:
                 skipped_fg_wake = False
-            if (not visible and not result['launched'] and not cloaked_for_ready
+            if (not result['launched'] and not cloaked_for_ready
                     and _needs_startup_wake(last_state, hidden_or_iconic, skipped_fg_wake)):
                 if _is_cancelled(cancel_event):
                     return _startup_cancelled(result)
@@ -1452,8 +1436,6 @@ class GeminiDockDriver:
                 'conversation_id': '',
                 'current_model': '',
                 'has_input': False,
-                'input_has_draft': False,
-                'input_draft_len': 0,
                 'has_send': False,
                 'controls_summary': {},
                 **(self._pid_error() if self._last_pid_lookup_error else {}),
@@ -1487,8 +1469,6 @@ class GeminiDockDriver:
             'conversation_id': str(raw.get('conversation_id') or _extract_conversation_id(raw_url)),
             'current_model': str(raw.get('current_model') or ''),
             'has_input': bool(raw.get('has_input', False)),
-            'input_has_draft': bool(raw.get('input_has_draft')),
-            'input_draft_len': int(raw.get('input_draft_len') or 0),
             'has_send': bool(raw.get('has_send', False)),
             'controls_summary': _sanitize_controls_summary(raw.get('controls_summary')),
         }
@@ -1829,7 +1809,7 @@ class GeminiDockDriver:
         for attempt in range(5):
             if _is_cancelled(cancel_event):
                 return {'ok': False, 'cancelled': True, 'error': 'cancelled'}
-            pre = self._run_before_deadline('poll', *pid_args, timeout=15.0, deadline=deadline)
+            pre = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=deadline)
             if pre.get('error') in _HELPER_ERRORS or pre.get('error') == 'timed_out':
                 break
             if not _inspect_error(pre) and (
@@ -1935,7 +1915,7 @@ class GeminiDockDriver:
 
     def fast_submit_task(
         self, text: str, *, new_conversation: bool = True, conversation_id: str = '',
-        model: str = 'neon', return_to_original: bool = True,
+        model: str = 'neon',
         cwd: Path | str | None = None, pointer_text: str = '',
         cancel_event: threading.Event | None = None,
         deadline: float | None = None,
@@ -1943,9 +1923,8 @@ class GeminiDockDriver:
         """Borrow the composer until Gemini assigns a conversation or starts the follow-up."""
         target_model = _normalize_model(model)
         result = {
-            'ok': False, 'url': '', 'conversation_id': '', 'model': target_model, 'ui_mode': '',
-            'baseline_reply': '', 'baseline_resp_count': 0, 'baseline_response_action_count': 0,
-            'orig_conversation_id': '', 'borrow_seconds': 0.0, 'needs_login': False, 'needs_approval': False,
+            'ok': False, 'url': '', 'conversation_id': '', 'model': target_model,
+            'borrow_seconds': 0.0, 'needs_login': False, 'needs_approval': False,
             'approval_buttons': [], 'error': '', 'message': '', 'submitted': False, 'folder_bound': False,
             'send_invoked_at': '', 'ambiguous': False,
         }
@@ -1972,8 +1951,6 @@ class GeminiDockDriver:
             )
             if state.get('modal_blocked'):
                 result.update(modal_blocked=True, modal_buttons=_modal_buttons(state))
-            if state.get('concurrent_user_input'):
-                result.update(concurrent_user_input=True, input_draft_len=int(state.get('input_draft_len') or 0))
             return result
 
         if _is_cancelled(cancel_event):
@@ -2019,7 +1996,7 @@ class GeminiDockDriver:
                     return error
                 return self._submit_from_composer(
                     pid_args, initial, target_conv_id, result, fail, text, pointer_text, cwd,
-                    return_to_original=return_to_original, cancel_event=cancel_event, deadline=deadline,
+                    cancel_event=cancel_event, deadline=deadline,
                 )
         finally:
             result['borrow_seconds'] = round(time.monotonic() - borrow_start, 3)
@@ -2031,7 +2008,7 @@ class GeminiDockDriver:
             remaining = until - time.monotonic()
             if remaining <= 0:
                 break
-            state = self._run_helper('poll', *pid_args, timeout=min(2.5, remaining))
+            state = self._run_helper('inspect', *pid_args, timeout=min(2.5, remaining))
             if self._capture_submission_id(state, result):
                 break
             time.sleep(_remaining(0.2, until))
@@ -2055,7 +2032,6 @@ class GeminiDockDriver:
         if error := _inspect_error(initial):
             return fail(error['error'], error)
         if initial.get('input_has_draft'):
-            result['input_draft_len'] = int(initial.get('input_draft_len') or 0)
             return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
         switching_away = not target_conv_id or not _same_conv_id(_state_conversation_id(initial), target_conv_id)
         if initial.get('needs_approval') and switching_away:
@@ -2070,7 +2046,7 @@ class GeminiDockDriver:
 
     def _submit_from_composer(
         self, pid_args: list[str], initial: dict, target_conv_id: str, result: dict, fail: Callable,
-        text: str, pointer_text: str, cwd: Path | str | None, *, return_to_original: bool,
+        text: str, pointer_text: str, cwd: Path | str | None, *,
         cancel_event: threading.Event | None, deadline: float | None,
     ) -> dict:
         new_conversation = not target_conv_id
@@ -2078,7 +2054,6 @@ class GeminiDockDriver:
         orig_conv_id = _state_conversation_id(initial)
         orig_ui_mode = str(initial.get('ui_mode') or '')
         orig_model = str(initial.get('current_model') or '')
-        result['orig_conversation_id'] = orig_conv_id
         known_state = initial
         dirty_nav = dirty_mode = dirty_model = dirty_folder = sidebar_expanded = False
 
@@ -2163,7 +2138,8 @@ class GeminiDockDriver:
             pre = known_state
             if not new_conversation or dirty_mode or dirty_model or dirty_folder:
                 pre = self._poll_before_send(pid_args, cancel_event=cancel_event, **budget)
-            if error := self._check_submit_baseline(pre, target_conv_id, result, fail, cancel_event):
+            baseline = {'resp_count': 0, 'response_action_count': 0}
+            if error := self._check_submit_baseline(pre, target_conv_id, baseline, fail, cancel_event):
                 return error
             send_text = text
             if pointer_text:
@@ -2177,10 +2153,10 @@ class GeminiDockDriver:
                 return fail('timed_out')
             dirty_nav = dirty_nav or new_conversation
             return self._send_task(
-                pid_args, target_conv_id, send_text, send_timeout, pre, result, fail, cancel_event, deadline,
+                pid_args, target_conv_id, send_text, send_timeout, pre, baseline, result, fail, cancel_event, deadline,
             )
         finally:
-            if return_to_original and any((dirty_nav, dirty_mode, dirty_model, dirty_folder, sidebar_expanded)):
+            if any((dirty_nav, dirty_mode, dirty_model, dirty_folder, sidebar_expanded)):
                 restore()
 
     @staticmethod
@@ -2198,7 +2174,6 @@ class GeminiDockDriver:
         if selected_folder.get('cancelled') or _is_cancelled(cancel_event):
             return fail('cancelled')
         if selected_folder.get('error') == 'user_draft_present' or selected_folder.get('input_has_draft'):
-            result['input_draft_len'] = int(selected_folder.get('input_draft_len') or 0)
             return fail('user_draft_present', {'message': _DRAFT_MESSAGE})
         if (not selected_folder.get('ok') or selected_folder.get('uia_error') or selected_folder.get('error')
                 or selected_folder.get('needs_login') or selected_folder.get('needs_approval')):
@@ -2207,18 +2182,15 @@ class GeminiDockDriver:
         return None
 
     @staticmethod
-    def _check_submit_baseline(pre: dict, target_conv_id: str, result: dict, fail: Callable, cancel_event) -> dict | None:
+    def _check_submit_baseline(pre: dict, target_conv_id: str, baseline: dict, fail: Callable, cancel_event) -> dict | None:
         new_conversation = not target_conv_id
         if pre.get('cancelled') or _is_cancelled(cancel_event):
             return fail('cancelled')
         if not pre.get('ok') or pre.get('uia_error'):
             return fail('pre_poll_failed', pre)
-        pre_resp_count = int(pre.get('resp_count') or 0)
-        pre_reply = str(pre.get('last_reply') or '')
-        result['baseline_response_action_count'] = int(pre.get('response_action_count') or 0)
+        baseline['response_action_count'] = int(pre.get('response_action_count') or 0)
         if not new_conversation:
-            result['baseline_reply'] = pre_reply
-            result['baseline_resp_count'] = pre_resp_count
+            baseline['resp_count'] = int(pre.get('resp_count') or 0)
         pre_url = str(pre.get('url') or '')
         pre_id = _state_conversation_id(pre)
         # Check the route both here and in the helper immediately before writing.
@@ -2228,12 +2200,12 @@ class GeminiDockDriver:
             return fail('conversation_switch_mismatch')
         if pre.get('ui_mode') and pre['ui_mode'] != 'task':
             return fail('mode_select_failed')
-        result['ui_mode'] = 'task'
         return None
 
     def _send_task(
         self, pid_args: list[str], target_conv_id: str, send_text: str, send_timeout: float,
-        pre: dict, result: dict, fail: Callable, cancel_event: threading.Event | None, deadline: float | None,
+        pre: dict, baseline: dict, result: dict, fail: Callable, cancel_event: threading.Event | None,
+        deadline: float | None,
     ) -> dict:
         result['send_invoked_at'] = utc_now()
         sent = self._run_helper('send', '-', f'--conversation={target_conv_id}', *pid_args,
@@ -2259,7 +2231,7 @@ class GeminiDockDriver:
                 return fail('timed_out')
             return fail('send_failed', sent)
         if target_conv_id or not result['conversation_id']:
-            error = self._confirm_submission(pid_args, target_conv_id, result, fail, cancel_event, deadline)
+            error = self._confirm_submission(pid_args, target_conv_id, baseline, result, fail, cancel_event, deadline)
             if error:
                 if not error.get('cancelled') and not error.get('needs_login') and not error.get('needs_approval'):
                     result['ambiguous'] = True
@@ -2270,17 +2242,15 @@ class GeminiDockDriver:
         return result
 
     @staticmethod
-    def _followup_started(state: dict, result: dict) -> bool:
-        cur_reply = str(state.get('last_reply') or '')
+    def _followup_started(state: dict, baseline: dict) -> bool:
         actions = state.get('response_action_count')
         return bool(
-            state.get('busy') or int(state.get('resp_count') or 0) > result['baseline_resp_count']
-            or (cur_reply and cur_reply != result['baseline_reply'])
-            or (type(actions) is int and actions > result['baseline_response_action_count'])
+            state.get('busy') or int(state.get('resp_count') or 0) > baseline['resp_count']
+            or (type(actions) is int and actions > baseline['response_action_count'])
         )
 
     def _confirm_submission(
-        self, pid_args: list[str], target_conv_id: str, result: dict, fail: Callable,
+        self, pid_args: list[str], target_conv_id: str, baseline: dict, result: dict, fail: Callable,
         cancel_event: threading.Event | None, deadline: float | None,
     ) -> dict | None:
         post_start = time.monotonic()
@@ -2291,7 +2261,7 @@ class GeminiDockDriver:
         while (remaining := post_deadline - time.monotonic()) > 0:
             if _is_cancelled(cancel_event):
                 return fail('cancelled')
-            state = self._run_helper('poll', *pid_args, timeout=min(15.0, remaining))
+            state = self._run_helper('inspect', *pid_args, timeout=min(15.0, remaining))
             if _is_cancelled(cancel_event):
                 if not target_conv_id:
                     self._capture_submission_id(state, result)
@@ -2316,7 +2286,7 @@ class GeminiDockDriver:
                     return fail('cancelled')
                 continue
             transient_inspect_failures = 0
-            confirmed, error = self._check_post_send(state, target_conv_id, result, fail)
+            confirmed, error = self._check_post_send(state, target_conv_id, baseline, result, fail)
             if confirmed or error:
                 return error
             if _wait_or_cancel(_remaining(0.35, post_deadline), cancel_event):
@@ -2327,7 +2297,8 @@ class GeminiDockDriver:
             return fail('timed_out')
         return fail('response_start_timeout' if target_conv_id else 'conversation_id_timeout')
 
-    def _check_post_send(self, state: dict, target_conv_id: str, result: dict, fail: Callable) -> tuple[bool, dict | None]:
+    def _check_post_send(self, state: dict, target_conv_id: str, baseline: dict, result: dict,
+                         fail: Callable) -> tuple[bool, dict | None]:
         if state.get('needs_login') or state.get('needs_approval') or state.get('modal_blocked'):
             result['url'] = _redact_diagnostic_url(str(state.get('url') or '')) or result['url']
             result['conversation_id'] = _state_conversation_id(state) or result['conversation_id']
@@ -2340,31 +2311,29 @@ class GeminiDockDriver:
                 return False, fail('conversation_switch_mismatch')
             result['url'] = _redact_diagnostic_url(str(state.get('url') or '')) or result['url']
             result['conversation_id'] = current_id or result['conversation_id']
-            return (self._followup_started(state, result) if target_conv_id else bool(current_id)), None
+            return (self._followup_started(state, baseline) if target_conv_id else bool(current_id)), None
         return False, None
 
     def inspect_conversation(
-        self, conversation_id: str, *, return_to_original: bool = True,
+        self, conversation_id: str, *,
         cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
         """Read one conversation without waiting for its generation to finish."""
         return self._visit_conversation(
-            conversation_id, stop=False, return_to_original=return_to_original,
-            cancel_event=cancel_event, deadline=deadline,
+            conversation_id, stop=False, cancel_event=cancel_event, deadline=deadline,
         )
 
     def stop_conversation(
-        self, conversation_id: str, *, return_to_original: bool = True,
+        self, conversation_id: str, *,
         cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
         """Stop generation only after the requested conversation has been opened."""
         return self._visit_conversation(
-            conversation_id, stop=True, return_to_original=return_to_original,
-            cancel_event=cancel_event, deadline=deadline,
+            conversation_id, stop=True, cancel_event=cancel_event, deadline=deadline,
         )
 
     def _visit_conversation(
-        self, conversation_id: str, *, stop: bool, return_to_original: bool,
+        self, conversation_id: str, *, stop: bool,
         cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
         target = _extract_conversation_id(conversation_id) if isinstance(conversation_id, str) else ''
@@ -2373,7 +2342,7 @@ class GeminiDockDriver:
             result['stopped'] = False
         else:
             result.update(busy=False, needs_login=False, needs_approval=False, approval_buttons=[],
-                          last_reply='', resp_count=0, error='', message='')
+                          resp_count=0, error='', message='')
 
         def fail(code: str, state: dict | None = None) -> dict:
             if code == 'cancelled':
@@ -2419,10 +2388,10 @@ class GeminiDockDriver:
             if initial.get('needs_login'):
                 return fail('needs_login', initial)
             return self._visit_target(pid_args, initial, target, result, fail, stop=stop,
-                                      return_to_original=return_to_original, cancel_event=cancel_event, deadline=deadline)
+                                      cancel_event=cancel_event, deadline=deadline)
 
     def _visit_target(self, pid_args: list[str], initial: dict, target: str, result: dict, fail: Callable,
-                      *, stop: bool, return_to_original: bool, cancel_event: threading.Event | None,
+                      *, stop: bool, cancel_event: threading.Event | None,
                       deadline: float | None) -> dict:
         budget = {'deadline': deadline} if deadline is not None else {}
         orig_conv_id = _state_conversation_id(initial)
@@ -2466,7 +2435,7 @@ class GeminiDockDriver:
                 return fail('cancelled')
             return self._visited_result(state, target, result, fail)
         finally:
-            if return_to_original and (switched_away or sidebar_expanded):
+            if switched_away or sidebar_expanded:
                 reset_composer = switched_away and not orig_conv_id
                 self._restore_after_borrow(
                     pid_args, orig_conv_id, orig_ui_mode if reset_composer else '',
@@ -2492,13 +2461,13 @@ class GeminiDockDriver:
 
     def _poll_visited_conversation(self, pid_args: list[str], target: str, switching: bool,
                                    cancel_event: threading.Event | None, deadline: float | None) -> dict:
-        state = self._run_before_deadline('poll', *pid_args, timeout=15.0, deadline=deadline)
+        state = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=deadline)
         if (switching and not _inspect_error(state) and _same_conv_id(_state_conversation_id(state), target)
                 and not int(state.get('resp_count') or 0) and not state.get('busy')
                 and not state.get('needs_approval') and not state.get('needs_login') and not state.get('modal_blocked')):
             if _wait_or_cancel(_remaining(0.35, deadline), cancel_event):
                 return {'cancelled': True}
-            state = self._run_before_deadline('poll', *pid_args, timeout=15.0, deadline=deadline)
+            state = self._run_before_deadline('inspect', *pid_args, timeout=15.0, deadline=deadline)
         return state
 
     @staticmethod
@@ -2520,9 +2489,8 @@ class GeminiDockDriver:
         result.update(
             ok=True, busy=state.get('busy'), needs_login=bool(state.get('needs_login')),
             needs_approval=bool(state.get('needs_approval')), approval_buttons=_approval_buttons(state),
-            last_reply=str(state.get('last_reply') or ''), resp_count=int(state.get('resp_count') or 0),
+            resp_count=int(state.get('resp_count') or 0),
             has_response_actions=bool(state.get('has_response_actions')),
-            response_truncated=bool(state.get('response_truncated')),
             response_action_count=state.get('response_action_count'),
             url=_redact_diagnostic_url(str(state.get('url') or '')) or result['url'],
         )

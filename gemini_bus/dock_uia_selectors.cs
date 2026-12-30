@@ -227,13 +227,11 @@ partial class GeminiDockUiaHelper {
 
     static bool IsMiniUrl(string url) {
         Uri uri;
-        if (!Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out uri)) return false;
-        if (string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase)
-                && string.Equals(uri.Host, "gemini.google.com", StringComparison.OrdinalIgnoreCase)
-                && uri.IsDefaultPort && string.IsNullOrEmpty(uri.UserInfo)) {
+        if (TryGeminiUri(url, out uri)) {
             return Regex.IsMatch(uri.AbsolutePath, @"^(?:/u/\d+)?(?:/app)?/mini(?:/|$)", RegexOptions.IgnoreCase);
         }
-        if (string.Equals(uri.Scheme, "app", StringComparison.OrdinalIgnoreCase)) {
+        if (Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out uri)
+                && string.Equals(uri.Scheme, "app", StringComparison.OrdinalIgnoreCase)) {
             return Regex.IsMatch(uri.AbsolutePath, @"(?:^|/)mini(?:\.html)?(?:/|$)", RegexOptions.IgnoreCase);
         }
         return false;
@@ -537,15 +535,6 @@ partial class GeminiDockUiaHelper {
         return !inApprovalContainer && IsProseClassOrId(cls, aid);
     }
 
-    static bool IsExcludedApprovalAncestorChain(string[] classes, string[] ids) {
-        bool inApprovalContainer = false;
-        int len = Math.Min(classes != null ? classes.Length : 0, ids != null ? ids.Length : 0);
-        for (int i = 0; i < len; i++) {
-            if (CheckApprovalAncestorExcluded(classes[i], ids[i], ref inApprovalContainer)) return true;
-        }
-        return false;
-    }
-
     static bool TryCheckApprovalElementExcluded(AutomationElement el, ref bool inApprovalContainer) {
         if (el == null) return false;
         try {
@@ -563,18 +552,15 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool HasAnyExactToken(string cls, string[] tokens) {
-        if (string.IsNullOrEmpty(cls)) return false;
-        foreach (var raw in cls.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)) {
-            foreach (var tok in tokens) {
-                if (string.Equals(raw, tok, StringComparison.OrdinalIgnoreCase)) return true;
-            }
+        if (string.IsNullOrEmpty(cls) || tokens == null) return false;
+        foreach (var tok in tokens) {
+            if (HasCssClass(cls, tok)) return true;
         }
         return false;
     }
 
     static bool IsQuillBlankClass(string cls) {
-        return HasAnyExactToken(cls, new string[] { "ql-editor" })
-            && HasAnyExactToken(cls, new string[] { "ql-blank" });
+        return HasCssClass(cls, "ql-editor") && HasCssClass(cls, "ql-blank");
     }
 
     static bool IsQuillBlankEditor(AutomationElement el) {
@@ -642,48 +628,10 @@ partial class GeminiDockUiaHelper {
         return false;
     }
 
-    static bool IsInputAreaStop(AutomationElement el, AutomationElement doc) {
-        string cls = "", aid = "";
-        try {
-            cls = el.Cached.ClassName ?? "";
-            aid = el.Cached.AutomationId ?? "";
-        } catch (ElementNotAvailableException) { return false; }
-        catch (InvalidOperationException) { return false; }
-        catch (COMException) { return false; }
-        if (MatchesAnySub(cls, STOP_CONTROL_MARKERS) || MatchesAnySub(aid, STOP_CONTROL_MARKERS)
-                || cls.IndexOf("send-button", StringComparison.OrdinalIgnoreCase) >= 0
-                || HasMarker(el, INPUT_MARKERS)) return true;
-        foreach (var parent in Ancestors(el, doc)) {
-            if (HasMarker(parent, INPUT_MARKERS)) return true;
-        }
-        return false;
-    }
-
-    static int ScoreSendButton(AutomationElement b, AutomationElement doc) {
-        if (b == null || !CachedEnabled(b) || CachedOffscreen(b)) return -1;
-        string n, c, aid;
-        try {
-            n = b.Cached.Name ?? "";
-            c = b.Cached.ClassName ?? "";
-            aid = b.Cached.AutomationId ?? "";
-        } catch (ElementNotAvailableException) { return -1; }
-        catch (InvalidOperationException) { return -1; }
-        catch (COMException) { return -1; }
-        if (IsStopControl(n, c, aid) || !IsSendButton(n, c)) return -1;
-        bool inInput = HasMarker(b, INPUT_MARKERS);
-        foreach (var parent in Ancestors(b, doc)) {
-            if (IsMessageContent(parent) || IsSidebarElement(parent)) return -1;
-            if (HasMarker(parent, INPUT_MARKERS)) inInput = true;
-        }
-        bool hasSendClass = c.IndexOf("send-button", StringComparison.OrdinalIgnoreCase) >= 0;
-        if (!inInput && !hasSendClass) return -1;
-        return (inInput ? 4 : 0)
-            + (hasSendClass ? 2 : 0)
-            + (MatchesAnyExact(n, SEND_NAMES) ? 1 : 0);
-    }
-
-    static int ScoreSendButtonDiagnostic(AutomationElement b, AutomationElement doc) {
+    static int ScoreSendButton(AutomationElement b, AutomationElement doc, bool requireActionable = true) {
         if (b == null) return -1;
+        bool actionable = CachedEnabled(b) && !CachedOffscreen(b);
+        if (requireActionable && !actionable) return -1;
         string n, c, aid;
         try {
             n = b.Cached.Name ?? "";
@@ -703,7 +651,11 @@ partial class GeminiDockUiaHelper {
         int baseScore = (inInput ? 4 : 0)
             + (hasSendClass ? 2 : 0)
             + (MatchesAnyExact(n, SEND_NAMES) ? 1 : 0);
-        return baseScore + (CachedEnabled(b) && !CachedOffscreen(b) ? 8 : 0);
+        return requireActionable ? baseScore : baseScore + (actionable ? 8 : 0);
+    }
+
+    static int ScoreSendButtonDiagnostic(AutomationElement b, AutomationElement doc) {
+        return ScoreSendButton(b, doc, requireActionable: false);
     }
 
     static int ScoreInputEdit(AutomationElement e, AutomationElement doc, out bool isQuill) {
@@ -816,23 +768,47 @@ partial class GeminiDockUiaHelper {
         return MatchesAnySub(aid, STOP_CONTROL_MARKERS);
     }
 
-    static bool IsDocumentStopButton(AutomationElement el, AutomationElement doc, string name, string cls, string aid) {
+    static bool IsDocumentStopButton(AutomationElement el, AutomationElement doc, string name, string cls, string aid,
+            out bool inInputArea) {
+        inInputArea = false;
         bool highConf;
-        if (!IsStopControl(name, cls, aid) || IsApprovalButton(name, cls, aid, out highConf)
-                || !IsSafeStopElement(el, doc) || HasMarker(el, STOP_CONFIRM_MARKERS)) return false;
+        if (el == null || !IsStopControl(name, cls, aid) || IsApprovalButton(name, cls, aid, out highConf)
+                || HasMarker(el, STOP_CONFIRM_MARKERS) || HasMarker(el, PERMISSION_MARKERS)
+                || IsMessageContent(el) || HasMarker(el, PROSE_MARKERS)) return false;
+        bool inApprovalContainer = false;
+        if (TryCheckApprovalElementExcluded(el, ref inApprovalContainer)) return false;
+        string c = cls ?? "";
+        string id = aid ?? "";
+        inInputArea = MatchesAnySub(c, STOP_CONTROL_MARKERS) || MatchesAnySub(id, STOP_CONTROL_MARKERS)
+            || c.IndexOf("send-button", StringComparison.OrdinalIgnoreCase) >= 0
+            || HasMarker(el, INPUT_MARKERS);
         foreach (var parent in Ancestors(el, doc)) {
-            if (parent.Cached.ControlType == ControlType.Window || HasMarker(parent, DIALOG_MARKERS)) return false;
+            var ct = parent.Cached.ControlType;
+            if (ct == ControlType.Window || ct == ControlType.TitleBar
+                    || HasMarker(parent, DIALOG_MARKERS) || HasMarker(parent, PERMISSION_MARKERS)
+                    || IsMessageContent(parent) || HasMarker(parent, PROSE_MARKERS)
+                    || TryCheckApprovalElementExcluded(parent, ref inApprovalContainer)) {
+                inInputArea = false;
+                return false;
+            }
+            if (!inInputArea && HasMarker(parent, INPUT_MARKERS)) inInputArea = true;
         }
-        if (HasStructuralStopMarker(cls, aid) || IsExactStopName(name)) return true;
-        return IsInputAreaStop(el, doc);
+        return HasStructuralStopMarker(c, id) || IsExactStopName(name) || inInputArea;
+    }
+
+    static bool IsDocumentStopButton(AutomationElement el, AutomationElement doc, string name, string cls, string aid) {
+        bool unused;
+        return IsDocumentStopButton(el, doc, name, cls, aid, out unused);
     }
 
     static bool IsSafeStopElement(AutomationElement el, AutomationElement doc) {
-        if (HasMarker(el, PERMISSION_MARKERS) || IsInsideProseOrSidebar(el, doc)
-                || IsMessageContent(el) || HasMarker(el, PROSE_MARKERS)) return false;
+        if (el == null || HasMarker(el, PERMISSION_MARKERS) || IsMessageContent(el) || HasMarker(el, PROSE_MARKERS)) return false;
+        bool inApprovalContainer = false;
+        if (TryCheckApprovalElementExcluded(el, ref inApprovalContainer)) return false;
         foreach (var parent in Ancestors(el, doc)) {
             if (parent.Cached.ControlType == ControlType.TitleBar || HasMarker(parent, PERMISSION_MARKERS)
-                    || IsMessageContent(parent) || HasMarker(parent, PROSE_MARKERS)) return false;
+                    || IsMessageContent(parent) || HasMarker(parent, PROSE_MARKERS)
+                    || TryCheckApprovalElementExcluded(parent, ref inApprovalContainer)) return false;
         }
         return true;
     }
@@ -1269,10 +1245,7 @@ partial class GeminiDockUiaHelper {
         catch (COMException) { return false; }
         primary = aid.StartsWith("model-response-message-content", StringComparison.OrdinalIgnoreCase);
         if (primary) return true;
-        if (aid.StartsWith("user-query", StringComparison.OrdinalIgnoreCase)
-                || cls.IndexOf("user-query", StringComparison.OrdinalIgnoreCase) >= 0
-                || cls.IndexOf("query-content", StringComparison.OrdinalIgnoreCase) >= 0
-                || cls.IndexOf("query-text", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+        if (IsUserQueryClassOrId(cls, aid)) return false;
         return cls.IndexOf("markdown-main-panel", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
@@ -1609,8 +1582,9 @@ partial class GeminiDockUiaHelper {
                         string n = b.Cached.Name ?? "";
                         string c = b.Cached.ClassName ?? "";
                         string aid = b.Cached.AutomationId ?? "";
-                        if (!IsDocumentStopButton(b, doc, n, c, aid)) continue;
-                        int score = (IsInputAreaStop(b, doc) ? 2 : 0) + (MatchesAnySub(n, STOP_EXACT_OR_SUB) ? 1 : 0);
+                        bool inInputArea;
+                        if (!IsDocumentStopButton(b, doc, n, c, aid, out inInputArea)) continue;
+                        int score = (inInputArea ? 2 : 0) + (MatchesAnySub(n, STOP_EXACT_OR_SUB) ? 1 : 0);
                         if (score > bestScore) {
                             bestScore = score;
                             stopBtn = b;
@@ -1889,11 +1863,11 @@ partial class GeminiDockUiaHelper {
     }
 
     static bool IsFolderChipClass(string cls) {
-        return HasAnyExactToken(cls, new string[] { "folder-chip" });
+        return HasCssClass(cls, "folder-chip");
     }
 
     static bool HasFolderChipSelection(string cls) {
-        return IsFolderChipClass(cls) && HasAnyExactToken(cls, new string[] { "has-selection" });
+        return IsFolderChipClass(cls) && HasCssClass(cls, "has-selection");
     }
 
     static int ScoreFolderChipButton(AutomationElement b, AutomationElement doc) {

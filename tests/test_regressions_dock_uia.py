@@ -115,9 +115,11 @@ class TestCompiledHelper(CompiledHelperCase):
 
     def test_send_and_stop_guards_without_desktop(self):
         # Keep the pre-send, keyboard and retry paths covered when WPF probes are skipped.
+        helper_src = uia.HELPER_CS.read_text(encoding='utf-8')
+
         def method(signature):
-            start = uia._HELPER_CS.index('static ' + signature + '(')
-            return uia._HELPER_CS[start:uia._HELPER_CS.index('\n    }', start)]
+            start = helper_src.index('static ' + signature + '(')
+            return helper_src[start:helper_src.index('\n    }', start)]
 
         read = method('bool TryReadInputText')
         self.assertIn('TryReadValue(edit, out text)', read)
@@ -145,7 +147,7 @@ class TestCompiledHelper(CompiledHelperCase):
         cases = [
             ('open_conv', uia._b64('https://evil.com/app/abc123'), 'invalid_conversation_id'),
             ('open_conv', uia._b64('mini'), 'invalid_conversation_id'),
-            ('send', uia._b64('test'), 'no_main_doc'),
+            ('send', uia._b64('test'), 'invalid_send_args'),
             ('stop_gen', '--conversation=abc123', 'no_main_doc'),
             ('set_model', 'unknown', 'invalid_model'),
             ('set_mode', 'unknown', 'invalid_mode'),
@@ -202,7 +204,7 @@ $out.failed = Invoke-HelperMethod InspectionFailed @([Collections.Generic.Dictio
 $refused = [Collections.Generic.Dictionary[string,object]]::new()
 $out.blocked = Invoke-HelperMethod ComposerBlocked @($out.failed, $refused)
 $out.refused = $refused
-$out.noDoc = Invoke-HelperMethod InspectDoc @($null, $true, [IntPtr]::Zero)
+$out.noDoc = Invoke-HelperMethod InspectDoc @($null, [IntPtr]::Zero)
 $cmd = '"C:\A B\Gemini.exe" --user-data-dir="E:\My Profile"'
 $out.parts = @(Invoke-HelperMethod SplitCmdLine @($cmd))
 $values = [object[]]@($cmd, $null)
@@ -256,7 +258,8 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
         self.assertEqual(result['main'], [200])
         self.assertEqual([result[k] for k in ('absent', 'ok', 'ReadWrite', 'None', 'invalid')],
                          ['NotFound', 'Ok', 'Ok', 'TransientError', 'Invalid'])
-        self.assertFalse(result['noDoc']['response_truncated'])
+        self.assertFalse(result['noDoc']['has_doc'])
+        self.assertNotIn('response_truncated', result['noDoc'])
         self.assertTrue(result['blocked'])
         self.assertEqual(result['refused']['uia_error'], 'bad tree')
         failure = result['failed']
@@ -580,6 +583,10 @@ $tokens[$p] = 'filetime:0000000000000001'
             regular.assert_any_call(wpf / name)
         regular.assert_any_call(compiler)
         code = 'class Program { static void Main() {} }'
+        code_cs = self.tmp / 'program.cs'
+        code_cs.write_text(code, encoding='utf-8', newline='\n')
+        bad_cs = self.tmp / 'bad.cs'
+        bad_cs.write_text('invalid syntax', encoding='utf-8', newline='\n')
         run = subprocess.run
         cache = self.tmp / '@cache'
 
@@ -596,7 +603,7 @@ $tokens[$p] = 'filetime:0000000000000001'
             return run(argv, **kwargs)
 
         with chdir(self.tmp), mock.patch.object(win, 'ensure_private_dir_acl', return_value={'ok': True}), mock.patch.object(subprocess, 'run', compile_cs):
-            exe, exe_sha = win.ensure_compiled_helper(Path('@cache'), helper_cs=code, find_csc=win._find_csc)
+            exe, exe_sha = win.ensure_compiled_helper(Path('@cache'), helper_cs_files=(code_cs,), find_csc=win._find_csc)
         self.assertEqual(exe.parent, cache)
         self.assertEqual(exe_sha, hashlib.sha256(exe.read_bytes()).hexdigest())
         self.assertTrue((cache / 'helper_compile.lock').is_file())
@@ -611,8 +618,8 @@ $tokens[$p] = 'filetime:0000000000000001'
             return run(argv, **kwargs)
 
         def _run_invalid_compile():
-            with self.assertRaises(win._UiaCompileFailedError):
-                win.ensure_compiled_helper(cache, helper_cs='invalid syntax', find_csc=win._find_csc)
+            with self.assertRaises(RuntimeError):
+                win.ensure_compiled_helper(cache, helper_cs_files=(bad_cs,), find_csc=win._find_csc)
 
         with (
             mock.patch.object(win, 'ensure_private_dir_acl', return_value={'ok': True}),
@@ -628,9 +635,11 @@ $tokens[$p] = 'filetime:0000000000000001'
         self.assertEqual(helper_calls[0]['stdin'], subprocess.DEVNULL)
 
     def test_executable_in_use_is_not_unsafe(self):
+        app_cs = self.tmp / 'app_in_use.cs'
+        app_cs.write_text('class App {static void Main(){}}', encoding='utf-8', newline='\n')
         with (
             mock.patch.object(win, 'ensure_private_dir_acl', return_value={'ok': True}),
-            mock.patch.object(uia, '_HELPER_CS', 'class App {static void Main(){}}'),
+            mock.patch.object(uia, 'HELPER_CS_FILES', (app_cs,)),
             mock.patch.object(os, 'replace', side_effect=PermissionError('in use')) as replace,
         ):
             self.assertEqual(self.drv._run_helper()['error'], 'uia_compile_failed')
@@ -644,7 +653,7 @@ $tokens[$p] = 'filetime:0000000000000001'
         large_utf8 = ('测试🚀 "quoted" 行1\r\nline2\u200b\ufeff\n') * 1800
         self.assertGreater(len(large_utf8.encode('utf-8')), 50_000)
 
-        # Malformed CLI flags, unknown commands, and leading/trailing/invalid --timeout-ms flags
+        # Malformed CLI flags, unknown commands, and trailing/invalid --timeout-ms flags
         flag_cases = [
             (('unknown_cmd', '999999'), 'unknown_command'),
             (('primary_cloak', 'end'), 'invalid_cloak_args'),
@@ -654,10 +663,10 @@ $tokens[$p] = 'filetime:0000000000000001'
             (('primary_cloak', 'end', '0', '0', '--unknown-flag', '999999'), 'no_window'),
             (('primary_cloak', 'watchdog'), 'invalid_cloak_args'),
             (('primary_cloak', 'watchdog', '0', str(self.state / 'cloak.json'), '5', 'tok'), 'invalid_cloak_args'),
-            (('--timeout-ms=5000', 'stop_gen', '--conversation=abc123', '999999'), 'no_main_doc'),
+            (('stop_gen', '--conversation=abc123', '999999', '--timeout-ms=5000'), 'no_main_doc'),
             (('stop_gen', '--conversation=abc123', '999999', '--timeout-ms=-5'), 'no_main_doc'),
             (('stop_gen', '--conversation=abc123', '999999', '--timeout-ms=notnum'), 'no_main_doc'),
-            (('--timeout-ms=5000',), 'missing_command'),
+            (('--timeout-ms=5000',), 'unknown_command'),
         ]
 
         def run_flag_case(args):
@@ -1110,7 +1119,7 @@ function Invoke-Helper($name, [object[]]$values) {
     $type.GetMethod($name, $flags).Invoke($null, $values)
 }
 $out = @{}
-$out.no_doc = (Invoke-Helper InspectDoc @($null, $false, [IntPtr]::Zero))['has_folder_selection']
+$out.no_doc = (Invoke-Helper InspectDoc @($null, [IntPtr]::Zero))['has_folder_selection']
 $out.redacted_https = Invoke-Helper RedactUrl @('https://user:pass@gemini.google.com/u/0/app/abc?secret=1#frag')
 $out.redacted_data = Invoke-Helper RedactUrl @('data:text/html,secret')
 $out.redacted_bad_host = Invoke-Helper RedactUrl @('https://user:pass@bad host/p')
@@ -1165,7 +1174,7 @@ $type = $__type.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPubli
 $docs = [Activator]::CreateInstance([Collections.Generic.List`1].MakeGenericType($type))
 function Add-Doc($name, $handle, $score, $offscreen, $bounds) {
     $doc = [Activator]::CreateInstance($type)
-    $doc.Name = $name
+    $doc.Url = $name
     $doc.Hwnd = [IntPtr][long]$handle
     $doc.Score = $score
     $doc.Offscreen = $offscreen
@@ -1173,7 +1182,7 @@ function Add-Doc($name, $handle, $score, $offscreen, $bounds) {
     $docs.Add($doc)
 }
 function Get-SelectedDoc {
-    $__type.GetMethod('SelectMainDoc', $flags).Invoke($null, (, $docs)).Name
+    $__type.GetMethod('SelectMainDoc', $flags).Invoke($null, (, $docs)).Url
 }
 $names = @(
     Add-Doc 'helper' $env:VISIBLE_HWND 60 $false $true
@@ -1208,7 +1217,7 @@ ConvertTo-Json -InputObject $names -Compress
             after = query()
         self.assertTrue(diag['ok'], diag)
         self.assertFalse(diag['has_doc'])
-        self.assertEqual(diag['hwnd'], before['hwnd'])
+        self.assertNotIn('hwnd', diag)
         self.assertTrue(diag['window_visible'])
         self.assertFalse(diag['iconic'])
         self.assertIsInstance(diag['doc_candidates'], list)
@@ -1627,22 +1636,17 @@ try {
     $scope2.Dispose()
 }
 
-# 3. CollectTextFallback walks real TreeWalker and observes button click side-effect on TextBlock
+# 3. Observe button click side-effect on TextBlock via UIA
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $collected = ''
-$collectOk = $false
-$collectErr = ''
 do {
-    $sb = [Text.StringBuilder]::new()
-    $ctArgs = [object[]]@($root, $sb, [int]0, [int]12, [int]4096, $false, $null)
-    $collectOk = Invoke-H CollectTextFallback $ctArgs
-    $collectErr = [string]$ctArgs[6]
-    $collected = $sb.ToString()
+    $txtEl = $root.FindFirst([System.Windows.Automation.TreeScope]::Subtree,
+        [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'resp-label'))
+    $collected = if ($txtEl -ne $null) { [string]$txtEl.Current.Name } else { '' }
     if ($collected.Contains('[clicked]')) { break }
     [Threading.Thread]::Sleep(25)
 } while ($sw.ElapsedMilliseconds -lt 1500)
-$out.collect_ok = $collectOk
-$out.collect_err = $collectErr
 $out.collected_text = $collected
 ConvertTo-Json -InputObject $out -Compress
 """
@@ -1650,7 +1654,7 @@ ConvertTo-Json -InputObject $out -Compress
     def test_compiled_real_wpf_uia_cache_walk_value_and_invoke(self):
         # A6-07: Exercise real compiled GeminiDockUiaHelper UIA primitives (MakeWalkDocCache, WalkForDocs,
         # MakeCtrlCache, MakeButtonCache, CachedValue, TryReadValue, TryReadText, ValuePattern, InvokeEl,
-        # IsButtonToggledOn, ActivateUiMode, CollectTextFallback, ScoreInputEdit) cross-process against
+        # IsButtonToggledOn, ActivateUiMode, ScoreInputEdit) cross-process against
         # a real off-screen local WPF UIA tree (native UIA providers, zero focus steal).
         r = self._run_wpf_probe(self._WPF_CONTROLS_PS, self._WPF_CACHE_PS)
         self.assertGreaterEqual(r['walk_seen'], 4)
@@ -1668,56 +1672,42 @@ ConvertTo-Json -InputObject $out -Compress
         self.assertIs(r['toggled_before'], True)
         self.assertIs(r['toggled_after'], False)
         self.assertGreaterEqual(r['btn_count'], 1)
-        self.assertIs(r['collect_ok'], True)
-        self.assertEqual(r['collect_err'], '')
         self.assertIn('Hello from local UIA [clicked]', r['collected_text'])
 
-    def test_compiled_response_fallback_uses_cached_text_and_shared_node_budget(self):
+    def test_compiled_inspect_counts_response_groups_for_bare_and_followup_routes(self):
         content = r"""
-$group = [Windows.Controls.GroupBox]::new()
-[Windows.Automation.AutomationProperties]::SetAutomationId($group, 'model-response-message-content-1')
-$group.Content = [Windows.Controls.StackPanel]::new()
-$null = $panel.Children.Add($group)
-foreach ($letter in @('a', 'b')) {
-    $part = [Windows.Controls.GroupBox]::new()
-    $part.Content = [Windows.Controls.StackPanel]::new()
-    $null = $group.Content.Children.Add($part)
-    for ($i = 0; $i -lt 2100; $i++) {
-        $text = [Windows.Controls.TextBlock]::new()
-        $text.Text = $letter
-        $null = $part.Content.Children.Add($text)
-    }
+$user = [Windows.Controls.GroupBox]::new()
+[Windows.Automation.AutomationProperties]::SetAutomationId($user, 'user-query-content-0')
+$null = $panel.Children.Add($user)
+foreach ($idx in @(1, 2)) {
+    $group = [Windows.Controls.GroupBox]::new()
+    [Windows.Automation.AutomationProperties]::SetAutomationId($group, "model-response-message-content-$idx")
+    $null = $panel.Children.Add($group)
 }
 """
         probe = r"""
 $root = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
-$read = [object[]]@($root, 0, $null, $false, $null)
-$out.ok = Invoke-H ReadResponses $read
-$out.count = $read[1]
-$out.reply = $read[2]
-$out.truncated = $read[3]
-$out.err = $read[4]
-# Current properties are unavailable on this element. Only Cached can supply the text.
-$scope = (Invoke-H MakeButtonCache @($true)).Activate()
-try {
-    $first = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
-        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
-            [Windows.Automation.ControlType]::Text))
-    $sb = [Text.StringBuilder]::new()
-    $out.cached = Invoke-H CollectTextFallback @($first, $sb, 0, 12, 4096, $false, $null)
-    $out.text = $sb.ToString()
-} finally { $scope.Dispose() }
+$cand = [Activator]::CreateInstance($t.GetNestedType('DocCandidate', [Reflection.BindingFlags]'NonPublic'))
+$cand.Doc = $root
+$cand.Hwnd = $hwnd
+$cand.Score = 100
+$cand.Url = 'https://gemini.google.com/app'
+$bare = Invoke-H InspectDoc @($cand, $hwnd)
+$cand.Url = 'https://gemini.google.com/app/abc123'
+$follow = Invoke-H InspectDoc @($cand, $hwnd)
+$out.bare_count = $bare['resp_count']
+$out.follow_count = $follow['resp_count']
+$out.bare_has_reply = $bare.ContainsKey('last_reply')
+$out.follow_has_reply = $follow.ContainsKey('last_reply')
+$out.direct_count = Invoke-H CountResponseGroups @($root)
 ConvertTo-Json -InputObject $out -Compress
 """
         r = self._run_wpf_probe(content, probe)
-        self.assertTrue(r['ok'], r['err'])
-        self.assertEqual(r['count'], 1)
-        self.assertTrue(r['truncated'])
-        self.assertEqual(r['reply'].count('a'), 2100)
-        self.assertGreater(r['reply'].count('b'), 1900)
-        self.assertLessEqual(len(r['reply']), 4096)
-        self.assertTrue(r['cached'])
-        self.assertEqual(r['text'], 'a')
+        self.assertEqual(r['direct_count'], 2)
+        self.assertEqual(r['bare_count'], 2)
+        self.assertEqual(r['follow_count'], 2)
+        self.assertFalse(r['bare_has_reply'])
+        self.assertFalse(r['follow_has_reply'])
 
     def test_compiled_navigation_when_invoke_throws_after_dispatch(self):
         content = r"""
@@ -1836,17 +1826,16 @@ $cand.Url = 'https://gemini.google.com/app/abc123'
 foreach ($id in @('pair', 'edge', 'marker', 'deny-marker', 'unpaired')) {
     $cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $id))
-    $inspect = Invoke-H InspectDoc @($cand, $false, $hwnd)
+    $inspect = Invoke-H InspectDoc @($cand, $hwnd)
     $diag = Invoke-H CmdDiagnoseUia @($cand, $null, $hwnd)
-    $out[$id] = @($inspect['needs_approval'], $diag['needs_approval'],
-        $inspect['approval_buttons'], $inspect['controls_summary']['approval_buttons'])
+    $out[$id] = @($inspect['needs_approval'], $diag['needs_approval'], $inspect['approval_buttons'])
 }
 ConvertTo-Json -InputObject $out -Depth 4 -Compress
 """
         result = self._run_wpf_probe(content, probe)
         for card in ('pair', 'edge', 'marker', 'deny-marker'):
-            self.assertEqual(result[card], [True, True, ['允许'], ['允许']], card)
-        self.assertEqual(result['unpaired'], [False, False, [], []])
+            self.assertEqual(result[card], [True, True, ['允许']], card)
+        self.assertEqual(result['unpaired'], [False, False, []])
 
     _WPF_DRAFT_PEERS_PS = r"""
 Add-Type -AssemblyName UIAutomationProvider, UIAutomationTypes
@@ -1994,7 +1983,7 @@ $cand.Score = 100
 foreach ($id in @('after', 'open', 'disabled', 'missing', 'stuck', 'other', 'pair', 'approval', 'blank', 'prose')) {
     $cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, $id))
-    $inspect = Invoke-H InspectDoc @($cand, $false, [IntPtr]::Zero)
+    $inspect = Invoke-H InspectDoc @($cand, [IntPtr]::Zero)
     $diag = Invoke-H CmdDiagnoseUia @($cand, $null, [IntPtr]::Zero)
     $stop = Invoke-H CmdStopGen @($cand, 'abc123')
     $out[$id] = @{ stop = $stop; clicked = $cand.Doc.Current.HelpText; buttons = $diag.modal_buttons
@@ -2039,17 +2028,27 @@ $cand.Doc = $root.FindFirst([Windows.Automation.TreeScope]::Descendants,
     [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
         [Windows.Automation.ControlType]::Group))
 $cand.Score = 100
+$btnCond = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [Windows.Automation.ControlType]::Button)
 $out.open = Invoke-H CmdOpenConv @($cand, 'missing01')
+$out.after_open = [string]$cand.Doc.FindFirst([Windows.Automation.TreeScope]::Descendants, $btnCond).Current.Name
 $out.close = Invoke-H CmdCollapseSidebar @($cand)
 Start-Sleep -Milliseconds 150
+$out.after_close = [string]$cand.Doc.FindFirst([Windows.Automation.TreeScope]::Descendants, $btnCond).Current.Name
 $out.again = Invoke-H CmdCollapseSidebar @($cand)
+Start-Sleep -Milliseconds 150
+$out.after_again = [string]$cand.Doc.FindFirst([Windows.Automation.TreeScope]::Descendants, $btnCond).Current.Name
 ConvertTo-Json -InputObject $out -Compress
 """
         r = self._run_wpf_probe(content, probe)
         self.assertEqual(r['open']['error'], 'conversation_not_found', r)
         self.assertTrue(r['open']['sidebar_expanded'])
-        self.assertTrue(r['close']['collapsed'])
-        self.assertFalse(r['again']['collapsed'])
+        self.assertEqual(r['after_open'], 'Close sidebar')
+        self.assertTrue(r['close']['ok'])
+        self.assertNotIn('collapsed', r['close'])
+        self.assertEqual(r['after_close'], 'Open sidebar')
+        self.assertTrue(r['again']['ok'])
+        self.assertEqual(r['after_again'], 'Open sidebar')
 
     def test_compiled_send_preserves_concurrent_text_and_guarded_cleanup(self):
         content = self._WPF_DRAFT_PEERS_PS + r"""
@@ -2194,7 +2193,7 @@ foreach ($tag in @('button', 'link', 'account', 'signin', 'external', 'login')) 
     elseif ($tag -eq 'external') { $cand.Url = 'https://example.test/usage' }
     elseif ($tag -eq 'login') { $cand.Doc = $root }
     else { $cand.Doc = Get-Group $tag }
-    $inspect = Invoke-H InspectDoc @($cand, $false, $hwnd)
+    $inspect = Invoke-H InspectDoc @($cand, $hwnd)
     $diag = Invoke-H CmdDiagnoseUia @($cand, $null, $hwnd)
     $out[$tag] = @($inspect['logged_in'], $diag['logged_in'], $inspect['needs_login'], $diag['needs_login'])
 }
@@ -2202,8 +2201,8 @@ $cand.Doc = Get-Group 'send-button'
 $cand.Url = 'https://gemini.google.com/app/abc123'
 $out.send = Invoke-H CmdSend @($cand, ('test draft' * 40), 'abc123')
 $out.value = Invoke-H TryValue @((Invoke-H FindInputEdit @($cand.Doc)))
-$out.draft = (Invoke-H InspectDoc @($cand, $false, $hwnd))['input_has_draft']
-$out.uncleared = Invoke-H ClearUnsentPromptStatus @($cand.Doc, $null)
+$out.draft = (Invoke-H InspectDoc @($cand, $hwnd))['input_has_draft']
+$out.uncleared = Invoke-H ClearUnsentPrompt @($cand.Doc, $null, $null, $false)
 # With no usable old edit, only a fresh search after the soft timeout can clear this draft.
 $budget = $t.GetField('_cmdBudgetMs', $flags)
 $budget.SetValue($null, [long]1)
@@ -2212,10 +2211,10 @@ $expired = [Diagnostics.Stopwatch]::StartNew()
 Start-Sleep -Milliseconds 10
 $expired.Stop()
 $t.GetField('_cmdSw', $flags).SetValue($null, $expired)
-$out.cleared = Invoke-H ClearUnsentPrompt @($cand.Doc, $null)
+$out.cleared = Invoke-H ClearUnsentPrompt @($cand.Doc, $null, $null, $false)
 $out.budget = $budget.GetValue($null)
 $budget.SetValue($null, [long]0)
-$out.afterClear = (Invoke-H InspectDoc @($cand, $false, $hwnd))['input_has_draft']
+$out.afterClear = (Invoke-H InspectDoc @($cand, $hwnd))['input_has_draft']
 ConvertTo-Json -InputObject $out -Depth 4 -Compress
 """
         result = self._run_wpf_probe(content, probe)
@@ -2228,7 +2227,7 @@ ConvertTo-Json -InputObject $out -Depth 4 -Compress
         self.assertTrue(result['draft'], result)
         self.assertTrue(result['send']['invoked'])
         self.assertEqual(result['send']['error'], 'send_not_confirmed')
-        self.assertEqual(result['uncleared'], '未确认清空未发送草稿。')
+        self.assertIs(result['uncleared'], False)
         self.assertIs(result['cleared'], True)
         self.assertEqual(result['budget'], 1)
         self.assertIs(result['afterClear'], False)
@@ -2341,7 +2340,7 @@ $cand.Doc = $doc
 $cand.Hwnd = $hwnd
 $cand.Score = 100
 $cand.Url = 'https://gemini.google.com/app/abc123'
-$before = Invoke-H InspectDoc @($cand, $false, $hwnd)
+$before = Invoke-H InspectDoc @($cand, $hwnd)
 $out.blank = @($before['has_quill'], $before['input_has_draft'], $before['input_draft_len'])
 $out.before = $before['has_folder_selection']
 $chipArgs = [object[]]@($doc, $null, $null)
@@ -2378,11 +2377,11 @@ $out.closed_again = Invoke-H TryCollapseFolderChip @($doc, $chip, $root)
 $out.unmounted = Invoke-H CmdSetFolder @($cand, 'E:\Other')
 $out.after_miss = Wait-List $false
 $out.bind = Invoke-H CmdSetFolder @($cand, 'E:\Work\Repo\child')
-$out.after = (Invoke-H InspectDoc @($cand, $false, $hwnd))['has_folder_selection']
+$out.after = (Invoke-H InspectDoc @($cand, $hwnd))['has_folder_selection']
 $out.rebind = Invoke-H CmdSetFolder @($cand, 'E:\Work\Repo')
 $out.after_rebind = Wait-List $false
 $cand.Doc = $root
-$all = Invoke-H InspectDoc @($cand, $false, $hwnd)
+$all = Invoke-H InspectDoc @($cand, $hwnd)
 $out.approval = @($all['needs_approval'], $all['approval_buttons'].Count)
 $diag = Invoke-H CmdDiagnoseUia @($cand, $null, $hwnd)
 $out.chips = $diag['landmarks']['folder_chip']
@@ -2401,8 +2400,8 @@ ConvertTo-Json -InputObject $out -Depth 6 -Compress
             self.assertIs(r[key], True, (key, r))
         self.assertEqual(r['unmounted']['reason'], 'folder_not_mounted')
         self.assertTrue(r['bind']['bound'], r)
-        self.assertEqual(r['bind']['method'], 'SelectionItemPattern.Select')
-        self.assertEqual(r['bind']['option_name'], 'Repo E:\\Work\\Repo\\')
+        self.assertNotIn('method', r['bind'])
+        self.assertNotIn('option_name', r['bind'])
         self.assertTrue(r['rebind']['already_selected'], r)
         self.assertEqual(r['chips']['count'], 2)
         top = r['chips']['top_candidates'][0]
@@ -2522,27 +2521,27 @@ $out.quill_blank = @(
     [bool](Invoke-H IsQuillBlankClass @('ql-editor textarea new-input-ui')),
     [bool](Invoke-H IsQuillBlankClass @('ql-blank textarea'))
 )
+function Test-ApprovalChain([string[]]$classes, [string[]]$ids) {
+    $inApp = $false
+    for ($i = 0; $i -lt $classes.Length; $i++) {
+        $cArgs = [object[]]@($classes[$i], $ids[$i], $inApp)
+        $excluded = [bool](Invoke-H CheckApprovalAncestorExcluded $cArgs)
+        $inApp = [bool]$cArgs[2]
+        if ($excluded) { return $true }
+    }
+    return $false
+}
 $out.approval_chain = @(
     # Real Gemini action-card inside model-response-message-content must NOT be excluded
-    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
-        [string[]]@('mdc-button', 'primary-button', 'gem-banner-container', 'attachment-container action-card md-has-block-component', 'markdown markdown-main-panel', 'ng-star-inserted'),
-        [string[]]@('', '', '', '', 'model-response-message-contentr_abc', 'message-content-id-r_abc')
-    )),
+    (Test-ApprovalChain @(
+        'mdc-button', 'primary-button', 'gem-banner-container', 'attachment-container action-card md-has-block-component', 'markdown markdown-main-panel', 'ng-star-inserted'
+    ) @('', '', '', '', 'model-response-message-contentr_abc', 'message-content-id-r_abc')),
     # Stray button inside plain markdown prose without an approval container MUST be excluded
-    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
-        [string[]]@('mdc-button', 'markdown markdown-main-panel'),
-        [string[]]@('', 'model-response-message-contentr_abc')
-    )),
+    (Test-ApprovalChain @('mdc-button', 'markdown markdown-main-panel') @('', 'model-response-message-contentr_abc')),
     # Button inside user query MUST be excluded even if wrapped in action-card
-    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
-        [string[]]@('mdc-button', 'action-card', 'query-content'),
-        [string[]]@('', '', 'user-query-content-0')
-    )),
+    (Test-ApprovalChain @('mdc-button', 'action-card', 'query-content') @('', '', 'user-query-content-0')),
     # Button inside sidebar MUST be excluded even if wrapped in action-card
-    [bool](Invoke-H IsExcludedApprovalAncestorChain @(
-        [string[]]@('mdc-button', 'action-card', 'bard-sidenav'),
-        [string[]]@('', '', '')
-    ))
+    (Test-ApprovalChain @('mdc-button', 'action-card', 'bard-sidenav') @('', '', ''))
 )
 $out.folder_parse = @(
     foreach ($raw in @(
@@ -2940,7 +2939,9 @@ class TestDockIntegration(IsolatedBusTestCase):
             self.cloak.append(args[0])
             return dict(ok=True, cloaked=args[0] == 'begin', restored=args[0] == 'end', hwnd=123)
         if command == 'inspect':
-            return self.on_inspect() if self.on_inspect else self.doc()
+            if self.on_inspect:
+                return self.on_inspect()
+            return self.doc(busy=self.sent, response_action_count=1) if self.sent else self.doc()
         if command == 'new_chat':
             self.current = ''
             return self.doc()
@@ -2952,11 +2953,9 @@ class TestDockIntegration(IsolatedBusTestCase):
             self.current = self.current or 'newchat01'
             if self.on_send:
                 return self.on_send()
-            row, = self.database.list_dock_tasks(status='running')
+            row, = self.database.list_active_dock_tasks()
             Path(row['result_path']).write_bytes(b'file answer\nDONE\n')
             return self.doc()
-        if command == 'poll':
-            return self.doc(busy=self.sent, last_reply=self.reply, response_action_count=1)
         if command == 'stop_gen':
             self.stops.append((args[0], self.current))
             return dict(ok=True, stopped=True, conversation_id=self.current)
@@ -2998,8 +2997,9 @@ class TestDockIntegration(IsolatedBusTestCase):
         self.assertEqual(self.cloak, ['begin', 'end', 'begin', 'end'])
         self.assertFalse(self.service._dispatch_lock.locked())
         commands = [call.args[0] for call in self.helper.call_args_list]
-        self.assertLess(commands.index('send'), commands.index('poll'))
-        self.assertLess(commands.index('poll'), commands.index('stop_gen'))
+        send_idx = commands.index('send')
+        stop_idx = commands.index('stop_gen')
+        self.assertIn('inspect', commands[send_idx + 1:stop_idx])
 
     def test_approval_before_send_preserves_followup_identity(self):
         self.database.create_dock_session(dict(session_id='s', conversation_id='original1', cwd=str(self.project)))
@@ -3076,15 +3076,14 @@ with BusDB(Path(sys.argv[2])) as database:
         polls = []
 
         def desktop_stale(command, *args, **kwargs):
-            if command == 'poll' and self.sent:
+            if command == 'inspect' and self.sent:
                 polls.append(self.current)
                 return self.doc(busy=len(polls) == 1, has_response_actions=True, response_action_count=1,
-                                resp_count=0, last_reply='old short chat bubble')
+                                resp_count=0)
             return original(command, *args, **kwargs)
 
         self.helper.side_effect = desktop_stale
-        # Under F-04, an empty UIA baseline_reply must NOT fall back to result_file reply_text:
-        # unchanged resp_count and response_action_count with a stale bubble must time out.
+        # Unchanged resp_count and response_action_count without result_file DONE must time out.
         self.service._UNMOUNTED_APPROVAL_CHECK_AFTER = 0
         self.service._UNMOUNTED_APPROVAL_RECHECK_INTERVAL = 0.05
         self.service._DISK_POLL_INTERVAL = 0.05
@@ -3102,13 +3101,13 @@ with BusDB(Path(sys.argv[2])) as database:
         created_follow: list[str] = []
 
         def desktop_writes_file(command, *args, **kwargs):
-            if command == 'poll' and self.sent and created_follow:
+            if command == 'inspect' and self.sent and created_follow:
                 polls.append(self.current)
                 row = self.database.get_dock_task(created_follow[0])
                 if row and row.get('result_path'):
                     Path(row['result_path']).write_text('fresh answer\nDONE\n', encoding='utf-8')
                 return self.doc(busy=False, has_response_actions=True, response_action_count=2,
-                                resp_count=1, last_reply='fresh answer')
+                                resp_count=1)
             return original(command, *args, **kwargs)
 
         self.helper.side_effect = desktop_writes_file
@@ -3118,7 +3117,7 @@ with BusDB(Path(sys.argv[2])) as database:
                 on_task_created=created_follow.append,
             )
         self.assertEqual(result['status'], 'completed', result)
-        self.assertEqual((result['reply_source'], result['reply_text']), ('result_file', 'fresh answer\nDONE'))
+        self.assertEqual(result['reply_text'], 'fresh answer\nDONE')
         self.assertFalse(self.stops)
 
     def test_inspection_errors_fail_closed_before_navigation_or_send(self):
@@ -3240,12 +3239,11 @@ class TestDockBoundaries(IsolatedBusTestCase):
         first = self.service.run_task('task', cwd=str(self.project), cancel_event=threading.Event())
         self.driver.on_fast_submit = None
         conv = first['conversation_id']
-        self.driver.last_replies[conv] = 'old'
         count = len(self.driver.conversations[conv])
-        # Without result.md + DONE, short timeout with chat text returns timed_out (never UIA completed).
+        # Without result.md + DONE, short timeout returns timed_out (never UIA completed).
         self.driver.next_inspect_conv[conv] = dict(
-            ok=True, busy=False, last_reply='new', resp_count=count, has_response_actions=True,
-            response_action_count=count, response_truncated=True,
+            ok=True, busy=False, resp_count=count, has_response_actions=True,
+            response_action_count=count,
         )
         single_poll = self.service.followup(first['session_id'], 'follow up', timeout=3, cancel_event=threading.Event())
         self.assertEqual(single_poll['status'], 'timed_out', single_poll)
@@ -3256,8 +3254,8 @@ class TestDockBoundaries(IsolatedBusTestCase):
         for actions, expected in [(False, 'timed_out'), (True, 'failed')]:
             count = len(self.driver.conversations[conv])
             self.driver.next_inspect_conv[conv] = dict(
-                ok=True, busy=False, last_reply='new', resp_count=count, has_response_actions=actions,
-                response_action_count=count if actions else 0, response_truncated=True,
+                ok=True, busy=False, resp_count=count, has_response_actions=actions,
+                response_action_count=count if actions else 0,
             )
             result = self.service.followup(first['session_id'], 'follow up', timeout=120, cancel_event=threading.Event())
             self.assertEqual(result['status'], expected, result)
@@ -3327,11 +3325,11 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
             mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
             mock.patch.object(self.drv, '_run_helper', side_effect=[
-                bare, sent_ok, no_doc, inspect_err, timeout_err, ready_new,
+                bare, sent_ok, no_doc, inspect_err, timeout_err, ready_new, bare,
             ]),
             mock.patch.object(uia, '_wait_or_cancel', return_value=False),
         ):
-            res = self.drv.fast_submit_task('hello', new_conversation=True, return_to_original=False)
+            res = self.drv.fast_submit_task('hello', new_conversation=True)
         self.assertTrue(res['ok'], res)
         self.assertEqual(res['conversation_id'], 'newconv99')
 
@@ -3340,17 +3338,17 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
             mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
             mock.patch.object(self.drv, '_run_helper', side_effect=[
-                bare, sent_ok, inspect_err, inspect_err, inspect_err, inspect_err,
+                bare, sent_ok, inspect_err, inspect_err, inspect_err, inspect_err, bare,
             ]),
             mock.patch.object(uia, '_wait_or_cancel', return_value=False),
         ):
-            failed = self.drv.fast_submit_task('hello', new_conversation=True, return_to_original=False)
+            failed = self.drv.fast_submit_task('hello', new_conversation=True)
         self.assertFalse(failed['ok'])
         self.assertTrue(failed['submitted'])
         self.assertEqual(failed['error'], 'uia_inspect_failed')
 
         # Follow-up post-send poll also recovers from transient no-doc.
-        target = self._doc('conv77', resp_count=1, last_reply='old')
+        target = self._doc('conv77', resp_count=1)
         with (
             mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
             mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
@@ -3359,8 +3357,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             ]),
             mock.patch.object(uia, '_wait_or_cancel', return_value=False),
         ):
-            follow = self.drv.fast_submit_task('follow', new_conversation=False, conversation_id='conv77',
-                                               return_to_original=False)
+            follow = self.drv.fast_submit_task('follow', new_conversation=False, conversation_id='conv77')
         self.assertTrue(follow['ok'], follow)
 
         # _new_chat readiness poll recovers from transient no-doc, uia_inspect_failed, and uia_timeout.
@@ -3421,7 +3418,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
     def test_ensure_running_refreshes_pids_fresh_inside_cloak_reuse_scope(self):
         # F-35: Inside _reuse_primary_pids, ensure_running must refresh PIDs with fresh=True.
-        not_ready = {'ok': False, 'has_doc': False, 'iconic': False}
+        not_ready = {'ok': True, 'has_doc': True, 'has_quill': False, 'logged_in': False, 'iconic': False, 'window_visible': True}
         ready = self._doc(logged_in=True, controls_summary={'has_new_chat': True})
 
         # Case 1: Process exits mid-wait -> fresh lookup sees empty PIDs -> immediate process_exited.
@@ -3432,7 +3429,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(uia, '_wait_or_cancel', return_value=False),
             self.drv._reuse_primary_pids(101, [101]),
         ):
-            res = self.drv.ensure_running(visible=True)
+            res = self.drv.ensure_running()
         self.assertEqual(res['error'], 'process_exited')
         self.assertIn('find_primary_pids', [c.args[0] for c in helper.call_args_list])
 
@@ -3444,7 +3441,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(uia, '_wait_or_cancel', return_value=False),
             self.drv._reuse_primary_pids(101, [101]),
         ):
-            res = self.drv.ensure_running(visible=True)
+            res = self.drv.ensure_running()
             self.assertTrue(res['ok'], res)
             self.assertEqual(res['pid'], 202)
             self.assertEqual(self.drv._find_primary_pids(), (202, [202]))
@@ -3470,8 +3467,6 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
                 win.verify_helper_integrity_locked(exe, sha, retry_timeout=0.0, raise_on_busy=True)
             self.drv._helper_exe = exe
             self.drv._helper_sha256 = digest
-            with mock.patch.object(uia, '_HELPER_CS', 'x'):
-                pass
             # Simulate cached exe matching current helper sources digest while exclusive lock is held.
             cur_digest = uia._current_helper_digest()
             cur_exe = self.state / f'dock_uia_helper_{cur_digest}.exe'
@@ -4108,7 +4103,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         # Disjoint cache dirs own separate helper_compile.lock files; run all 3 real csc.exe compiles in parallel.
         with (
             mock.patch.object(win, 'ensure_private_dir_acl', return_value={'ok': True}),
-            mock.patch.object(win, '_COMPILE_LOCK', nullcontext()),
+            mock.patch.object(win, '_COMPILE_LOCK', threading.Lock()),
             mock.patch.object(subprocess, 'run', side_effect=spy_run),
             ThreadPoolExecutor(max_workers=3) as pool,
         ):
@@ -4777,6 +4772,8 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
         t = threading.Thread(target=hold_lock, daemon=True)
         t.start()
+        stub_cs = self.tmp / 'lock_timeout_stub.cs'
+        stub_cs.write_text('class P { static void Main() {} }', encoding='utf-8', newline='\n')
         try:
             self.assertTrue(entered.wait(2.0))
             started = time.monotonic()
@@ -4785,7 +4782,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
                 self.assertRaises(cfg.BusBusy),
             ):
                 win.ensure_compiled_helper(
-                    self.state, helper_cs='class P { static void Main() {} }',
+                    self.state, helper_cs_files=(stub_cs,),
                     find_csc=win._find_csc, lock_timeout=0.05,
                 )
             self.assertLess(time.monotonic() - started, 2.0)
@@ -4821,6 +4818,8 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         fake_wpf = self.tmp / 'wpf'
         fake_wpf.mkdir()
         fake_csc.write_bytes(b'MZ')
+        new_cs = self.tmp / 'new_helper.cs'
+        new_cs.write_text('class NewHelper { static void Main() {} }', encoding='utf-8', newline='\n')
         with (
             mock.patch.object(win, 'ensure_private_dir_acl', return_value={'ok': True}),
             mock.patch.object(win, 'check_file_acl_private', return_value={'ok': True, 'warnings': []}),
@@ -4828,7 +4827,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(subprocess, 'run', side_effect=fake_csc_run),
         ):
             new_exe, _sha = win.ensure_compiled_helper(
-                cache, helper_cs='class NewHelper { static void Main() {} }',
+                cache, helper_cs_files=(new_cs,),
                 find_csc=lambda: (fake_csc, fake_wpf),
             )
         self.assertTrue(new_exe.is_file())
@@ -4987,7 +4986,9 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
 
     def test_r4_02_acl_tightened_forces_recompile_and_file_acl_blocks_preplanted_cache(self):
         stub = 'class Audit4R402 { static void Main() {} }\n'
-        digest = hashlib.sha256(stub.encode('utf-8')).hexdigest()[:12]
+        stub_cs = self.tmp / 'audit4_r402.cs'
+        stub_cs.write_text(stub, encoding='utf-8', newline='\n')
+        digest = win.helper_sources_digest([(stub_cs.name, stub)])
         cache_dir = self.state / 'r402_tight'
         cache_dir.mkdir()
         exe_path = cache_dir / f'dock_uia_helper_{digest}.exe'
@@ -5008,7 +5009,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(subprocess, 'run', side_effect=fake_csc) as run_csc,
         ):
             built_exe, built_sha = win.ensure_compiled_helper(
-                cache_dir, helper_cs=stub, find_csc=lambda: (Path('csc.exe'), Path('wpf')),
+                cache_dir, helper_cs_files=(stub_cs,), find_csc=lambda: (Path('csc.exe'), Path('wpf')),
             )
         run_csc.assert_called_once()
         self.assertEqual(built_exe, exe_path)
@@ -5023,7 +5024,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         ):
             with self.assertRaises(win._UiaHelperUnsafeError):
                 win.ensure_compiled_helper(
-                    cache_dir, helper_cs=stub, find_csc=lambda: (Path('csc.exe'), Path('wpf')),
+                    cache_dir, helper_cs_files=(stub_cs,), find_csc=lambda: (Path('csc.exe'), Path('wpf')),
                 )
 
         # 3. If os.replace fails after tightened=True -> raises _UiaHelperUnsafeError (no fallback cache reuse).
@@ -5035,7 +5036,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         ):
             with self.assertRaises(win._UiaHelperUnsafeError):
                 win.ensure_compiled_helper(
-                    cache_dir, helper_cs=stub, find_csc=lambda: (Path('csc.exe'), Path('wpf')),
+                    cache_dir, helper_cs_files=(stub_cs,), find_csc=lambda: (Path('csc.exe'), Path('wpf')),
                 )
 
         # 4. File-level ACL check blocks pre-planted binary even when directory tightened=False.
@@ -5169,7 +5170,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(self.drv, '_find_primary_pids', return_value=(42, [42])),
             mock.patch.object(self.drv, '_run_helper', return_value=login_state),
         ):
-            er = self.drv.ensure_running(visible=False)
+            er = self.drv.ensure_running()
         self.assertTrue(er['ok'] and er['needs_login'])
         self.assertEqual(er['url'], 'https://accounts.google.com/v3/signin')
 
@@ -5180,7 +5181,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
             mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})),
             mock.patch.object(self.drv, '_run_helper', side_effect=[
                 dirty_doc, dirty_doc, dirty_doc, dict(dirty_doc, busy=True),
-                dirty_doc, dict(dirty_doc, resp_count=1, last_reply='done'),
+                dirty_doc, dict(dirty_doc, resp_count=1),
                 dirty_doc, dict(dirty_doc, stopped=True),
             ]),
         ):
@@ -5242,7 +5243,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
                 mock.patch.object(self.drv, 'temporary_primary_cloak', return_value=nullcontext({'ok': True})) as cloak,
                 mock.patch.object(self.drv, '_run_helper', side_effect=[minimized, ready]),
             ):
-                res = self.drv.ensure_running(visible=False)
+                res = self.drv.ensure_running()
         finally:
             self.drv._primary_cloak_depth = 0
             self.drv._cloak_owner_tid = None
@@ -5451,7 +5452,7 @@ class TestUiaBridgeAndWin32Regressions(IsolatedBusTestCase):
         self.assertTrue(sub['modal_blocked'])
         self.assertEqual(sub['modal_buttons'], ['OK'])
         self.assertEqual(sub['conversation_id'], 'new123')
-        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'send', 'poll', 'new_chat'])
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['inspect', 'send', 'inspect', 'new_chat'])
 
     def test_f25_new_chat_propagates_sidebar_expanded_and_collapses_sidebar(self):
         stale = self._doc('old01', sidebar_expanded=True)

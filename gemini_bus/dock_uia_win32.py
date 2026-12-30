@@ -25,10 +25,6 @@ class _UiaDotnetMissingError(RuntimeError):
     pass
 
 
-class _UiaCompileFailedError(RuntimeError):
-    pass
-
-
 class _UiaHelperUnsafeError(PermissionError):
     pass
 
@@ -171,13 +167,17 @@ def verify_helper_integrity_locked(
         return False, ''
 
 
+def _format_acl_warnings(acl_res) -> str:
+    warnings = acl_res.get('warnings') if isinstance(acl_res, dict) else None
+    detail = '; '.join(map(str, warnings)) if isinstance(warnings, list) else str(warnings or '')
+    return detail or 'ACL not verified'
+
+
 def _enforce_private_dir_acl(target_dir: Path) -> bool:
     acl_res = ensure_private_dir_acl(target_dir)
     if not isinstance(acl_res, dict) or acl_res.get('ok') is not True:
-        warnings = acl_res.get('warnings') if isinstance(acl_res, dict) else None
-        detail = '; '.join(map(str, warnings)) if isinstance(warnings, list) else str(warnings or '')
         raise _UiaHelperUnsafeError(
-            f'Refusing to execute helper from directory with unsafe ACL ({target_dir}): {detail or "ACL not verified"}'
+            f'Refusing to execute helper from directory with unsafe ACL ({target_dir}): {_format_acl_warnings(acl_res)}'
         )
     return bool(acl_res.get('tightened'))
 
@@ -248,22 +248,15 @@ _MINI_TITLE_RE = re.compile(r'^(?:Google\s+)?Gemini\s+Mini(?:bar|window)?\b|^Min
 
 @contextmanager
 def _acquire_compile_locks(lock, lock_path: Path, lock_deadline: float):
-    acquire = getattr(lock, 'acquire', None)
-    if callable(acquire):
-        if not acquire(timeout=max(0.0, lock_deadline - time.monotonic())):
-            raise BusBusy(str(lock_path))
-        try:
-            with single_instance_lock(
-                lock_path, exclusive=True, retry_timeout=max(0.0, lock_deadline - time.monotonic()),
-            ):
-                yield
-        finally:
-            lock.release()
-    else:
-        with lock, single_instance_lock(
+    if not lock.acquire(timeout=max(0.0, lock_deadline - time.monotonic())):
+        raise BusBusy(str(lock_path))
+    try:
+        with single_instance_lock(
             lock_path, exclusive=True, retry_timeout=max(0.0, lock_deadline - time.monotonic()),
         ):
             yield
+    finally:
+        lock.release()
 
 
 def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path], timeout: float = 30.0) -> str:
@@ -299,13 +292,13 @@ def _compile_helper(csc: Path, wpf: Path, exe_tmp: Path, cs_tmps: list[Path], ti
     except subprocess.TimeoutExpired as exc:
         if timeout < 30.0:
             raise BusBusy(str(exe_tmp.parent / 'helper_compile.lock')) from exc
-        raise _UiaCompileFailedError(f'Timed out compiling UIA helper: {exc}') from exc
+        raise RuntimeError(f'Timed out compiling UIA helper: {exc}') from exc
     exe_stat = _assert_not_reparse_regular(exe_tmp)
     if res.returncode != 0 or exe_stat is None or not exe_stat.st_size:
         detail = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()
         if not detail:
             detail = f'csc.exe exited with code {res.returncode} without a usable executable.'
-        raise _UiaCompileFailedError(f'Failed to compile UIA helper: {detail}')
+        raise RuntimeError(f'Failed to compile UIA helper: {detail}')
     return _sha256_regular_file(exe_tmp)
 
 
@@ -327,24 +320,14 @@ def _prune_helper_cache(target_dir: Path, exe_path: Path, sha_path: Path) -> Non
 def ensure_compiled_helper(
     cache_dir: Path,
     *,
-    helper_cs: str | None = None,
-    helper_cs_files: Sequence[Path] | None = None,
+    helper_cs_files: Sequence[Path],
     find_csc: Callable[[], tuple[Path | None, Path | None]],
-    expected_sha: str = '',
     lock_timeout: float = 30.0,
 ) -> tuple[Path, str]:
     """Compile and cache the tiny .NET Framework UIAutomation helper EXE once per source hash."""
     lock_deadline = time.monotonic() + max(0.0, float(lock_timeout))
-    if helper_cs_files is not None:
-        sources = load_helper_sources(helper_cs_files)
-        digest = helper_sources_digest(sources)
-        multi = True
-    elif helper_cs is not None:
-        sources = [('dock_uia_helper.cs', helper_cs)]
-        digest = hashlib.sha256(helper_cs.encode('utf-8')).hexdigest()[:12]
-        multi = False
-    else:
-        raise ValueError('Either helper_cs or helper_cs_files must be provided.')
+    sources = load_helper_sources(helper_cs_files)
+    digest = helper_sources_digest(sources)
     target_dir = ensure_real_dir(Path(os.path.abspath(os.fspath(cache_dir))))
     # ACL repair takes helper_compile.lock itself. Finish it before taking either compile lock.
     tightened = _enforce_private_dir_acl(target_dir)
@@ -353,7 +336,7 @@ def ensure_compiled_helper(
     lock_path = target_dir / 'helper_compile.lock'
     if not tightened and all(map(os.path.lexists, (exe_path, sha_path))):
         ok, actual = verify_helper_integrity_locked(
-            exe_path, sha_path, expected_sha=expected_sha,
+            exe_path, sha_path,
             retry_timeout=max(0.0, lock_deadline - time.monotonic()), raise_on_busy=True,
         )
         if ok:
@@ -369,17 +352,14 @@ def ensure_compiled_helper(
                     f'Refusing to reuse pre-existing UIA helper cache after ACL tightening: {exe_path}'
                 )
         else:
-            ok, actual = _verify_helper_integrity(exe_path, sha_path, expected_sha=expected_sha)
+            ok, actual = _verify_helper_integrity(exe_path, sha_path)
             if ok:
                 return exe_path, actual
         nonce = f'{os.getpid()}_{secrets.token_hex(4)}'
-        if multi:
-            cs_tmps = [
-                target_dir / f'.tmp_dock_uia_{digest}_{nonce}_{idx}_{name}'
-                for idx, (name, _) in enumerate(sources)
-            ]
-        else:
-            cs_tmps = [target_dir / f'.tmp_dock_uia_{digest}_{nonce}.cs']
+        cs_tmps = [
+            target_dir / f'.tmp_dock_uia_{digest}_{nonce}_{idx}_{name}'
+            for idx, (name, _) in enumerate(sources)
+        ]
         exe_tmp = target_dir / f'.tmp_dock_uia_{digest}_{nonce}.exe'
         keep_tmps = {*cs_tmps, exe_tmp}
         for stale in target_dir.glob('.tmp_dock_uia_*'):
@@ -408,18 +388,17 @@ def ensure_compiled_helper(
                         f'Failed to replace UIA helper after ACL tightening ({exe_path}): {exc}'
                     ) from exc
                 # A watchdog may still have a valid build of this source mapped.
-                ok, actual = _verify_helper_integrity(exe_path, sha_path, expected_sha=expected_sha)
+                ok, actual = _verify_helper_integrity(exe_path, sha_path)
                 if ok:
                     return exe_path, actual
                 raise
             else:
                 atomic_write(sha_path, compiled_sha + '\n')
-                expected_sha = compiled_sha
-            ok, actual = _verify_helper_integrity(exe_path, sha_path, expected_sha=expected_sha)
+            ok, actual = _verify_helper_integrity(exe_path, sha_path, expected_sha=compiled_sha)
             if not ok:
                 if not (_helper_file_acl_ok(exe_path) and _helper_file_acl_ok(sha_path)):
                     raise _UiaHelperUnsafeError(f'Compiled UIA helper failed file ACL verification: {exe_path}')
-                raise _UiaCompileFailedError(f'Compiled UIA helper failed SHA-256 verification: {exe_path}')
+                raise RuntimeError(f'Compiled UIA helper failed SHA-256 verification: {exe_path}')
             _prune_helper_cache(target_dir, exe_path, sha_path)
             return exe_path, actual
         finally:

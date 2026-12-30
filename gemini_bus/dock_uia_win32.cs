@@ -105,12 +105,8 @@ partial class GeminiDockUiaHelper {
     static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll", SetLastError = true)]
     static extern bool IsWindow(IntPtr hWnd);
-    [DllImport("user32.dll", EntryPoint = "GetWindowLong", SetLastError = true)]
-    static extern int GetWindowLong32(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr", SetLastError = true)]
     static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
-    [DllImport("user32.dll", EntryPoint = "SetWindowLong", SetLastError = true)]
-    static extern int SetWindowLong32(IntPtr hWnd, int nIndex, int dwNewLong);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr", SetLastError = true)]
     static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
     [DllImport("user32.dll", SetLastError = true)]
@@ -119,6 +115,10 @@ partial class GeminiDockUiaHelper {
     static extern bool GetLayeredWindowAttributes(IntPtr hWnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
     [DllImport("dwmapi.dll")]
     static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out int value, int size);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
     [DllImport("user32.dll")]
     static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
     [DllImport("shcore.dll")]
@@ -460,7 +460,7 @@ partial class GeminiDockUiaHelper {
         uint lp = 1u | (scan << 16);
         if ((vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E) lp |= 0x01000000u;
         if (keyUp) lp |= 0xC0000000u;
-        return IntPtr.Size == 8 ? new IntPtr((long)lp) : new IntPtr(unchecked((int)lp));
+        return new IntPtr((long)lp);
     }
 
     static bool HasSingleInsertedSpace(string before, string after) {
@@ -515,9 +515,7 @@ partial class GeminiDockUiaHelper {
             return false;
         }
         SetLastError(0);
-        long val = IntPtr.Size == 8
-            ? GetWindowLongPtr64(hWnd, GWL_EXSTYLE).ToInt64()
-            : (long)(uint)GetWindowLong32(hWnd, GWL_EXSTYLE);
+        long val = GetWindowLongPtr64(hWnd, GWL_EXSTYLE).ToInt64();
         int err = Marshal.GetLastWin32Error();
         if (val == 0 && err != 0) {
             winError = err;
@@ -534,9 +532,7 @@ partial class GeminiDockUiaHelper {
             return false;
         }
         SetLastError(0);
-        IntPtr prev = IntPtr.Size == 8
-            ? SetWindowLongPtr64(hWnd, GWL_EXSTYLE, new IntPtr(exStyle))
-            : new IntPtr(SetWindowLong32(hWnd, GWL_EXSTYLE, unchecked((int)exStyle)));
+        IntPtr prev = SetWindowLongPtr64(hWnd, GWL_EXSTYLE, new IntPtr(exStyle));
         int err = Marshal.GetLastWin32Error();
         if (prev == IntPtr.Zero && err != 0) {
             winError = err;
@@ -617,6 +613,14 @@ partial class GeminiDockUiaHelper {
         return IsPrimaryWindowCurrentlyCloaked(exStyle, GetWindowAlpha(hWnd));
     }
 
+    static int ScorePrimaryMainWindowMeta(string title, int w, int h, long exStyle) {
+        string trimmed = (title ?? "").Trim();
+        return ((w >= 800 && h >= 600) ? 8 : 0)
+            + (string.Equals(trimmed, "Gemini", StringComparison.OrdinalIgnoreCase) ? 4
+                : (trimmed.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0 ? 2 : 0))
+            + ((exStyle & WS_EX_TOPMOST) == 0 ? 1 : 0);
+    }
+
     static IntPtr FindPrimaryMainHwnd(HashSet<uint> pids) {
         var eligible = new HashSet<IntPtr>();
         bool visibleOnly = false;
@@ -645,10 +649,7 @@ partial class GeminiDockUiaHelper {
                 bestArea = 0;
             }
             eligible.Add(hWnd);
-            int score = (w >= 800 && h >= 600) ? 8 : 0;
-            if (string.Equals(title, "Gemini", StringComparison.OrdinalIgnoreCase)) score += 4;
-            else if (title.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0) score += 2;
-            if ((exStyle & WS_EX_TOPMOST) == 0) score++;
+            int score = ScorePrimaryMainWindowMeta(title, w, h, exStyle);
             long area = (long)w * h;
             if (score > bestScore || (score == bestScore && area > bestArea)) {
                 best = hWnd;
@@ -700,8 +701,7 @@ partial class GeminiDockUiaHelper {
                 || IsPrimaryWindowCurrentlyCloaked(style, alpha)) return false;
         RECT rect;
         if (!GetWindowRect(candidate, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top) return false;
-        int cloaked;
-        return DwmGetWindowAttribute(candidate, 14 /* DWMWA_CLOAKED */, out cloaked, sizeof(int)) != 0 || cloaked == 0;
+        return !IsDwmCloaked(candidate);
     }
 
     static IntPtr PreviousAnchor(IntPtr hwnd, bool wasTopmost) {
@@ -737,17 +737,17 @@ partial class GeminiDockUiaHelper {
         return DwmGetWindowAttribute(hWnd, 14 /* DWMWA_CLOAKED */, out cloaked, sizeof(int)) == 0 && cloaked != 0;
     }
 
-    static bool IsValidNonGeminiForeground(IntPtr hWnd, HashSet<uint> pids) {
+    static bool IsValidNonGeminiForeground(IntPtr hWnd, HashSet<uint> pids, bool allowToolWindow = false) {
         if (hWnd == IntPtr.Zero || !IsWindow(hWnd) || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return false;
         uint pid = GetWindowPid(hWnd);
         if (pid == 0 || (pids != null && pids.Contains(pid))) return false;
         long exStyle;
         int err;
         if (!TryGetExStyle(hWnd, out exStyle, out err)) return false;
-        if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return false;
+        long blocked = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | (allowToolWindow ? 0L : WS_EX_TOOLWINDOW);
+        if ((exStyle & blocked) != 0) return false;
         if ((exStyle & WS_EX_LAYERED) != 0 && GetWindowAlpha(hWnd) <= 0) return false;
-        if (IsDwmCloaked(hWnd)) return false;
-        return true;
+        return !IsDwmCloaked(hWnd);
     }
 
     static void ReleaseCloakFocusNow() {
@@ -796,14 +796,8 @@ partial class GeminiDockUiaHelper {
         uint myTid = GetCurrentThreadId();
         uint dummyPid;
         uint curFgTid = GetWindowThreadProcessId(curFg, out dummyPid);
-        uint prevPid = (prevFg != IntPtr.Zero && IsWindow(prevFg)) ? GetWindowPid(prevFg) : 0;
-        long prevEx;
-        int prevExErr;
-        bool hasPrev = prevPid != 0 && IsWindowVisible(prevFg) && !IsIconic(prevFg)
-            && !pids.Contains(prevPid) && !IsDwmCloaked(prevFg)
-            && TryGetExStyle(prevFg, out prevEx, out prevExErr)
-            && (prevEx & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) == 0
-            && ((prevEx & WS_EX_LAYERED) == 0 || GetWindowAlpha(prevFg) > 0);
+        bool hasPrev = IsValidNonGeminiForeground(prevFg, pids, allowToolWindow: true);
+        uint prevPid = hasPrev ? GetWindowPid(prevFg) : 0;
         uint prevFgTid = hasPrev ? GetWindowThreadProcessId(prevFg, out dummyPid) : 0;
         bool attachedCur = false;
         bool attachedPrev = false;
@@ -831,13 +825,7 @@ partial class GeminiDockUiaHelper {
             // EnumWindows follows z-order. Skip the dock, DWM-cloaked, transparent, and non-focusable windows.
             IntPtr fallback = IntPtr.Zero;
             EnumWindows((hWnd, lp) => {
-                if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || pids.Contains(GetWindowPid(hWnd))) return true;
-                long exStyle;
-                int exErr;
-                if (!TryGetExStyle(hWnd, out exStyle, out exErr)) return true;
-                if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) return true;
-                if ((exStyle & WS_EX_LAYERED) != 0 && GetWindowAlpha(hWnd) <= 0) return true;
-                if (IsDwmCloaked(hWnd)) return true;
+                if (!IsValidNonGeminiForeground(hWnd, pids)) return true;
                 RECT r;
                 if (!GetWindowRect(hWnd, out r) || r.Right - r.Left < 50 || r.Bottom - r.Top < 50) return true;
                 fallback = hWnd;
@@ -869,6 +857,27 @@ partial class GeminiDockUiaHelper {
             && IsPrimaryWindowCurrentlyCloaked(exStyle, GetWindowAlpha(hwnd));
         if (restoringPrimary || cloaked)
             RestoreForegroundWithAttach(hwnd, prevFg, pids, toBottom: restoringPrimary && !wasTopmost);
+    }
+
+    static void RestoreMinimizedMaximizedPlacement(IntPtr hwnd) {
+        var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(WINDOWPLACEMENT)) };
+        IntPtr prevDpi = IntPtr.Zero;
+        try {
+            IntPtr ctx = GetWindowDpiAwarenessContext(hwnd);
+            if (ctx != IntPtr.Zero) prevDpi = SetThreadDpiAwarenessContext(ctx);
+        } catch (EntryPointNotFoundException) {}
+        try {
+            if (GetWindowPlacement(hwnd, ref wp)) {
+                wp.flags |= WPF_RESTORETOMAXIMIZED;
+                wp.showCmd = SW_SHOWMINNOACTIVE;
+                SetWindowPlacement(hwnd, ref wp);
+            }
+        } finally {
+            if (prevDpi != IntPtr.Zero) {
+                try { SetThreadDpiAwarenessContext(prevDpi); }
+                catch (EntryPointNotFoundException) {}
+            }
+        }
     }
 
     static Dictionary<string, object> CmdPrimaryCloak(string action, HashSet<uint> pids, long origExStyle, IntPtr prevFg, bool wasIconic = false, IntPtr targetHwnd = default(IntPtr), bool wasVisible = true,
@@ -1029,14 +1038,7 @@ partial class GeminiDockUiaHelper {
             GuardCloakAfterAction(hwnd, prevFg, pids, true, wasTopmost);
             if (wasIconic) {
                 ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
-                if (restoreMaximized) {
-                    var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(WINDOWPLACEMENT)) };
-                    if (GetWindowPlacement(hwnd, ref wp)) {
-                        wp.flags |= WPF_RESTORETOMAXIMIZED;
-                        wp.showCmd = SW_SHOWMINNOACTIVE;
-                        SetWindowPlacement(hwnd, ref wp);
-                    }
-                }
+                if (restoreMaximized) RestoreMinimizedMaximizedPlacement(hwnd);
             } else if (!wasVisible && restoreMaximized) {
                 var wp = new WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(WINDOWPLACEMENT)) };
                 if (GetWindowPlacement(hwnd, ref wp) && wp.showCmd != SW_SHOWMAXIMIZED) {
@@ -1123,13 +1125,12 @@ partial class GeminiDockUiaHelper {
 
     static CloakReadStatus TryReadCloakStateStatus(string path, out Dictionary<string, object> data) {
         data = null;
+        // File.Exists also returns false on access errors, which must be retried.
+        PathCheckStatus pre = CheckReparseOrDirectory(path);
+        if (pre == PathCheckStatus.Missing) return CloakReadStatus.NotFound;
+        if (pre == PathCheckStatus.TransientError) return CloakReadStatus.TransientError;
+        if (pre != PathCheckStatus.Safe || HasReparseAncestor(path)) return CloakReadStatus.Invalid;
         try {
-            // File.Exists also returns false on access errors, which must be retried.
-            FileAttributes attrs = File.GetAttributes(path);
-            if ((attrs & FileAttributes.Directory) != 0) return CloakReadStatus.Invalid;
-            if ((attrs & FileAttributes.ReparsePoint) != 0 && IsNameSurrogateReparse(path))
-                return CloakReadStatus.Invalid;
-            if (HasReparseAncestor(path)) return CloakReadStatus.Invalid;
             using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
                 BY_HANDLE_FILE_INFORMATION openInfo, pathInfo;
                 if (!GetFileInformationByHandle(stream.SafeFileHandle, out openInfo))
@@ -1152,10 +1153,6 @@ partial class GeminiDockUiaHelper {
         catch (IOException) { return CloakReadStatus.TransientError; }
         catch (UnauthorizedAccessException) { return CloakReadStatus.TransientError; }
         catch (Exception) { return CloakReadStatus.Invalid; }
-    }
-
-    static bool TryReadCloakState(string path, out Dictionary<string, object> data) {
-        return TryReadCloakStateStatus(path, out data) == CloakReadStatus.Ok;
     }
 
     static long GetLong(Dictionary<string, object> d, string key, long fallback) {
@@ -1391,22 +1388,48 @@ partial class GeminiDockUiaHelper {
         return string.Format("filetime:{0:x8}{1:x8}", unchecked((uint)creation.dwHighDateTime), unchecked((uint)creation.dwLowDateTime));
     }
 
-    static bool IsVerifiedSavedGeminiPid(uint pid, Dictionary<uint, string> savedPidTokens,
-            IntPtr cloakHwnd, uint windowPid, bool validWindow) {
+    static bool TryOpenLiveProcess(uint pid, out IntPtr handle, out bool accessDenied, out bool aliveUnknown) {
+        handle = IntPtr.Zero;
+        accessDenied = false;
+        aliveUnknown = false;
         if (pid == 0) return false;
-        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
+        handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
         bool canWait = handle != IntPtr.Zero;
         if (!canWait) {
             if (Marshal.GetLastWin32Error() != ERROR_ACCESS_DENIED) return false;
             handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-            if (handle == IntPtr.Zero)
-                return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED && validWindow && pid == windowPid
-                    && GetWindowPid(cloakHwnd) == pid && IsPrimaryWindowClassAndTitle(cloakHwnd);
+            if (handle == IntPtr.Zero) {
+                accessDenied = Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED;
+                return false;
+            }
+        }
+        // An exited process can also return STILL_ACTIVE (259) as its exit code.
+        if (canWait) {
+            if (WaitForSingleObject(handle, 0) == WAIT_TIMEOUT) return true;
+        } else {
+            uint exitCode;
+            if (!GetExitCodeProcess(handle, out exitCode)) {
+                CloseHandle(handle);
+                handle = IntPtr.Zero;
+                aliveUnknown = true;
+                return false;
+            }
+            if (exitCode == STILL_ACTIVE) return true;
+        }
+        CloseHandle(handle);
+        handle = IntPtr.Zero;
+        return false;
+    }
+
+    static bool IsVerifiedSavedGeminiPid(uint pid, Dictionary<uint, string> savedPidTokens,
+            IntPtr cloakHwnd, uint windowPid, bool validWindow) {
+        IntPtr handle;
+        bool accessDenied, aliveUnknown;
+        if (!TryOpenLiveProcess(pid, out handle, out accessDenied, out aliveUnknown)) {
+            return accessDenied && validWindow && pid == windowPid
+                && GetWindowPid(cloakHwnd) == pid && IsPrimaryWindowClassAndTitle(cloakHwnd);
         }
         try {
-            uint exitCode;
-            if (canWait ? WaitForSingleObject(handle, 0) != WAIT_TIMEOUT
-                        : !GetExitCodeProcess(handle, out exitCode) || exitCode != STILL_ACTIVE) return false;
             string saved;
             if (savedPidTokens != null && savedPidTokens.TryGetValue(pid, out saved) && saved != null
                     && saved.StartsWith("filetime:", StringComparison.OrdinalIgnoreCase)
@@ -1422,23 +1445,11 @@ partial class GeminiDockUiaHelper {
 
     static bool TryGetProcessToken(uint pid, out string token) {
         token = "";
-        if (pid == 0) return false;
-        IntPtr handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid);
-        bool canWait = handle != IntPtr.Zero;
-        if (!canWait) {
-            if (Marshal.GetLastWin32Error() != ERROR_ACCESS_DENIED) return false;
-            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-            if (handle == IntPtr.Zero) return Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED;
-        }
+        IntPtr handle;
+        bool accessDenied, aliveUnknown;
+        if (!TryOpenLiveProcess(pid, out handle, out accessDenied, out aliveUnknown))
+            return accessDenied || aliveUnknown;
         try {
-            // An exited process can also return STILL_ACTIVE (259) as its exit code.
-            if (canWait) {
-                if (WaitForSingleObject(handle, 0) != WAIT_TIMEOUT) return false;
-            } else {
-                uint exitCode;
-                if (!GetExitCodeProcess(handle, out exitCode)) return true;
-                if (exitCode != STILL_ACTIVE) return false;
-            }
             token = ProcessCreationToken(handle);
             return true;
         } finally {
@@ -1473,7 +1484,8 @@ partial class GeminiDockUiaHelper {
         maxLeaseSec = Math.Max(1, Math.Min(3700, maxLeaseSec));
         string expectedOwnerToken = "";
         Dictionary<string, object> initialState;
-        if (TryReadCloakState(cloakJsonPath, out initialState) && CloakStateMatches(initialState, ownerPid, expectedToken)) {
+        if (TryReadCloakStateStatus(cloakJsonPath, out initialState) == CloakReadStatus.Ok
+                && CloakStateMatches(initialState, ownerPid, expectedToken)) {
             expectedOwnerToken = GetStringField(initialState, "owner_token");
         }
         IntPtr hProc = OpenProcess(SYNCHRONIZE, false, ownerPid);
