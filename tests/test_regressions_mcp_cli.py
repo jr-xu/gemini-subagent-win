@@ -1118,8 +1118,7 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertTrue(first['ok'], first)
         conv = first['conversation_id']
         self.driver.on_fast_submit = None
-        # Simulate UIA missing baseline_reply before send while chat bubble is a short summary != result.md.
-        self.driver.last_replies[conv] = ''
+        # Without Turn 2 result.md + DONE, stale/chat-only UIA state MUST time out.
         self.driver.next_inspect_conv[conv] = {
             'ok': True, 'busy': False, 'has_response_actions': True,
             'resp_count': 1, 'response_action_count': 1, 'last_reply': 'Short old bubble',
@@ -1128,9 +1127,8 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertEqual(stale['status'], 'timed_out')
         self.assertEqual(self.driver.stop_conv_calls, [conv])
 
-        # With UIA baseline present, expired follow-up with unchanged action_count and < 3 stable hits must time out.
+        # With unchanged action_count and no result.md, expired follow-up must time out.
         self.driver.stop_conv_calls.clear()
-        self.driver.last_replies[conv] = 'Short old bubble'
         count = len(self.driver.conversations[conv])
         self.driver.next_inspect_conv[conv] = {
             'ok': True, 'busy': False, 'has_response_actions': True,
@@ -1142,7 +1140,6 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
 
         # Even when response_action_count grows in chat, without Turn 2 result.md + DONE it MUST time out.
         self.driver.stop_conv_calls.clear()
-        self.driver.last_replies[conv] = ''
         count = len(self.driver.conversations[conv])
         self.driver.next_inspect_conv[conv] = {
             'ok': True, 'busy': False, 'has_response_actions': True,
@@ -1767,7 +1764,6 @@ class TestDockOrchestrationRegressions(IsolatedBusTestCase):
         self.assertTrue(first['ok'], first)
         conv = first['conversation_id']
         self.driver.on_fast_submit = None
-        self.driver.last_replies[conv] = 'Done.'
         count = len(self.driver.conversations[conv])
         self.driver.next_inspect_conv[conv] = {
             'ok': True, 'busy': False, 'has_response_actions': True,

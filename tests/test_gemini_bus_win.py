@@ -33,7 +33,10 @@ import gemini_bus.shims as shims_mod
 import gemini_bus.startup as startup_mod
 import gemini_bus.worker as worker_mod
 
-from tests._helpers import CMD, PS5, REPO_ROOT, IsolatedBusTestCase, init_git_dir, make_task_row
+from tests._helpers import (
+    CMD, PS5, REPO_ROOT, IsolatedBusTestCase, init_git_dir, make_task_row,
+    start_worker_background, stop_worker_background,
+)
 
 _REAL_SLEEP = time.sleep
 
@@ -89,30 +92,12 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         self.addCleanup(worker.db.close)
         return worker
 
-    @staticmethod
-    def _start_worker_background(bw: worker_mod.BusWorker) -> threading.Thread:
-        try:
-            bw._ensure_private_dirs_acl()
-            bw._reload_channels(force=True)
-            bw.recover_on_start()
-            bw._publish_state(alive=True)
-            thread = threading.Thread(target=bw._loop, name='gemini-bus-worker', daemon=True)
-            thread.start()
-            return thread
-        except BaseException:
-            if not bw._has_live_threads():
-                bw.db.close()
-            raise
-
     def _stop_worker(self, timeout: float = 5.0) -> None:
         if self.bw is None:
             return
-        bw, thread = self.bw, self._bw_thread
+        bw = self.bw
         self.bw = self._bw_thread = None
-        bw._stop_event.set()
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=timeout)
-        bw.stop(timeout=timeout)
+        stop_worker_background(bw, timeout=timeout)
 
     def _start_worker(self, overrides: dict | None = None, *, verify_real_acl: bool = False) -> worker_mod.BusWorker:
         if overrides:
@@ -121,12 +106,12 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         self.bw = worker_mod.BusWorker()
         self.bw._stop_event = _FastStopEvent()
         if verify_real_acl:
-            self._bw_thread = self._start_worker_background(self.bw)
+            self._bw_thread = start_worker_background(self.bw)
         else:
             # Real icacls.exe enforcement is verified in test_config_security.py,
             # test_f02_worker_fails_closed_on_unsafe_runtime_dirs, test_crash_recovery, and test_zero_codex.
             with mock.patch.object(self.bw, '_ensure_private_dirs_acl'):
-                self._bw_thread = self._start_worker_background(self.bw)
+                self._bw_thread = start_worker_background(self.bw)
         return self.bw
 
     def _doctor(self, *args, unsafe_bus=False):

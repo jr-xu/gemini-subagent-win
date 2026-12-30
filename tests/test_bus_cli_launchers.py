@@ -28,6 +28,7 @@ if not __package__:
 import gemini_bus.cli as cli
 import gemini_bus.config as cfg_mod
 import gemini_bus.db as db_mod
+import gemini_bus.dock_uia as uia_mod
 import gemini_bus.executor as exec_mod
 import gemini_bus.startup as startup_mod
 import gemini_bus.worker as worker_mod
@@ -35,7 +36,7 @@ import gemini_bus.worker as worker_mod
 from scripts import verify as verify_mod
 from tests._helpers import (
     CMD, PS5, REPO_ROOT, IsolatedBusTestCase, init_git_dir, make_shared_temp_dir, make_task_row, make_temp_dir,
-    start_worker_background,
+    start_worker_background, stop_worker_background,
 )
 
 _REAL_SLEEP = time.sleep
@@ -82,7 +83,7 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
 
     def tearDown(self):
         if self.bw is not None:
-            self.bw.stop(timeout=5.0)
+            stop_worker_background(self.bw, timeout=5.0)
             self.bw = None
         super().tearDown()
 
@@ -750,7 +751,7 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
                 if tid == 'queued-cli':
                     self.assertEqual(self._cli('cancel', tid)[0], 0)
                 else:
-                    bw._handle_cancel(self.bus, {'target_id': tid}, self.bus / 'in/cancel.json')
+                    bw._handle_cancel(self.bus, {'id': tid}, self.bus / 'in/cancel.json')
                 row = bw.db.get(tid)
                 self.assertEqual((row['status'], row['error_code']), ('cancelled', 'cancelled'))
                 self.assertEqual(cfg_mod.load_json(self.bus / 'out' / f'{tid}.json')['error'], 'cancelled')
@@ -867,7 +868,7 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
             'remediation': f'icacls "{self.app}" /inheritance:r /remove:g "Everyone"',
         }
         with (
-            mock.patch.object(startup_mod, 'check_startup_app_root_acl', return_value=unsafe_acl),
+            mock.patch.object(startup_mod, 'check_app_root_acl', return_value=unsafe_acl),
             mock.patch.object(cfg_mod, 'check_app_root_acl', return_value=unsafe_acl),
         ):
             rc, out, err = self._cli('install-startup')
@@ -886,7 +887,7 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         # Non-ACL PermissionError (e.g. registry blocked) must not falsely recommend --force
         safe_acl = {'ok': True, 'path': str(self.app), 'warnings': [], 'remediation': ''}
         with (
-            mock.patch.object(startup_mod, 'check_startup_app_root_acl', return_value=safe_acl),
+            mock.patch.object(startup_mod, 'check_app_root_acl', return_value=safe_acl),
             mock.patch.object(cfg_mod, 'check_app_root_acl', return_value=safe_acl),
             mock.patch.object(startup_mod, '_write_startup_reg', side_effect=PermissionError('registry denied')),
         ):
@@ -1592,7 +1593,7 @@ class TestBusCliAndLaunchers(IsolatedBusTestCase):
         (root / 'scripts').mkdir()
         shutil.copyfile(verify_mod.__file__, root / 'scripts' / 'verify.py')
         (runtime / '__init__.py').touch()
-        for source in verify_mod.CS_FILES:
+        for source in uia_mod.HELPER_CS_FILES:
             (runtime / source.name).touch()
         # Stop at the first runtime import, before the verifier starts unittest discovery again.
         (runtime / 'dock_uia_win32.py').write_bytes(

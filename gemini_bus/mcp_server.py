@@ -16,6 +16,7 @@ from typing import BinaryIO
 
 from . import __version__
 from . import config as _config_mod
+from .config import DEFAULT_DOCK_MODEL, SUPPORTED_DOCK_MODELS
 from .dock import DEFAULT_STATUS_WAIT_CAP, GeminiDockService, _redact_dock_url, compact_dock_status
 
 DEFAULT_PROTOCOL_VERSION = '2025-06-18'
@@ -31,8 +32,11 @@ _TIMEOUT_PROPERTY = {
 }
 _MODEL_PROPERTY = {
     'type': 'string',
-    'enum': ['neon', 'carbon', 'helium', 'auto'],
-    'description': 'New conversations default to "neon"; when continuing session_id omit to inherit the saved model.',
+    'enum': list(SUPPORTED_DOCK_MODELS),
+    'description': (
+        f'New conversations default to "{DEFAULT_DOCK_MODEL}"; '
+        'when continuing session_id omit to inherit the saved model.'
+    ),
 }
 _HOST_COMMANDS_PROPERTY = {
     'type': 'boolean',
@@ -47,7 +51,10 @@ _REQUEST_ID_PROPERTY = {
 TOOL_DEFINITIONS: list[dict] = [
     {
         'name': 'gemini_run_task',
-        'description': 'Submit a Task Mode job in primary Gemini Desktop (default model "neon") and return task_id immediately.',
+        'description': (
+            f'Submit a Task Mode job in primary Gemini Desktop (default model "{DEFAULT_DOCK_MODEL}") '
+            'and return task_id immediately.'
+        ),
         'inputSchema': {
             'type': 'object',
             'properties': {

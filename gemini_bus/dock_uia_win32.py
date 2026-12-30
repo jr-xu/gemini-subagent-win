@@ -16,8 +16,9 @@ import threading
 import time
 
 from .config import (
-    BusBusy, _win_dll, _windows_dir, atomic_write, check_file_acl_private, ensure_private_dir_acl, ensure_real_dir,
-    is_name_surrogate_reparse, purge_helper_cache_files, read_small_file, retry_fs, single_instance_lock,
+    BusBusy, _ENUM_WINDOWS_PROC, _win_dll, _windows_dir, atomic_write, check_file_acl_private, ensure_private_dir_acl,
+    ensure_real_dir, is_name_surrogate_reparse, purge_helper_cache_files, read_small_file, retry_fs,
+    single_instance_lock,
 )
 
 
@@ -404,11 +405,6 @@ def ensure_compiled_helper(
         finally:
             for tmp in (*cs_tmps, exe_tmp):
                 _remove_cache_file(tmp)
-
-
-_ENUM_WINDOWS_PROC = (
-    ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM) if os.name == 'nt' else None
-)
 
 
 class _WINDOWPLACEMENT(ctypes.Structure):

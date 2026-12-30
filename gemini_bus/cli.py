@@ -26,10 +26,12 @@ from .config import (
     CHANNEL_SUBDIR,
     CONFIG_FILE,
     DB_FILE,
+    DEFAULT_DOCK_MODEL,
     PID_FILE,
     REFRESH_ENV_FILE,
     STATE_DIR,
     STOP_FILE,
+    SUPPORTED_DOCK_MODELS,
     WORKER_LOG,
     BusBusy,
     _check_removal_dirs,
@@ -1616,7 +1618,7 @@ def _dock_status(res: dict, as_json: bool) -> int:
         print(f"  ui_mode         : {res.get('ui_mode') or '-'}")
         print(f"  active_task_ids : {', '.join(res.get('active_task_ids') or []) or '-'}")
         print(f"  current_model   : {res.get('current_model') or '-'}")
-        print(f"  default_model   : {res.get('default_model') or 'neon'}")
+        print(f"  default_model   : {res.get('default_model') or DEFAULT_DOCK_MODEL}")
         if res.get('default_task_timeout') is not None:
             print(f"  default_task_timeout: {res.get('default_task_timeout')}")
         if res.get('url'):
@@ -1976,7 +1978,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_drun.add_argument('--session-id', default='', help='继续指定 session_id 对话')
     p_drun.add_argument('--new-chat', action='store_true', help='强制新开独立对话')
     p_drun.add_argument('--timeout', type=_positive_finite_float, default=None, help='等待回复超时秒数')
-    p_drun.add_argument('--model', choices=['neon', 'carbon', 'helium', 'auto'], default='', help='Gemini 模型模式（默认 neon）')
+    p_drun.add_argument('--model', choices=SUPPORTED_DOCK_MODELS, default='', help=f'Gemini 模型模式（默认 {DEFAULT_DOCK_MODEL}）')
     p_drun.add_argument('--no-host-commands', action='store_true', help='只读/禁用 .gemini-bus/in/ 宿主机命令队列')
     p_drun.add_argument('--request-id', default='', help='可选幂等键（1-128 字符）')
     p_drun.add_argument('--detach', action='store_true', help='后台独立子进程提交并监听，约 5 秒快返 task_id（适合无 MCP 场景配合 dock wait）')
@@ -1990,7 +1992,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dfol.add_argument('prompt', nargs='?', default=None, help='追问内容')
     p_dfol.add_argument('--prompt-file', default=None, help='UTF-8 提示词文件路径，- 表示从标准输入读取')
     p_dfol.add_argument('--timeout', type=_positive_finite_float, default=None, help='等待回复超时秒数')
-    p_dfol.add_argument('--model', choices=['neon', 'carbon', 'helium', 'auto'], default='', help='可选覆盖会话模型模式（默认沿用会话模型，缺省 neon）')
+    p_dfol.add_argument('--model', choices=SUPPORTED_DOCK_MODELS, default='', help=f'可选覆盖会话模型模式（默认沿用会话模型，缺省 {DEFAULT_DOCK_MODEL}）')
     p_dfol.add_argument('--no-host-commands', action='store_true', help='只读/禁用 .gemini-bus/in/ 宿主机命令队列')
     p_dfol.add_argument('--request-id', default='', help='可选幂等键（1-128 字符）')
     p_dfol.add_argument('--detach', action='store_true', help='后台独立子进程提交并监听，约 5 秒快返 task_id（适合无 MCP 场景配合 dock wait）')

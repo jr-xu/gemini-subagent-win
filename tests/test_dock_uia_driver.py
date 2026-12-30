@@ -1609,7 +1609,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
         cwd = self.app / 'state' / '..' / 'bus'
         with mock.patch.object(self.drv, '_run_helper', return_value={'ok': True}) as run:
             self.drv._select_folder(['42'], cwd)
-        run.assert_called_once_with('set_folder', uia_mod._b64(uia_mod._norm_path(self.bus)), '42', timeout=15.0)
+        run.assert_called_once_with('set_folder', uia_mod._b64(uia_mod.norm_path_key(self.bus)), '42', timeout=15.0)
 
     def test_fast_submit_binds_mounted_folder_only_on_new_chat(self):
         bare = self._doc()
@@ -1641,7 +1641,7 @@ class TestDockUiaDriverUnit(IsolatedBusTestCase):
                 self.assertEqual([c.args[0] for c in run.call_args_list], [name for name, _ in steps])
                 self.assertEqual(run.call_args_list[-2].kwargs['stdin_text'], expected)
                 if mounted:
-                    self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(uia_mod._norm_path(self.app)))
+                    self.assertEqual(run.call_args_list[1].args[1], uia_mod._b64(uia_mod.norm_path_key(self.app)))
 
         for mounted in (True, False):
             before = self._doc('conv123', response_action_count=2)

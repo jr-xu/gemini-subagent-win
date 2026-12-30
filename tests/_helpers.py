@@ -356,7 +356,6 @@ class IsolatedBusTestCase(unittest.TestCase):
         for name in ('CONFIG_FILE', 'CONFIG_LOCK_FILE', 'DB_FILE', 'LOCK_FILE', 'PID_FILE',
                      'STOP_FILE', 'REFRESH_ENV_FILE', 'WORKER_LOG'):
             paths[name] = self.state / getattr(cfg, name).name
-        paths['_DEFAULT_CONFIG_LOCK_FILE'] = paths['CONFIG_LOCK_FILE']
         for module in (cfg, worker, cli, dock, dock_uia, startup):
             for name, path in paths.items():
                 if hasattr(module, name):
@@ -478,20 +477,30 @@ def launcher_python(directory: Path) -> str:
     return os.pathsep.join((str(directory), str(Path(CMD).parent)))
 
 
-def start_worker_background(bw: worker.BusWorker) -> worker.BusWorker:
+def start_worker_background(bw: worker.BusWorker) -> threading.Thread:
     """Start a BusWorker background polling loop for unit tests."""
     try:
         bw._ensure_private_dirs_acl()
         bw._reload_channels(force=True)
         bw.recover_on_start()
         bw._publish_state(alive=True)
-        bw._main_thread = threading.Thread(target=bw._loop, name='gemini-bus-worker', daemon=True)
-        bw._main_thread.start()
+        thread = threading.Thread(target=bw._loop, name='gemini-bus-worker', daemon=True)
+        bw._main_thread = thread
+        thread.start()
+        return thread
     except BaseException:
         if not bw._has_live_threads():
             bw.db.close()
         raise
-    return bw
+
+
+def stop_worker_background(bw: worker.BusWorker, timeout: float = 5.0) -> None:
+    """Stop a background BusWorker loop started by start_worker_background."""
+    bw._stop_event.set()
+    thread = getattr(bw, '_main_thread', None)
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=timeout)
+    bw.stop(timeout=timeout)
 
 
 class PollClock:
@@ -527,16 +536,15 @@ class FakeFastSubmitDriver:
         self.stop_conv_calls: list[str] = []
         self.next_inspect_conv: dict[str, dict] = {}
         self.next_fast_submit_result: dict | None = None
-        self.last_replies: dict[str, str] = {}
         self.on_fast_submit = None
         self._lock = threading.Lock()
 
     def ensure_running(
-        self, visible: bool = False, *, cancel_event: threading.Event | None = None, deadline: float | None = None,
+        self, *, cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
         if cancel_event is not None and cancel_event.is_set():
             return {'ok': False, 'cancelled': True, 'error': 'cancelled'}
-        self.calls.append(('ensure_running', visible))
+        self.calls.append(('ensure_running',))
         return {'ok': self.alive, **self.inspect_state()}
 
     def inspect_state(self) -> dict:
@@ -586,7 +594,6 @@ class FakeFastSubmitDriver:
         new_conversation: bool = True,
         conversation_id: str = '',
         model: str = 'neon',
-        return_to_original: bool = True,
         cwd: Path | str | None = None,
         pointer_text: str = '',
         cancel_event: threading.Event | None = None,
@@ -656,25 +663,25 @@ class FakeFastSubmitDriver:
         }
 
     def inspect_conversation(
-        self, conversation_id: str, *, return_to_original: bool = True,
+        self, conversation_id: str, *,
         cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
         if cancel_event is not None and cancel_event.is_set():
             return {'ok': False, 'cancelled': True, 'error': 'cancelled', 'conversation_id': conversation_id, 'url': ''}
-        self.calls.append(('inspect_conversation', conversation_id, bool(return_to_original)))
+        self.calls.append(('inspect_conversation', conversation_id))
         self.inspect_conv_calls.append(conversation_id)
         if conversation_id in self.next_inspect_conv:
             res = dict(self.next_inspect_conv[conversation_id])
         elif '*' in self.next_inspect_conv:
             res = dict(self.next_inspect_conv['*'])
         else:
-            res = {'ok': True, 'busy': True, 'needs_login': False, 'needs_approval': False, 'last_reply': ''}
+            res = {'ok': True, 'busy': True, 'needs_login': False, 'needs_approval': False}
         res.setdefault('conversation_id', conversation_id)
         res.setdefault('url', f'https://gemini.google.com/app/{conversation_id}')
         return res
 
     def stop_conversation(
-        self, conversation_id: str, *, return_to_original: bool = True,
+        self, conversation_id: str, *,
         cancel_event: threading.Event | None = None, deadline: float | None = None,
     ) -> dict:
         if cancel_event is not None and cancel_event.is_set():
@@ -683,7 +690,7 @@ class FakeFastSubmitDriver:
         if not isinstance(conversation_id, str) or not conversation_id.strip():
             return {'ok': False, 'stopped': False, 'error': 'invalid_conversation_id',
                     'conversation_id': '', 'url': ''}
-        self.calls.append(('stop_conversation', conversation_id, bool(return_to_original)))
+        self.calls.append(('stop_conversation', conversation_id))
         self.stop_conv_calls.append(conversation_id)
         self.stop_called.set()
         return {

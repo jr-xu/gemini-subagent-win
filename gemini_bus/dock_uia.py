@@ -20,7 +20,9 @@ from urllib.parse import urlsplit
 
 from . import dock_uia_win32
 from .config import (
+    DEFAULT_DOCK_MODEL,
     STATE_DIR,
+    SUPPORTED_DOCK_MODELS,
     BusBusy,
     _RESERVED_APP_SEGMENTS,
     _extract_conversation_id,
@@ -34,6 +36,7 @@ from .config import (
     default_user_local_gemini_dir,
     ensure_real_dir,
     load_json,
+    norm_path_key,
     retry_fs,
     single_instance_lock,
     utc_now,
@@ -60,7 +63,7 @@ _GEMINI_NOT_FOUND = (
     '未在 %LOCALAPPDATA%\\Google\\Gemini 下找到 Gemini.exe。'
     '如安装在其他目录，请设置 GEMINI_DESKTOP_EXE。'
 )
-_CANONICAL_MODELS = frozenset({'auto', 'helium', 'neon', 'carbon'})
+_CANONICAL_MODELS = frozenset(SUPPORTED_DOCK_MODELS)
 _CANONICAL_UI_MODES = frozenset({'task', 'chat'})
 _HELPER_FAIL_TTL_SEC = 30.0
 _HELPER_ERRORS = ('uia_dotnet_missing', 'uia_compile_failed', 'uia_helper_unsafe', 'uia_exec_failed')
@@ -130,14 +133,6 @@ HELPER_CS_FILES = (
     Path(__file__).with_name('dock_uia_selectors.cs'),
     Path(__file__).with_name('dock_uia_win32.cs'),
 )
-
-
-def _norm_path(path: Path | str) -> str:
-    cleaned = _strip_extended_prefix(str(path).strip())
-    if not cleaned:
-        return ''
-    resolved = _strip_extended_prefix(str(Path(cleaned).resolve(strict=False))).casefold()
-    return resolved if re.fullmatch(r'[a-z]:\\', resolved) else resolved.rstrip('\\')
 
 
 def _is_abs_local_or_unc(raw: str) -> bool:
@@ -1608,7 +1603,7 @@ class GeminiDockDriver:
                     if not isinstance(path, str) or not _is_abs_local_or_unc(path):
                         continue
                     display = os.path.normpath(_strip_extended_prefix(path.strip()))
-                    key = _norm_path(display)
+                    key = norm_path_key(display)
                     if key not in seen:
                         seen.add(key)
                         folders.append(display)
@@ -1621,9 +1616,9 @@ class GeminiDockDriver:
         if not isinstance(cwd, (str, Path)) or not _is_abs_local_or_unc(str(cwd)):
             return False
         try:
-            target = _norm_path(cwd)
+            target = norm_path_key(cwd)
             for path in self.list_mounted_folders():
-                m_norm = _norm_path(path)
+                m_norm = norm_path_key(path)
                 prefix = m_norm if m_norm.endswith('\\') else m_norm + '\\'
                 if target == m_norm or target.startswith(prefix):
                     return True
@@ -1795,7 +1790,7 @@ class GeminiDockDriver:
             return {'ok': False, 'error': 'timed_out'}
         if _is_cancelled(cancel_event):
             return {'ok': False, 'cancelled': True, 'error': 'cancelled'}
-        return self._run_before_deadline('set_folder', _b64(_norm_path(cwd)), *pid_args, timeout=15.0, deadline=deadline)
+        return self._run_before_deadline('set_folder', _b64(norm_path_key(cwd)), *pid_args, timeout=15.0, deadline=deadline)
 
     def _stop_generation(self, pid_args: list[str], conv_id: str, *, deadline: float | None = None) -> dict:
         if deadline is None:
@@ -1915,7 +1910,7 @@ class GeminiDockDriver:
 
     def fast_submit_task(
         self, text: str, *, new_conversation: bool = True, conversation_id: str = '',
-        model: str = 'neon',
+        model: str = DEFAULT_DOCK_MODEL,
         cwd: Path | str | None = None, pointer_text: str = '',
         cancel_event: threading.Event | None = None,
         deadline: float | None = None,

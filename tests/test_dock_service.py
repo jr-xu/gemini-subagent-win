@@ -179,7 +179,7 @@ class TestDockService(IsolatedBusTestCase):
         self.db.create_dock_task(dict(task_id='active', status='running'))
         with mock.patch.object(self.db, '_migrate_dock_task_columns') as migrate:
             saved, _ = self.db.commit_dock_reply(
-                'active', reply_text='reply', reply_source='result_file', summary='reply', finished_at=cfg_mod.utc_now(),
+                'active', reply_text='reply', summary='reply', finished_at=cfg_mod.utc_now(),
             )
             self.assertTrue(saved)
             migrate.assert_not_called()
@@ -503,7 +503,7 @@ class TestDockService(IsolatedBusTestCase):
 
     def test_cancel_reports_completion_that_wins_before_or_during_stop(self):
         def finish_and_stop(*args, **kwargs):
-            self.db.commit_dock_reply(tid, reply_text='done', reply_source='result_file', summary='done',
+            self.db.commit_dock_reply(tid, reply_text='done', summary='done',
                                       finished_at=cfg_mod.utc_now(), reconcile=True)
             return stop(*args, **kwargs)
 
@@ -1640,7 +1640,7 @@ class TestDockService(IsolatedBusTestCase):
             })
         self.db.create_dock_task(
             {'task_id': 'active', 'status': 'running', 'session_id': 'owner'},
-            owner_pid=os.getpid(), owner_token='other-service', heartbeat_at=cfg_mod.utc_now(),
+            owner_pid=os.getpid(), owner_token=self.svc._owner_token, heartbeat_at=cfg_mod.utc_now(),
         )
         with db_mod.BusDB(self.db.path) as db:
             other = dock_mod.GeminiDockService(db=db, driver=self.driver, cfg=self.cfg)
@@ -1742,26 +1742,29 @@ class TestDockService(IsolatedBusTestCase):
             'busy': False, 'last_reply': 'same', 'resp_count': 1, 'has_response_actions': True, 'response_action_count': 1,
         }
         task = dict(original, ui_mode='task', current_model='neon')
+        current = original
         created = []
         sent = False
         restored = []
 
         def helper(action, *args, **kwargs):
-            nonlocal sent
-            if action == 'inspect':
-                return original
+            nonlocal current, sent
+            if action == 'inspect' and not sent:
+                return current
             if action == 'send':
                 sent = True
                 return task
-            if action == 'poll' and sent:
+            if action == 'inspect' and sent:
                 clock.wait(1)
                 result_path = self.db.get_dock_task(created[0])['result_path']
                 Path(result_path).write_text('on time\nDONE\n', encoding='utf-8')
                 return dict(task, has_response_actions=True, response_action_count=2)
             if sent:
                 restored.append((action, args[0], kwargs['timeout']))
-                return dict(original, current_model='neon') if action == 'set_mode' else original
-            return task if action != 'set_mode' else dict(original, ui_mode='task')
+                current = dict(original, current_model='neon') if action == 'set_mode' else original
+                return current
+            current = dict(original, ui_mode='task') if action == 'set_mode' else task
+            return current
 
         with (
             mock.patch.object(uia_mod, 'time', dock_mod.time),
@@ -2341,7 +2344,6 @@ class TestDockService(IsolatedBusTestCase):
         svc._MOUNTED_HEALTH_CHECK_AFTER = 0.04
 
         def on_turn1(rec: dict) -> None:
-            drv.last_replies[rec['conv_id']] = 'PREVIOUS_TURN_REPLY'
             rec['result_path'].write_text('TURN1_FILE_RESULT\nDONE\n', encoding='utf-8')
 
         drv.on_fast_submit = on_turn1

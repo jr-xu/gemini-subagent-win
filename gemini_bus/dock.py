@@ -20,7 +20,9 @@ from . import config as _config_mod
 from .config import (
     CHANNEL_SUBDIR,
     DB_FILE,
+    DEFAULT_DOCK_MODEL,
     DOCK_LOGS_SUBDIR,
+    SUPPORTED_DOCK_MODELS,
     BusBusy,
     _extract_conversation_id,
     _same_conv_id,
@@ -60,8 +62,6 @@ _MAX_TOTAL_NUDGES = 8
 _PROGRESS_EXTEND_WINDOW = 60.0
 _PROGRESS_EXTEND_STEP = 180.0
 DEFAULT_STATUS_WAIT_CAP = 165.0
-DEFAULT_DOCK_MODEL = 'neon'
-SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
 
 
 class _RequestIdRace(Exception):
@@ -664,13 +664,7 @@ def _open_regular_readonly(path: Path):
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        info = _config_mod._FILE_ATTRIBUTE_TAG_INFO()
-        if not k32.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if info.FileAttributes & stat.FILE_ATTRIBUTE_DIRECTORY or (
-            info.FileAttributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            and _config_mod.is_name_surrogate_reparse_tag(info.ReparseTag)
-        ):
+        if not _config_mod._check_handle_not_surrogate_reparse(handle, expect_dir=False, strict=True):
             raise ValueError('拒绝读取链接或非普通文件')
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
     except BaseException:
@@ -1454,7 +1448,7 @@ class GeminiDockService:
             return False
         with self._state_lock:
             saved, _ = self.db.commit_dock_reply(
-                row['task_id'], reply_text=reply, reply_source='result_file', summary=_summarize_reply(reply),
+                row['task_id'], reply_text=reply, summary=_summarize_reply(reply),
                 finished_at=utc_now(), reconcile=True,
             )
         if saved:
@@ -1503,8 +1497,6 @@ class GeminiDockService:
                         entry['cancel_event'].set()
         out = dict(row)
         out.pop('request_sha', None)
-        out.pop('mode', None)
-        out.pop('reply_source', None)
         if not out.get('request_id'):
             out.pop('request_id', None)
         if not out.get('send_invoked_at'):
@@ -2696,7 +2688,7 @@ class GeminiDockService:
         self, task_id: str, *, reply_text: str, summary: str, finished_at: str, model: str,
     ) -> tuple[bool, int | None]:
         saved, new_turns = self.db.commit_dock_reply(
-            task_id, reply_text=reply_text, reply_source='result_file', summary=summary,
+            task_id, reply_text=reply_text, summary=summary,
             finished_at=finished_at, model=model,
         )
         if not saved:
@@ -2705,7 +2697,7 @@ class GeminiDockService:
                 ('interrupted', 'owner_exited'), ('interrupted', 'stale_lease_expired'),
             ):
                 return self.db.commit_dock_reply(
-                    task_id, reply_text=reply_text, reply_source='result_file', summary=summary,
+                    task_id, reply_text=reply_text, summary=summary,
                     finished_at=finished_at, model=model, reconcile=True,
                 )
         return saved, new_turns
@@ -2760,13 +2752,13 @@ class GeminiDockService:
                     finished_at=db_finished_at, model=eff_model,
                 )
             else:
-                saved, new_turns = self.db.finish_dock_task(
-                    task_id, session_id=session['session_id'], increment_turn=increment_turn,
-                    expected_statuses=('queued', 'running'), status=status, model=eff_model,
+                saved = self.db.update_dock_task(
+                    task_id, expected_statuses=('queued', 'running'), status=status, model=eff_model,
                     summary=summary, reply_text=reply_text, error_code=error_code,
                     error_message=error_message, finished_at=db_finished_at,
                     send_invoked_at=send_invoked_at, ambiguous=int(eff_ambiguous),
                 )
+                new_turns = None
             popped = self._active_tasks.pop(task_id, None)
             if popped and isinstance(popped.get('done_event'), threading.Event):
                 popped['done_event'].set()
