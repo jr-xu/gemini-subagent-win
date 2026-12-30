@@ -10,9 +10,9 @@ import stat
 import threading
 
 from .config import (
-    CHANNEL_SUBDIR, _is_pid_alive_win32, _strip_extended_prefix,
-    ensure_real_dir, is_name_surrogate_reparse, pin_dir_handles,
-    utc_now, workspaces_conflict,
+    CHANNEL_SUBDIR, DEFAULT_DOCK_MODEL, _is_pid_alive_win32, _strip_extended_prefix,
+    ensure_real_dir, is_name_surrogate_reparse, norm_path_key, pin_dir_handles,
+    resolve_clean, utc_now, workspaces_conflict,
 )
 
 TERMINAL_STATUSES = frozenset({'completed', 'failed', 'timed_out', 'cancelled', 'interrupted', 'rejected'})
@@ -28,7 +28,6 @@ _DOCK_SESSION_COLS = frozenset({
     'title',
     'cwd',
     'model',
-    'mode',
     'turns',
     'status',
     'created_at',
@@ -41,12 +40,10 @@ _DOCK_TASK_COLS = frozenset({
     'status',
     'cwd',
     'model',
-    'mode',
     'prompt_path',
     'result_path',
     'summary',
     'reply_text',
-    'reply_source',
     'error_code',
     'error_message',
     'created_at',
@@ -71,13 +68,9 @@ _TASK_UPDATE_COLS = frozenset({
 _TASK_INSERT_COLS = _TASK_UPDATE_COLS | {'id'}
 
 
-def _norm_path(raw: str) -> str:
-    return _strip_extended_prefix(Path(_strip_extended_prefix(raw)).resolve(strict=False))
-
-
 def _norm_optional_path(raw: object) -> str:
     text = str(raw or '').strip()
-    return _norm_path(text) if text else ''
+    return str(resolve_clean(text)) if text else ''
 
 
 def _redact_env_json(raw: object) -> str | None:
@@ -88,11 +81,6 @@ def _redact_env_json(raw: object) -> str | None:
     if isinstance(parsed, dict) and parsed:
         return json.dumps({k: '<redacted>' for k in sorted(parsed)}, ensure_ascii=False)
     return None
-
-
-def _norm_workspace_key(raw: str) -> str:
-    cleaned = raw.strip()
-    return _norm_path(cleaned).casefold() if cleaned else ''
 
 
 
@@ -199,7 +187,7 @@ class BusDB:
         if not {'tasks', 'quarantined_workspaces', 'dock_sessions', 'dock_tasks'} <= tables:
             return False
         if not {
-            'idx_tasks_status_created', 'idx_tasks_created', 'idx_dock_sessions_updated', 'idx_dock_sessions_conv',
+            'idx_tasks_status_created', 'idx_tasks_created', 'idx_dock_sessions_updated',
             'idx_dock_tasks_session_created', 'idx_dock_tasks_created', 'idx_dock_tasks_request_id',
         } <= indexes:
             return False
@@ -210,9 +198,9 @@ class BusDB:
         sessions = {r[1] for r in conn.execute('PRAGMA table_info(dock_sessions)')}
         tasks = {r[1] for r in conn.execute('PRAGMA table_info(dock_tasks)')}
         return (
-            {'use_bus', 'model', 'mode'} <= sessions
+            'model' in sessions
             and {
-                'model', 'mode', 'owner_pid', 'owner_token', 'heartbeat_at', 'reply_source',
+                'model', 'owner_pid', 'owner_token', 'heartbeat_at',
                 'request_id', 'request_sha', 'host_commands', 'send_invoked_at', 'ambiguous',
             } <= tasks
         )
@@ -220,28 +208,20 @@ class BusDB:
     @staticmethod
     def _migrate_dock_session_columns(conn: sqlite3.Connection) -> None:
         cols = {r[1] for r in conn.execute('PRAGMA table_info(dock_sessions)')}
-        if 'use_bus' not in cols:
-            conn.execute('ALTER TABLE dock_sessions ADD COLUMN use_bus INTEGER NOT NULL DEFAULT 1')
         if 'model' not in cols:
-            conn.execute("ALTER TABLE dock_sessions ADD COLUMN model TEXT NOT NULL DEFAULT 'neon'")
-        if 'mode' not in cols:
-            conn.execute("ALTER TABLE dock_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
+            conn.execute(f"ALTER TABLE dock_sessions ADD COLUMN model TEXT NOT NULL DEFAULT '{DEFAULT_DOCK_MODEL}'")
 
     @staticmethod
     def _migrate_dock_task_columns(conn: sqlite3.Connection) -> None:
         cols = {r[1] for r in conn.execute('PRAGMA table_info(dock_tasks)')}
         if 'model' not in cols:
             conn.execute("ALTER TABLE dock_tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''")
-        if 'mode' not in cols:
-            conn.execute("ALTER TABLE dock_tasks ADD COLUMN mode TEXT NOT NULL DEFAULT ''")
         if 'owner_pid' not in cols:
             conn.execute('ALTER TABLE dock_tasks ADD COLUMN owner_pid INTEGER')
         if 'owner_token' not in cols:
             conn.execute("ALTER TABLE dock_tasks ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''")
         if 'heartbeat_at' not in cols:
             conn.execute("ALTER TABLE dock_tasks ADD COLUMN heartbeat_at TEXT NOT NULL DEFAULT ''")
-        if 'reply_source' not in cols:
-            conn.execute("ALTER TABLE dock_tasks ADD COLUMN reply_source TEXT NOT NULL DEFAULT ''")
         if 'request_id' not in cols:
             conn.execute("ALTER TABLE dock_tasks ADD COLUMN request_id TEXT NOT NULL DEFAULT ''")
         if 'request_sha' not in cols:
@@ -256,16 +236,14 @@ class BusDB:
     @staticmethod
     def _create_dock_tables(conn: sqlite3.Connection) -> None:
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS dock_sessions (
                 session_id TEXT PRIMARY KEY,
                 conversation_id TEXT NOT NULL DEFAULT '',
                 conversation_url TEXT NOT NULL DEFAULT '',
                 title TEXT NOT NULL DEFAULT '',
                 cwd TEXT NOT NULL DEFAULT '',
-                use_bus INTEGER NOT NULL DEFAULT 1,
-                model TEXT NOT NULL DEFAULT 'neon',
-                mode TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '{DEFAULT_DOCK_MODEL}',
                 turns INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'active',
                 created_at TEXT NOT NULL,
@@ -282,12 +260,10 @@ class BusDB:
                 status TEXT NOT NULL,
                 cwd TEXT NOT NULL DEFAULT '',
                 model TEXT NOT NULL DEFAULT '',
-                mode TEXT NOT NULL DEFAULT '',
                 prompt_path TEXT NOT NULL DEFAULT '',
                 result_path TEXT NOT NULL DEFAULT '',
                 summary TEXT NOT NULL DEFAULT '',
                 reply_text TEXT NOT NULL DEFAULT '',
-                reply_source TEXT NOT NULL DEFAULT '',
                 error_code TEXT NOT NULL DEFAULT '',
                 error_message TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -374,7 +350,6 @@ class BusDB:
                 self._migrate_dock_session_columns(conn)
                 self._migrate_dock_task_columns(conn)
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_sessions_updated ON dock_sessions(updated_at DESC)')
-            conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_sessions_conv ON dock_sessions(conversation_id)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_tasks_session_created ON dock_tasks(session_id, created_at DESC)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_dock_tasks_created ON dock_tasks(created_at DESC)')
             conn.execute(
@@ -475,9 +450,8 @@ class BusDB:
             clauses.append('status = ?')
             params.append(status)
         if cwd and cwd.strip():
-            norm_cwd = _norm_path(cwd.strip())
             clauses.append('PY_CASEFOLD(cwd) = ?')
-            params.append(norm_cwd.casefold())
+            params.append(norm_path_key(cwd))
         where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
         params.append(max(1, min(int(limit), 200)))
         with self.lock:
@@ -486,7 +460,7 @@ class BusDB:
             return [dict(r) for r in rows]
 
     def quarantine(self, workspace_key: str, cwd: str, task_id: str, reason: str) -> None:
-        key = _norm_workspace_key(workspace_key)
+        key = norm_path_key(workspace_key)
         with self.lock:
             conn = self._ensure_conn()
             conn.execute(
@@ -506,11 +480,11 @@ class BusDB:
             return [dict(r) for r in rows]
 
     def find_quarantine(self, workspace_key: str) -> dict | None:
-        key = _norm_workspace_key(workspace_key)
+        key = norm_path_key(workspace_key)
         if not key:
             return None
         for row in self.list_quarantined():
-            stored = _norm_workspace_key(row['workspace_key'])
+            stored = norm_path_key(row['workspace_key'])
             if stored and workspaces_conflict(key, stored):
                 return row
         return None
@@ -522,12 +496,12 @@ class BusDB:
                 if workspace_key is None:
                     cur = conn.execute('DELETE FROM quarantined_workspaces')
                     return int(cur.rowcount)
-                key = _norm_workspace_key(workspace_key)
+                key = norm_path_key(workspace_key)
                 cur = conn.execute('DELETE FROM quarantined_workspaces WHERE workspace_key = ?', (key,))
                 removed = int(cur.rowcount)
                 if key:
                     for row in conn.execute('SELECT workspace_key FROM quarantined_workspaces').fetchall():
-                        stored = _norm_workspace_key(row['workspace_key'])
+                        stored = norm_path_key(row['workspace_key'])
                         if stored and workspaces_conflict(key, stored):
                             conn.execute('DELETE FROM quarantined_workspaces WHERE workspace_key = ?', (row['workspace_key'],))
                             removed += 1
@@ -602,8 +576,7 @@ class BusDB:
             'conversation_url': str(row.get('conversation_url') or ''),
             'title': str(row.get('title') or ''),
             'cwd': _norm_optional_path(row.get('cwd')),
-            'model': str(row.get('model') or 'neon'),
-            'mode': str(row.get('mode') or ''),
+            'model': str(row.get('model') or DEFAULT_DOCK_MODEL),
             'turns': int(row.get('turns') or 0),
             'status': str(row.get('status') or 'active'),
             'created_at': str(row.get('created_at') or now),
@@ -642,9 +615,8 @@ class BusDB:
         clauses: list[str] = []
         params: list = []
         if cwd and cwd.strip():
-            norm_cwd = _norm_path(cwd.strip())
             clauses.append('PY_CASEFOLD(cwd) = ?')
-            params.append(norm_cwd.casefold())
+            params.append(norm_path_key(cwd))
         where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
         params.append(max(1, min(int(limit), 200)))
         with self.lock:
@@ -665,12 +637,10 @@ class BusDB:
             'status': str(row.get('status') or 'running'),
             'cwd': _norm_optional_path(row.get('cwd')),
             'model': str(row.get('model') or ''),
-            'mode': str(row.get('mode') or ''),
             'prompt_path': str(row.get('prompt_path') or ''),
             'result_path': str(row.get('result_path') or ''),
             'summary': str(row.get('summary') or ''),
             'reply_text': str(row.get('reply_text') or ''),
-            'reply_source': str(row.get('reply_source') or ''),
             'error_code': str(row.get('error_code') or ''),
             'error_message': str(row.get('error_message') or ''),
             'created_at': str(row.get('created_at') or now),
@@ -803,6 +773,7 @@ class BusDB:
         task_id: str,
         *,
         expected_status: str = '',
+        expected_statuses: tuple[str, ...] = (),
         expected_finished_at: str | None = None,
         **fields,
     ) -> bool:
@@ -819,6 +790,10 @@ class BusDB:
         if expected_status:
             where += ' AND status = ?'
             vals.append(expected_status)
+        if expected_statuses:
+            marks = ','.join('?' for _ in expected_statuses)
+            where += f' AND status IN ({marks})'
+            vals.extend(expected_statuses)
         if expected_finished_at is not None:
             where += ' AND finished_at = ?'
             vals.append(expected_finished_at)
@@ -826,48 +801,11 @@ class BusDB:
             conn = self._ensure_conn()
             return conn.execute(f'UPDATE dock_tasks SET {clause} WHERE {where}', vals).rowcount == 1
 
-    def finish_dock_task(
-        self,
-        task_id: str,
-        *,
-        session_id: str = '',
-        increment_turn: bool = False,
-        expected_statuses: tuple[str, ...] = ('queued', 'running'),
-        **fields,
-    ) -> tuple[bool, int | None]:
-        if not fields:
-            return False, None
-        invalid = set(fields) - (_DOCK_TASK_COLS - {'task_id'})
-        if invalid:
-            raise ValueError(f'Unknown dock_tasks columns: {sorted(invalid)}')
-        if 'cwd' in fields:
-            fields['cwd'] = _norm_optional_path(fields['cwd'])
-        clause = ', '.join(f'{k} = ?' for k in fields)
-        vals = list(fields.values()) + [task_id]
-        where = 'task_id = ?'
-        if expected_statuses:
-            marks = ','.join('?' for _ in expected_statuses)
-            where += f' AND status IN ({marks})'
-            vals.extend(expected_statuses)
-        with self.lock:
-            conn = self._ensure_conn()
-            with self._tx(conn):
-                saved = conn.execute(f'UPDATE dock_tasks SET {clause} WHERE {where}', vals).rowcount == 1
-                turns = None
-                if saved and increment_turn and session_id:
-                    row = conn.execute(
-                        'UPDATE dock_sessions SET turns = turns + 1, updated_at = ? WHERE session_id = ? RETURNING turns',
-                        (utc_now(), session_id),
-                    ).fetchone()
-                    turns = int(row['turns']) if row is not None else None
-                return saved, turns
-
     def commit_dock_reply(
         self,
         task_id: str,
         *,
         reply_text: str,
-        reply_source: str,
         summary: str,
         finished_at: str,
         model: str = '',
@@ -876,8 +814,8 @@ class BusDB:
         def commit(conn: sqlite3.Connection) -> tuple[bool, int | None]:
             with self._tx(conn):
                 task = conn.execute(
-                    """UPDATE dock_tasks SET status='completed', reply_source=?, reply_text=?, summary=?,
-                              finished_at=?, error_code='', error_message='', ambiguous=0, mode='task',
+                    """UPDATE dock_tasks SET status='completed', reply_text=?, summary=?,
+                              finished_at=?, error_code='', error_message='', ambiguous=0,
                               model=COALESCE(NULLIF(?, ''), model)
                        WHERE task_id=? AND (status IN ('running', 'queued') OR (? AND (
                            status IN ('needs_approval', 'timed_out')
@@ -886,7 +824,7 @@ class BusDB:
                            OR (status='interrupted' AND error_code IN ('owner_exited', 'stale_lease_expired'))
                        )))
                        RETURNING session_id""",
-                    (reply_source, reply_text, summary, finished_at, model, task_id, reconcile),
+                    (reply_text, summary, finished_at, model, task_id, reconcile),
                 ).fetchone()
                 if task is None:
                     return False, None
@@ -952,24 +890,11 @@ class BusDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def list_dock_tasks(self, limit: int = 20, session_id: str = '', status: str = '') -> list[dict]:
-        clauses: list[str] = []
-        params: list = []
-        if session_id:
-            clauses.append('session_id = ?')
-            params.append(session_id)
-        if status:
-            clauses.append('status = ?')
-            params.append(status)
-        where = ('WHERE ' + ' AND '.join(clauses)) if clauses else ''
-        params.append(max(1, min(int(limit), 200)))
-        with self.lock:
-            conn = self._ensure_conn()
-            rows = conn.execute(
-                f'SELECT * FROM dock_tasks {where} ORDER BY created_at DESC LIMIT ?',
-                params,
-            ).fetchall()
-            return [dict(r) for r in rows]
+def format_log_hint(log_target: str, task_id: str, start_line: int, end_line: int) -> str:
+    return (
+        f'可查看 {log_target} 第 {start_line} 至 {end_line} 行，'
+        f'或运行 gemini-bus.cmd logs {task_id} --start {start_line} --end {end_line}。'
+    )
 
 
 def format_task_result(row: dict) -> dict:
@@ -1006,10 +931,7 @@ def format_task_result(row: dict) -> dict:
         try:
             nr = json.loads(row['next_read_json'])
             out['next_read'] = nr
-            out['hint'] = (
-                f"可查看 logs/{row['id']}.log 第 {nr['start_line']} 至 {nr['end_line']} 行，"
-                f"或运行 gemini-bus.cmd logs {row['id']} --start {nr['start_line']} --end {nr['end_line']}。"
-            )
+            out['hint'] = format_log_hint(f"logs/{row['id']}.log", row['id'], nr['start_line'], nr['end_line'])
         except Exception:
             pass
     if row['error_code']:

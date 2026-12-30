@@ -44,7 +44,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
                 if isinstance(value, Path) and name.endswith(('_FILE', '_DIR', '_ROOT', '_LOG')):
                     self.assertTrue(value.is_relative_to(self.app), (module, name, value))
         self.assertEqual(dock_uia.GeminiDockDriver().state_dir, self.state)
-        self.assertIs(cfg.CONFIG_LOCK_FILE, cfg._DEFAULT_CONFIG_LOCK_FILE)
+        self.assertEqual(cfg.CONFIG_LOCK_FILE, self.state / 'config.lock')
         for root in (REAL_STATE_DIR, REAL_CENTRAL_BUS_DIR):
             path = root / 'guard'
             for fn, args in ((cfg.atomic_write, (path, '')), (shims.atomic_write_pinned, (path, '')),
@@ -77,16 +77,14 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             self.assertEqual(cfg._extract_conversation_id(segment), '')
 
     def test_private_acl_before_loading_config_or_connecting(self):
-        for mode in ('start_background', 'run_forever'):
-            with (
-                self.subTest(mode=mode),
-                mock.patch.object(worker, 'load_config', side_effect=AssertionError('premature read')),
-                mock.patch.object(db.BusDB, '_connect', side_effect=AssertionError('premature connect')),
-                mock.patch.object(worker.BusWorker, '_ensure_private_dirs_acl', side_effect=PermissionError) as check,
-                self.assertRaises(PermissionError),
-            ):
-                getattr(worker.BusWorker(), mode)()
-            check.assert_called_once()
+        with (
+            mock.patch.object(worker, 'load_config', side_effect=AssertionError('premature read')),
+            mock.patch.object(db.BusDB, '_connect', side_effect=AssertionError('premature connect')),
+            mock.patch.object(worker.BusWorker, '_ensure_private_dirs_acl', side_effect=PermissionError) as check,
+            self.assertRaises(PermissionError),
+        ):
+            worker.BusWorker().run_forever()
+        check.assert_called_once()
 
     def test_acl_inspection_does_not_need_icacls(self):
         pkg = self.app / 'gemini_bus'
@@ -99,7 +97,6 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             mock.patch.object(subprocess, 'run') as run,
         ):
             self.assertTrue(cfg.check_app_root_acl()['ok'])
-            self.assertTrue(startup.check_startup_app_root_acl()['ok'])
             run.assert_not_called()
 
     def test_subdir_acl_tightening_localized_names_and_sid_fallback(self):
@@ -240,7 +237,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         entry.rmdir()
         entry.touch()
 
-        self.enterContext(mock.patch.object(startup, 'check_startup_app_root_acl', return_value={'ok': True}))
+        self.enterContext(mock.patch.object(startup, 'check_app_root_acl', return_value={'ok': True}))
 
         # Reject non-pythonw.exe (no console flash), store stub, shim, reparse, or < 3.11.
         pyw = cfg.discover_pythonw()
@@ -323,7 +320,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             self.assertIn('写权限', warning)
 
         with (
-            mock.patch.object(startup, 'check_startup_app_root_acl', return_value={'ok': True}),
+            mock.patch.object(startup, 'check_app_root_acl', return_value={'ok': True}),
             mock.patch.object(startup, 'check_startup_pythonw_acl', return_value={'ok': False}),
             mock.patch.object(startup, '_is_python_311_plus') as probe,
         ):
@@ -410,7 +407,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         entry.parent.mkdir()
         entry.touch()
         bad_acl = {'ok': False, 'warnings': ['wide acl'], 'remediation': 'icacls "app" /inheritance:r'}
-        with mock.patch.object(startup, 'check_startup_app_root_acl', return_value=bad_acl):
+        with mock.patch.object(startup, 'check_app_root_acl', return_value=bad_acl):
             with self.assertRaises(PermissionError) as ctx:
                 startup.install_startup()
             self.assertIn('icacls "app" /inheritance:r', str(ctx.exception))
@@ -506,7 +503,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         ):
             for bad in unsafe_paths:
                 with self.subTest(bad=bad):
-                    self.assertFalse(startup._is_valid_regular_file(bad))
+                    self.assertFalse(cfg._is_real_regular_file(bad))
                     self.assertFalse(startup._is_valid_pythonw(bad))
 
         # A1-02: 8.3 short paths are expanded before store-stub / shim / project-bin / filename checks.
@@ -521,7 +518,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         ):
             with (
                 self.subTest(expanded=expanded),
-                mock.patch.object(startup, '_expand_short_path_safe', return_value=expanded),
+                mock.patch.object(cfg, '_expand_short_path_safe', return_value=expanded),
                 mock.patch.object(startup, '_is_python_311_plus', side_effect=AssertionError('must reject before probe')),
             ):
                 self.assertFalse(startup._is_valid_pythonw(real_dummy))
@@ -562,7 +559,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         with (
             mock.patch.object(startup, '_is_python_311_plus', return_value=True),
             mock.patch.object(startup, '_is_pythonw_pe_311_plus', return_value=True),
-            mock.patch.object(startup, 'check_startup_app_root_acl', return_value={'ok': True}),
+            mock.patch.object(startup, 'check_app_root_acl', return_value={'ok': True}),
             mock.patch.object(startup, 'check_startup_pythonw_acl', return_value={'ok': True}),
             mock.patch.object(startup, 'discover_pythonw', return_value=ver_pyw),
         ):
@@ -581,7 +578,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         # A1-03: install_startup enforces pythonw ACL alongside APP_ROOT ACL (and supports force=True).
         bad_pyw_acl = {'ok': False, 'warnings': ['pyw writable'], 'remediation': 'icacls "pyw" /inheritance:r'}
         with (
-            mock.patch.object(startup, 'check_startup_app_root_acl', return_value={'ok': True}),
+            mock.patch.object(startup, 'check_app_root_acl', return_value={'ok': True}),
             mock.patch.object(startup, 'check_startup_pythonw_acl', return_value=bad_pyw_acl),
         ):
             with self.assertRaises(PermissionError) as ctx:
@@ -617,7 +614,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
         other_entry.parent.mkdir(parents=True)
         other_entry.touch()
         startup._write_startup_reg(f'"{pyw}" -I -B -X utf8 "{other_entry}" start')
-        with mock.patch.object(startup, '_validate_pythonw_path', side_effect=AssertionError('must check run_py first')):
+        with mock.patch.object(startup, '_resolve_trusted_python_exe', side_effect=AssertionError('must check run_py first')):
             self.assertFalse(startup.validate_startup_entry()[0])
 
         startup._write_startup_reg(f'"{pyw}" -I -B -X utf8 "{entry}" start')
@@ -629,7 +626,7 @@ class TestIsolationAndPolicy(IsolatedBusTestCase):
             return real_sub_run(argv, *args, **kwargs)
 
         with (
-            mock.patch.object(startup, 'check_startup_app_root_acl', return_value={'ok': True}),
+            mock.patch.object(startup, 'check_app_root_acl', return_value={'ok': True}),
             mock.patch.object(startup, '_is_python_311_plus', side_effect=AssertionError('must use passive PE check')),
             mock.patch.object(cfg.subprocess, 'run', side_effect=forbid_pyw_exec),
         ):
@@ -811,8 +808,8 @@ class TestQueue(IsolatedBusTestCase):
             self.assertEqual(cfg.load_json(self.bus / 'out' / path.name)['error'], 'invalid_parameters')
 
     def test_mixed_case_project_channel(self):
-        self.assertTrue(self.bw._is_project_channel(self.proj / '.Gemini-Bus'))
-        self.assertFalse(self.bw._is_project_channel(self.bus))
+        self.assertTrue(shims.is_project_channel(self.proj / '.Gemini-Bus'))
+        self.assertFalse(shims.is_project_channel(self.bus))
 
     def test_fifo_for_non_git_parent(self):
         work = self.tmp / 'work'
@@ -857,18 +854,20 @@ class TestQueue(IsolatedBusTestCase):
             self.assertTrue(self.bw._schedule_pending())
             self.assertEqual(set(self.bw._active), {'parent', 'other'})
 
-    def test_schedule_checks_external_stop_unlocked_and_rechecks_event(self):
+    def test_schedule_checks_stop_unlocked_and_rechecks_event(self):
         self.db.insert(make_task_row(self.bus, self.proj, 'pending'))
 
-        def external_stop():
+        def check_stop_file():
             self.assertFalse(self.bw._lock._is_owned())
             self.bw._stop_event.set()
             return False
 
-        self.bw.external_stop = mock.Mock(side_effect=external_stop)
-        with mock.patch.object(self.bw, '_launch_reserved_pending') as start:
+        with (
+            mock.patch.object(self.bw, '_stop_file_targets_me', side_effect=check_stop_file) as check_stop,
+            mock.patch.object(self.bw, '_launch_reserved_pending') as start,
+        ):
             self.assertFalse(self.bw._schedule_pending())
-            self.bw.external_stop.assert_called_once()
+            check_stop.assert_called_once()
             start.assert_not_called()
 
     def test_nested_workspace_serialization_and_stop_timeout(self):
@@ -937,7 +936,7 @@ class TestQueue(IsolatedBusTestCase):
         self.bw._orphan_running_ids.add('orphan')
         log = Path(row['log_path'])
         cfg.atomic_write(log, 'partial output\n')
-        self.bw._handle_cancel(self.bus, {'target_id': 'ORPHAN'}, self.bus / 'in/receipt.json')
+        self.bw._handle_cancel(self.bus, {'id': 'ORPHAN'}, self.bus / 'in/receipt.json')
         saved = self.db.get('orphan')
         self.assertEqual((saved['status'], saved['error_code'], saved['exit_code']), ('cancelled', 'cancelled', -15))
         self.assertEqual(saved['log_bytes'], log.stat().st_size)
@@ -981,7 +980,7 @@ class TestQueue(IsolatedBusTestCase):
 
         def cancel(phase):
             active_at_phase[phase] = 'finished' in self.bw._active
-            self.bw._handle_cancel(self.bus, {'target_id': 'finished'}, self.bus / 'in' / f'{phase}.json')
+            self.bw._handle_cancel(self.bus, {'id': 'finished'}, self.bus / 'in' / f'{phase}.json')
 
         with (
             mock.patch.object(worker, 'run_task_process', return_value=result),
@@ -1011,7 +1010,7 @@ class TestQueue(IsolatedBusTestCase):
         self.bw._reload_channels(force=True)
         self.db.insert(make_task_row(self.bus, self.proj, 'done', status='completed'))
         path = self.bus / 'in/receipt.json'
-        cfg.atomic_write(path, {'action': 'cancel', 'target_id': 'done'})
+        cfg.atomic_write(path, {'action': 'cancel', 'id': 'done'})
         consume = self.bw._consume
         with (
             mock.patch.object(worker, 'time', wraps=time) as clock,
@@ -1448,7 +1447,8 @@ class TestQueue(IsolatedBusTestCase):
                     self.assertIs(signal.getsignal(signum), old)
 
     def test_run_forever_skips_signal_handlers_off_main_thread(self):
-        bw = worker.BusWorker(stop_fn=lambda: True)
+        bw = worker.BusWorker()
+        bw._stop_event.set()
         with (
             mock.patch.object(bw, '_ensure_private_dirs_acl'),
             mock.patch.object(signal, 'signal') as register,
@@ -1458,7 +1458,8 @@ class TestQueue(IsolatedBusTestCase):
             register.assert_not_called()
 
     def test_run_forever_writes_pid_file_pinned(self):
-        bw = worker.BusWorker(stop_fn=lambda: True)
+        bw = worker.BusWorker()
+        bw._stop_event.set()
         self.addCleanup(bw.db.close)
         with (
             mock.patch.object(worker.BusWorker, '_ensure_private_dirs_acl'),
@@ -1868,24 +1869,24 @@ class TestQueue(IsolatedBusTestCase):
         shims.sync_channel(self.ch)
         row = make_task_row(self.bus, self.proj, 'pub-pend', status='completed', exit_code=0)
         self.db.insert(row)
-        ch_key = self.bw._norm_path_key(self.ch)
+        ch_key = cfg.norm_path_key(self.ch)
         real_write = self.bw._write_channel_out
 
         # First publish to self.ch fails transiently -> queued in _pending_publish.
         def fail_proj(dest, tid, payload):
-            if self.bw._norm_path_key(dest) == ch_key:
+            if cfg.norm_path_key(dest) == ch_key:
                 return False
             return real_write(dest, tid, payload)
 
         with mock.patch.object(self.bw, '_write_channel_out', side_effect=fail_proj):
             self.bw._publish_task('pub-pend', extra_channel=self.ch)
         self.assertIn('pub-pend', self.bw._pending_publish)
-        self.assertIn(ch_key, {self.bw._norm_path_key(p) for p in self.bw._pending_publish['pub-pend'][0]})
+        self.assertIn(ch_key, {cfg.norm_path_key(p) for p in self.bw._pending_publish['pub-pend'][0]})
 
         # Subsequent publish to central bus only succeeds, yet MUST preserve pending self.ch retry!
         self.bw._publish_task('pub-pend')
         self.assertIn('pub-pend', self.bw._pending_publish)
-        self.assertIn(ch_key, {self.bw._norm_path_key(p) for p in self.bw._pending_publish['pub-pend'][0]})
+        self.assertIn(ch_key, {cfg.norm_path_key(p) for p in self.bw._pending_publish['pub-pend'][0]})
         self.assertFalse((self.ch / 'out/pub-pend.json').exists())
 
         # Retry succeeds once self.ch becomes writable.

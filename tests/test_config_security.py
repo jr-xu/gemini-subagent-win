@@ -702,7 +702,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
     def test_f14_config_retries_sharing_violations_and_recovers_at_same_mtime(self):
         bw = self._new_worker()
         bw._reload_channels()
-        good_mtime = bw._cfg_mtime_ns
+        good_mtime = bw._cfg_signature[0]
         busy = PermissionError('sharing violation')
         busy.winerror = 32
         with (
@@ -719,14 +719,14 @@ class TestConfigSecurity(IsolatedBusTestCase):
         os.utime(path, ns=(stamp, stamp))
         bw._reload_channels()
         self.assertTrue(bw.cfg['_config_error'])
-        self.assertEqual(bw._cfg_mtime_ns, good_mtime)
+        self.assertEqual(bw._cfg_signature[0], good_mtime)
         cfg_mod.atomic_write(path, {'max_workers': 3})
         os.utime(path, ns=(stamp, stamp))
         bw._last_scan -= 2  # Advance past the scan throttle without forcing a reload.
         bw._reload_channels()
         self.assertNotIn('_config_error', bw.cfg)
         self.assertEqual(bw.cfg['max_workers'], 3)
-        self.assertEqual(bw._cfg_mtime_ns, path.stat().st_mtime_ns)
+        self.assertEqual(bw._cfg_signature[0], path.stat().st_mtime_ns)
 
     def test_f25_line_range_while_log_open_for_write(self):
         shims_mod.sync_channel(self.bus)
@@ -808,25 +808,31 @@ class TestConfigSecurity(IsolatedBusTestCase):
         with self.assertRaises(ValueError):
             bw.db.update('caseid', **{'bad column': 'failed'})
 
-    def test_f25_reply_source_schema_and_legacy_upgrade(self):
+    def test_f25_dock_schema_cleanup_and_expected_statuses(self):
         with db_mod.BusDB(cfg_mod.DB_FILE) as db:
-            cols = {r['name']: r for r in db._conn.execute('PRAGMA table_info(dock_tasks)')}
-            source = cols['reply_source']
-            self.assertEqual((source['type'], source['notnull'], source['dflt_value']), ('TEXT', 1, "''"))
-            db.create_dock_task({'task_id': 'example', 'reply_source': 'uia'})
-            self.assertEqual(db.get_dock_task('example')['reply_source'], 'uia')
-            db._conn.execute('ALTER TABLE dock_tasks DROP COLUMN reply_source')
+            self.assertFalse(hasattr(db, 'list_dock_tasks'))
+            self.assertFalse(hasattr(db, 'finish_dock_task'))
+            session_cols = {r['name'] for r in db._conn.execute('PRAGMA table_info(dock_sessions)')}
+            task_cols = {r['name'] for r in db._conn.execute('PRAGMA table_info(dock_tasks)')}
+            indexes = {r[0] for r in db._conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            self.assertNotIn('use_bus', session_cols)
+            self.assertNotIn('mode', session_cols)
+            self.assertNotIn('mode', task_cols)
+            self.assertNotIn('reply_source', task_cols)
+            self.assertNotIn('idx_dock_sessions_conv', indexes)
+            db.create_dock_task({'task_id': 'example', 'status': 'queued'})
+            self.assertFalse(db.update_dock_task('example', expected_statuses=('running',), summary='skip'))
+            self.assertTrue(db.update_dock_task('example', expected_statuses=('queued', 'running'), status='failed'))
+            self.assertEqual(db.get_dock_task('example')['status'], 'failed')
+            db._conn.execute('ALTER TABLE dock_tasks DROP COLUMN ambiguous')
             self.assertFalse(db._is_schema_ready_locked(db._conn))
 
         with db_mod.BusDB(cfg_mod.DB_FILE) as db:
             self.assertTrue(db._is_schema_ready_locked(db._conn))
-            self.assertEqual(db.get_dock_task('example')['reply_source'], '')
-            self.assertTrue(db.update_dock_task('example', reply_source='result_file'))
-            db._init_schema()
-            self.assertEqual(db.get_dock_task('example')['reply_source'], 'result_file')
+            self.assertEqual(db.get_dock_task('example')['ambiguous'], 0)
 
     def test_f25_commit_reply_and_session_turn_roll_back_together(self):
-        reply = dict(reply_text='answer', reply_source='uia', summary='done', finished_at=cfg_mod.utc_now())
+        reply = dict(reply_text='answer', summary='done', finished_at=cfg_mod.utc_now())
         with db_mod.BusDB(cfg_mod.DB_FILE) as db:
             db.create_dock_session({'session_id': 'example', 'turns': 4})
             db.create_dock_task({'task_id': 'active', 'session_id': 'example', 'model': 'original'})
@@ -835,22 +841,21 @@ class TestConfigSecurity(IsolatedBusTestCase):
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'turn failed'):
                 db.commit_dock_reply('active', **reply)
             row = db.get_dock_task('active')
-            self.assertEqual((row['status'], row['reply_text'], row['reply_source']), ('running', '', ''))
+            self.assertEqual((row['status'], row['reply_text']), ('running', ''))
             self.assertEqual(db.get_dock_session('example')['turns'], 4)
             db._conn.execute('DROP TRIGGER fail_turn')
-            # Also exercise a legacy schema on the already-open connection.
-            db._conn.execute('ALTER TABLE dock_tasks DROP COLUMN reply_source')
+            # Also exercise a missing column migration on the already-open connection.
+            db._conn.execute('ALTER TABLE dock_tasks DROP COLUMN ambiguous')
             self.assertEqual(db.commit_dock_reply('active', **reply), (True, 5))
             self.assertEqual(db.commit_dock_reply('active', **reply, reconcile=True), (False, None))
             row = db.get_dock_task('active')
             self.assertEqual({k: row[k] for k in reply}, reply)
-            self.assertEqual((row['status'], row['model'], row['mode']), ('completed', 'original', 'task'))
+            self.assertEqual((row['status'], row['model']), ('completed', 'original'))
             session = db.get_dock_session('example')
             self.assertEqual((session['turns'], session['updated_at']), (5, reply['finished_at']))
 
     def test_f25_commit_reply_reconciliation_rules(self):
-        reply = dict(reply_text='answer', reply_source='result_file', summary='done',
-                     finished_at=cfg_mod.utc_now(), model='new')
+        reply = dict(reply_text='answer', summary='done', finished_at=cfg_mod.utc_now(), model='new')
         cases = (
             ('queued', '', '', True, False),
             ('needs_approval', '', '', False, True),
@@ -989,11 +994,15 @@ class TestConfigSecurity(IsolatedBusTestCase):
     def test_f37_log_handle_tag_checked_before_truncation(self):
         log = self.bus / 'handle.log'
         log.write_bytes(b'original')
+        real_query = exec_mod._kernel32.GetFileInformationByHandleEx
 
         def query_tag(handle, info_class, ptr, size):
-            info = ctypes.cast(ptr, ctypes.POINTER(exec_mod._FILE_ATTRIBUTE_TAG_INFO)).contents
-            info.FileAttributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
-            info.ReparseTag = tag
+            if not real_query(handle, info_class, ptr, size):
+                return 0
+            info = ctypes.cast(ptr, ctypes.POINTER(cfg_mod._FILE_ATTRIBUTE_TAG_INFO)).contents
+            if not (info.FileAttributes & stat.FILE_ATTRIBUTE_DIRECTORY):
+                info.FileAttributes |= stat.FILE_ATTRIBUTE_REPARSE_POINT
+                info.ReparseTag = tag
             return 1
 
         with mock.patch.object(exec_mod._kernel32, 'GetFileInformationByHandleEx', side_effect=query_tag):
@@ -1247,7 +1256,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
         handoff.mkdir(parents=True)
         result = handoff / 'result.md'
         result.touch()
-        self.assertTrue(shims_mod._is_project_channel(channel))
+        self.assertTrue(shims_mod.is_project_channel(channel))
         with db_mod.BusDB(cfg_mod.DB_FILE) as db:
             db.create_dock_task({
                 'task_id': handoff.name, 'status': 'completed', 'result_path': str(result),
@@ -1399,7 +1408,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
             mock.patch.object(sys, 'executable', str(self.tmp / '.venv/Scripts/python.exe')),
             mock.patch.object(cfg_mod, '_installed_python_candidates', return_value=[spoof, py]),
             mock.patch.object(subprocess, 'run', side_effect=AssertionError('unexpected executable probe')),
-            mock.patch.object(startup_mod, 'check_startup_app_root_acl', return_value={'ok': False}),
+            mock.patch.object(startup_mod, 'check_app_root_acl', return_value={'ok': False}),
         ):
             self.assertEqual(cfg_mod.discover_python(execute_probe=False), py)
             self.assertEqual(cfg_mod.discover_pythonw(), pyw)
@@ -1636,6 +1645,17 @@ class TestConfigSecurity(IsolatedBusTestCase):
             kernel.WaitForSingleObject.assert_not_called()
             kernel.GetExitCodeProcess.assert_called_once()
             kernel.CloseHandle.assert_called_once_with(42)
+
+        with mock.patch.object(cfg_mod, '_process_token_win32', return_value='filetime:0000000000000001'):
+            self.assertTrue(cfg_mod._is_pid_alive_win32(123))
+            self.assertTrue(cfg_mod._is_pid_alive_win32(123, ''))
+            self.assertTrue(cfg_mod._is_pid_alive_win32(123, 'filetime:0000000000000001'))
+            self.assertFalse(cfg_mod._is_pid_alive_win32(123, 'filetime:0000000000000002'))
+            self.assertFalse(cfg_mod._is_pid_alive_win32(123, 'legacy-random-token'))
+        with mock.patch.object(cfg_mod, '_process_token_win32', return_value=''):
+            self.assertTrue(cfg_mod._is_pid_alive_win32(123, 'filetime:0000000000000001'))
+        with mock.patch.object(cfg_mod, '_process_token_win32', return_value=None):
+            self.assertFalse(cfg_mod._is_pid_alive_win32(123, ''))
 
     def test_f49_registry_path_win32_identity_and_process_token_access_denied(self):
         # 1. read_registry_path (unmocked real function, mocking winreg)
@@ -1950,7 +1970,7 @@ class TestConfigSecurity(IsolatedBusTestCase):
         # 3. check_file_acl_private passes on private file, fails closed on broad read/write ACE or untrusted owner
         ok_res = cfg_mod.check_file_acl_private(legit_exe)
         self.assertTrue(ok_res['ok'], ok_res)
-        self.assertRegex(ok_res['owner_sid'], r'^S-1-\d+-')
+        self.assertNotIn('owner_sid', ok_res)
         self.assertEqual(ok_res['warnings'], [])
 
         for perm in ('R', 'F'):

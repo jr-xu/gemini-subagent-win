@@ -40,8 +40,100 @@ class _OVERLAPPED(ctypes.Structure):
     ]
 
 
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ('dwSize', wintypes.DWORD),
+        ('cntUsage', wintypes.DWORD),
+        ('th32ProcessID', wintypes.DWORD),
+        ('th32DefaultHeapID', ctypes.c_size_t),
+        ('th32ModuleID', wintypes.DWORD),
+        ('cntThreads', wintypes.DWORD),
+        ('th32ParentProcessID', wintypes.DWORD),
+        ('pcPriClassBase', wintypes.LONG),
+        ('dwFlags', wintypes.DWORD),
+        ('szExeFile', wintypes.WCHAR * 260),
+    ]
+
+
+_ENUM_WINDOWS_PROC = (
+    ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM) if os.name == 'nt' else None
+)
+
 _dll_lock = threading.Lock()
 _dlls: dict[str, ctypes.WinDLL] = {}
+
+
+def _init_kernel32_dll(dll: ctypes.WinDLL) -> None:
+    dll.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    dll.OpenProcess.restype = wintypes.HANDLE
+    dll.GetExitCodeProcess.argtypes = (wintypes.HANDLE, wintypes.PDWORD)
+    dll.GetExitCodeProcess.restype = wintypes.BOOL
+    dll.CloseHandle.argtypes = (wintypes.HANDLE,)
+    dll.CloseHandle.restype = wintypes.BOOL
+    dll.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    dll.GetProcessTimes.restype = wintypes.BOOL
+    dll.LockFileEx.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(_OVERLAPPED),
+    )
+    dll.LockFileEx.restype = wintypes.BOOL
+    dll.UnlockFileEx.argtypes = (
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
+    )
+    dll.UnlockFileEx.restype = wintypes.BOOL
+    dll.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    dll.CreateFileW.restype = wintypes.HANDLE
+    dll.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    dll.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    dll.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    dll.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    dll.GetLongPathNameW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    dll.GetLongPathNameW.restype = wintypes.DWORD
+    dll.GetCurrentProcess.argtypes = ()
+    dll.GetCurrentProcess.restype = wintypes.HANDLE
+    dll.LocalFree.argtypes = (ctypes.c_void_p,)
+    dll.LocalFree.restype = ctypes.c_void_p
+    dll.GetWindowsDirectoryW.argtypes = (wintypes.LPWSTR, wintypes.UINT)
+    dll.GetWindowsDirectoryW.restype = wintypes.UINT
+    dll.GetCurrentThreadId.argtypes = ()
+    dll.GetCurrentThreadId.restype = wintypes.DWORD
+    dll.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    dll.WaitForSingleObject.restype = wintypes.DWORD
+    dll.CreateProcessW.argtypes = (
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.LPVOID, wintypes.LPVOID,
+        wintypes.BOOL, wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
+        wintypes.LPVOID, wintypes.LPVOID,
+    )
+    dll.CreateProcessW.restype = wintypes.BOOL
+    dll.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    dll.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    dll.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
+    dll.Process32FirstW.restype = wintypes.BOOL
+    dll.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
+    dll.Process32NextW.restype = wintypes.BOOL
+    dll.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+    dll.CreateJobObjectW.restype = wintypes.HANDLE
+    dll.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    dll.SetInformationJobObject.restype = wintypes.BOOL
+    dll.QueryInformationJobObject.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    )
+    dll.QueryInformationJobObject.restype = wintypes.BOOL
+    dll.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    dll.AssignProcessToJobObject.restype = wintypes.BOOL
+    dll.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    dll.TerminateJobObject.restype = wintypes.BOOL
+    dll.ResumeThread.argtypes = (wintypes.HANDLE,)
+    dll.ResumeThread.restype = wintypes.DWORD
+    dll.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    dll.OpenThread.restype = wintypes.HANDLE
+    dll.CancelSynchronousIo.argtypes = (wintypes.HANDLE,)
+    dll.CancelSynchronousIo.restype = wintypes.BOOL
+    dll.CancelIoEx.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
+    dll.CancelIoEx.restype = wintypes.BOOL
 
 
 def _win_dll(name: str) -> ctypes.WinDLL:
@@ -50,52 +142,7 @@ def _win_dll(name: str) -> ctypes.WinDLL:
             return _dlls[name]
         dll = ctypes.WinDLL(name, use_last_error=True)
         if name == 'kernel32':
-            dll.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-            dll.OpenProcess.restype = wintypes.HANDLE
-            dll.GetExitCodeProcess.argtypes = (wintypes.HANDLE, wintypes.PDWORD)
-            dll.GetExitCodeProcess.restype = wintypes.BOOL
-            dll.CloseHandle.argtypes = (wintypes.HANDLE,)
-            dll.CloseHandle.restype = wintypes.BOOL
-            dll.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
-            dll.GetProcessTimes.restype = wintypes.BOOL
-            dll.LockFileEx.argtypes = (
-                wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
-                ctypes.POINTER(_OVERLAPPED),
-            )
-            dll.LockFileEx.restype = wintypes.BOOL
-            dll.UnlockFileEx.argtypes = (
-                wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
-            )
-            dll.UnlockFileEx.restype = wintypes.BOOL
-            dll.CreateFileW.argtypes = (
-                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-            )
-            dll.CreateFileW.restype = wintypes.HANDLE
-            dll.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
-            dll.GetFileInformationByHandleEx.restype = wintypes.BOOL
-            dll.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
-            dll.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-            dll.GetLongPathNameW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
-            dll.GetLongPathNameW.restype = wintypes.DWORD
-            dll.GetCurrentProcess.argtypes = ()
-            dll.GetCurrentProcess.restype = wintypes.HANDLE
-            dll.LocalFree.argtypes = (ctypes.c_void_p,)
-            dll.LocalFree.restype = ctypes.c_void_p
-            dll.GetWindowsDirectoryW.argtypes = (wintypes.LPWSTR, wintypes.UINT)
-            dll.GetWindowsDirectoryW.restype = wintypes.UINT
-            dll.GetCurrentThreadId.argtypes = ()
-            dll.GetCurrentThreadId.restype = wintypes.DWORD
-            dll.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-            dll.WaitForSingleObject.restype = wintypes.DWORD
-            dll.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
-            dll.TerminateProcess.restype = wintypes.BOOL
-            dll.CreateProcessW.argtypes = (
-                wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.LPVOID, wintypes.LPVOID,
-                wintypes.BOOL, wintypes.DWORD, wintypes.LPVOID, wintypes.LPCWSTR,
-                wintypes.LPVOID, wintypes.LPVOID,
-            )
-            dll.CreateProcessW.restype = wintypes.BOOL
+            _init_kernel32_dll(dll)
         elif name == 'advapi32':
             dll.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.PHANDLE)
             dll.OpenProcessToken.restype = wintypes.BOOL
@@ -187,8 +234,7 @@ def _win_dll(name: str) -> ctypes.WinDLL:
             dll.GetWindowRect.restype = wintypes.BOOL
             dll.GetForegroundWindow.argtypes = ()
             dll.GetForegroundWindow.restype = wintypes.HWND
-            enum_proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-            dll.EnumWindows.argtypes = (enum_proc_t, wintypes.LPARAM)
+            dll.EnumWindows.argtypes = (_ENUM_WINDOWS_PROC, wintypes.LPARAM)
             dll.EnumWindows.restype = wintypes.BOOL
             dll.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
             dll.AttachThreadInput.restype = wintypes.BOOL
@@ -227,6 +273,22 @@ def _strip_extended_prefix(path_str: str | os.PathLike[str]) -> str:
     return raw
 
 
+def _normalized_dir(path: Path | str) -> Path:
+    return Path(os.path.abspath(_strip_extended_prefix(path)))
+
+
+def resolve_clean(path: Path | str, *, strict: bool = False) -> Path:
+    return Path(_strip_extended_prefix(Path(_strip_extended_prefix(path)).resolve(strict=strict)))
+
+
+def norm_path_key(path: Path | str) -> str:
+    cleaned = _strip_extended_prefix(str(path).strip()) if isinstance(path, str) else _strip_extended_prefix(path)
+    if not cleaned:
+        return ''
+    resolved = _strip_extended_prefix(Path(cleaned).resolve(strict=False)).casefold()
+    return resolved if re.fullmatch(r'[a-z]:\\', resolved) else resolved.rstrip('\\')
+
+
 def is_name_surrogate_reparse_tag(tag: int) -> bool:
     return tag == 0 or bool(tag & 0x20000000) or tag in (
         getattr(stat, 'IO_REPARSE_TAG_SYMLINK', 0xA000000C),
@@ -246,7 +308,7 @@ def is_name_surrogate_reparse(info: os.stat_result) -> bool:
 
 def _expand_short_path_safe(path: Path) -> Path:
     """Expand Windows 8.3 short names after lstat-verifying no component is a name-surrogate reparse point."""
-    p = Path(os.path.abspath(_strip_extended_prefix(path)))
+    p = _normalized_dir(path)
     if os.name != 'nt' or not p.anchor:
         return p
     existing = Path(p.anchor)
@@ -287,7 +349,6 @@ STATE_DIR = _expand_short_path_safe(Path(os.path.expanduser(_state_override))) i
 CENTRAL_BUS_DIR = _expand_short_path_safe(Path(os.path.expanduser(_central_override))) if _central_override else APP_ROOT / 'bus'
 CONFIG_FILE = STATE_DIR / 'config.json'
 CONFIG_LOCK_FILE = STATE_DIR / 'config.lock'
-_DEFAULT_CONFIG_LOCK_FILE = CONFIG_LOCK_FILE
 DB_FILE = STATE_DIR / 'bus.db'
 LOCK_FILE = STATE_DIR / 'worker.lock'
 PID_FILE = STATE_DIR / 'worker.pid'
@@ -298,6 +359,8 @@ WORKER_LOG = STATE_DIR / 'worker.log'
 TASK_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 CHANNEL_SUBDIR = '.gemini-bus'
 DOCK_LOGS_SUBDIR = 'dock_logs'
+DEFAULT_DOCK_MODEL = 'neon'
+SUPPORTED_DOCK_MODELS = ('auto', 'helium', 'neon', 'carbon')
 ENV_IN_HOST_COMMAND = 'GEMINI_BUS_IN_HOST_COMMAND'
 ENV_HOST_TASK_ID = 'GEMINI_BUS_HOST_TASK_ID'
 ENV_ALLOW_NESTED = 'GEMINI_SUBAGENT_ALLOW_NESTED'
@@ -372,8 +435,8 @@ def _process_token_win32(pid: int) -> str | None:
 
 def _is_pid_alive_win32(pid: int, owner_token: str = '') -> bool:
     token = _process_token_win32(pid)
-    # Old rows have random tokens. Access denied is not evidence of exit.
-    return token is not None and (not token or not owner_token.startswith('filetime:') or token == owner_token)
+    # Access denied returns '' (not evidence of exit); empty owner_token checks liveness only.
+    return token is not None and (not token or not owner_token or token == owner_token)
 
 
 def utc_now() -> str:
@@ -393,7 +456,7 @@ def retry_fs(fn, *args, **kwargs):
 
 def assert_real_dir_ancestors(path: Path | str) -> Path:
     """Validate all existing directory components of *path* without creating any directories."""
-    p = Path(os.path.abspath(_strip_extended_prefix(path)))
+    p = _normalized_dir(path)
     cur = Path(p.anchor) if p.anchor else Path('.')
     for part in p.parts[1:] if p.anchor else p.parts:
         cur = cur / part
@@ -407,7 +470,7 @@ def assert_real_dir_ancestors(path: Path | str) -> Path:
 
 def ensure_real_dir(path: Path) -> Path:
     """Create directory safely while rejecting any pre-existing symlink/junction along the path."""
-    path = Path(os.path.abspath(_strip_extended_prefix(path)))
+    path = _normalized_dir(path)
     # Check every existing component from root downward BEFORE calling mkdir
     cur = Path(path.anchor) if path.anchor else Path('.')
     for part in path.parts[1:] if path.anchor else path.parts:
@@ -584,7 +647,7 @@ _config_lock_state = threading.local()
 
 @contextmanager
 def config_lock(timeout: float = 5.0):
-    lock = CONFIG_LOCK_FILE if CONFIG_LOCK_FILE is not _DEFAULT_CONFIG_LOCK_FILE else STATE_DIR / 'config.lock'
+    lock = CONFIG_LOCK_FILE
     # attach/detach may call load_config() under this lock on first use.
     previous = getattr(_config_lock_state, 'held', None)
     if previous == lock:
@@ -660,6 +723,24 @@ def _is_unsafe_reparse_target(target: str) -> bool:
     if raw.startswith(('\\??\\', '\\\\?\\')):
         return not re.match(r'[A-Za-z]:\\', raw[4:])
     return raw.startswith('\\')
+
+
+def _parse_local_path(
+    raw: object, *, allow_root: bool = True, normpath: bool = False,
+) -> tuple[Path | None, str]:
+    if not isinstance(raw, str) or not raw.strip() or '\0' in raw:
+        return None, 'empty'
+    stripped = raw.strip().replace('/', '\\')
+    if stripped.startswith('\\??\\') or _is_unsafe_reparse_target(stripped):
+        return None, 'unsafe'
+    p = Path(_strip_extended_prefix(stripped))
+    if not _is_local_drive_path(p):
+        return None, 'not_local'
+    if normpath:
+        p = Path(os.path.normpath(p))
+    if not allow_root and p.parent == p:
+        return None, 'root'
+    return p, ''
 
 
 def _check_reparse_targets_safe(path: Path, max_hops: int = 16) -> tuple[bool, str]:
@@ -741,17 +822,15 @@ def normalize_config(raw: dict | None = None) -> dict:
         seen: set[str] = set()
         clean: list[str] = []
         for item in cfg[key]:
-            if not isinstance(item, str) or not item.strip() or '\0' in item:
-                raise ValueError(f'{key} 必须是路径字符串列表')
-            stripped = item.strip().replace('/', '\\')
-            if stripped.startswith('\\??\\') or _is_unsafe_reparse_target(stripped):
-                raise ValueError(f'{key} 不允许网络共享、设备路径或卷挂载点')
-            p = Path(_strip_extended_prefix(stripped))
-            if not _is_local_drive_path(p):
+            p, reason = _parse_local_path(item, allow_root=(key != 'attached_projects'), normpath=True)
+            if p is None:
+                if reason == 'empty':
+                    raise ValueError(f'{key} 必须是路径字符串列表')
+                if reason == 'unsafe':
+                    raise ValueError(f'{key} 不允许网络共享、设备路径或卷挂载点')
+                if reason == 'root':
+                    raise ValueError('attached_projects 不允许盘符根目录')
                 raise ValueError(f'{key} 仅接受本地绝对路径')
-            p = Path(os.path.normpath(p))
-            if key == 'attached_projects' and p.parent == p:
-                raise ValueError('attached_projects 不允许盘符根目录')
             norm = str(p)
             if norm.casefold() not in seen:
                 seen.add(norm.casefold())
@@ -822,6 +901,24 @@ class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
     ]
 
 
+def _check_handle_not_surrogate_reparse(handle: int, *, expect_dir: bool = False, strict: bool = False) -> bool:
+    """Return True iff *handle* matches *expect_dir* and is not a name-surrogate reparse point."""
+    kernel = _win_dll('kernel32')
+    tag_info = _FILE_ATTRIBUTE_TAG_INFO()
+    if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag_info), ctypes.sizeof(tag_info)):
+        err = ctypes.get_last_error()
+        if strict or err not in (1, 50):  # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
+            raise ctypes.WinError(err)
+        return True
+    is_dir = bool(tag_info.FileAttributes & stat.FILE_ATTRIBUTE_DIRECTORY)
+    if is_dir != expect_dir:
+        return False
+    return not (
+        tag_info.FileAttributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        and is_name_surrogate_reparse_tag(tag_info.ReparseTag)
+    )
+
+
 def _open_directory_handle(kernel, path: Path) -> int:
     # FILE_LIST_DIRECTORY, share read/write, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
     for attempt in range(5):
@@ -836,7 +933,7 @@ def _open_directory_handle(kernel, path: Path) -> int:
 
 def pin_real_dir(path: Path, stack: ExitStack) -> bool:
     """Hold a real directory without FILE_SHARE_DELETE until the caller exits."""
-    path = Path(os.path.abspath(_strip_extended_prefix(path)))
+    path = _normalized_dir(path)
     if os.name != 'nt':
         st = path.lstat()
         return not is_name_surrogate_reparse(st) and stat.S_ISDIR(st.st_mode)
@@ -857,15 +954,7 @@ def pin_real_dir(path: Path, stack: ExitStack) -> bool:
     handle = _open_directory_handle(kernel, path)
     registered = False
     try:
-        tag_info = _FILE_ATTRIBUTE_TAG_INFO()
-        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(tag_info), ctypes.sizeof(tag_info)):
-            err = ctypes.get_last_error()
-            if err not in (1, 50):  # ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
-                raise ctypes.WinError(err)
-        elif not (tag_info.FileAttributes & stat.FILE_ATTRIBUTE_DIRECTORY) or (
-            tag_info.FileAttributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            and is_name_surrogate_reparse_tag(tag_info.ReparseTag)
-        ):
+        if not _check_handle_not_surrogate_reparse(handle, expect_dir=True, strict=False):
             return False
         # Verify every component is a real directory before expanding 8.3 short names.
         if not all(_is_real_dir(p) for p in (*reversed(path.parents), path)):
@@ -910,6 +999,35 @@ def _check_removal_dirs(path: Path) -> None:
             raise ValueError(f'拒绝清理符号链接、联接点或非目录: {cur}')
 
 
+def _clear_readonly_attr(path: Path, st: os.stat_result) -> None:
+    if not is_name_surrogate_reparse(st) and getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_READONLY:
+        with suppress(OSError):
+            os.chmod(path, stat.S_IWRITE)
+
+
+def unlink_inbox_entry(path: Path, st: os.stat_result | None = None) -> bool:
+    """Safely remove an inbox file, symlink, or junction (never a junction's contents or a real directory)."""
+    if st is None:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return False
+    if is_name_surrogate_reparse(st):
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                retry_fs(path.rmdir)  # Remove a junction itself, never its contents.
+            except FileNotFoundError:
+                return False
+            return True
+        retry_fs(path.unlink, missing_ok=True)
+        return True
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(f'拒绝删除普通目录: {path}')
+    _clear_readonly_attr(path, st)
+    retry_fs(path.unlink, missing_ok=True)
+    return True
+
+
 def safe_unlink_real_file(path: Path, *, expected_dir: Path | None = None) -> bool:
     path = Path(path)
     if expected_dir is not None and path.parent != expected_dir:
@@ -924,9 +1042,7 @@ def safe_unlink_real_file(path: Path, *, expected_dir: Path | None = None) -> bo
             st = path.lstat()
             if is_name_surrogate_reparse(st) or not stat.S_ISREG(st.st_mode):
                 return False
-            if getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_READONLY:
-                with suppress(OSError):
-                    os.chmod(path, stat.S_IWRITE)
+            _clear_readonly_attr(path, st)
             retry_fs(path.unlink)
             return True
     except (OSError, ValueError):
@@ -1096,11 +1212,8 @@ def _host_path_entries(entries: list[str]):
         cwd = None
     seen: set[Path] = set()
     for entry in entries:
-        raw = entry.strip().strip('"')
-        if not raw or '\0' in raw or raw.replace('/', '\\').startswith('\\??\\') or _is_unsafe_reparse_target(raw):
-            continue
-        path = Path(os.path.normpath(_strip_extended_prefix(raw)))
-        if not _is_local_drive_path(path) or path == cwd or path in seen or _is_ephemeral_shim(path):
+        path, _ = _parse_local_path(entry.strip().strip('"'), normpath=True)
+        if path is None or path == cwd or path in seen or _is_ephemeral_shim(path):
             continue
         seen.add(path)
         yield path
@@ -1112,42 +1225,58 @@ def trusted_host_path(registry_path: list[str] | None = None) -> str:
     return os.pathsep.join(map(str, _host_path_entries(registry + env_path.split(os.pathsep))))
 
 
-def _is_trusted_candidate_file(cand: Path, *, exclude_project_bins: bool = True) -> bool:
-    raw = str(cand).strip()
-    if not raw or '\0' in raw or raw.replace('/', '\\').startswith('\\??\\') or _is_unsafe_reparse_target(raw):
-        return False
-    p = Path(_strip_extended_prefix(raw))
-    if not _is_local_drive_path(p) or _is_ephemeral_shim(p):
-        return False
-    if exclude_project_bins and _is_project_bin(p.parent):
-        return False
-    safe, _ = _check_reparse_targets_safe(p)
-    if not safe:
-        return False
-    try:
-        real = Path(_strip_extended_prefix(p.resolve(strict=True)))
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if not _is_local_drive_path(real) or _is_ephemeral_shim(real):
-        return False
-    if exclude_project_bins and _is_project_bin(real.parent):
-        return False
-    return real.is_file()
-
-
-def _which_trusted(
-    exe_names: tuple[str, ...], search_path: str | None = None, *, exclude_project_bins: bool = False,
+def _resolve_trusted_file(
+    cand: Path,
+    *,
+    allow_reparse: bool = True,
+    expand_short: bool = False,
+    reject_store_stub: bool = False,
+    reject_input_untrusted: bool = False,
 ) -> Path | None:
-    if search_path is None:
-        search_path = os.environ.get('PATH') or os.environ.get('Path') or ''
+    if not allow_reparse:
+        if not _is_real_regular_file(cand):
+            return None
+        real = Path(_strip_extended_prefix(cand))
+    else:
+        p, _ = _parse_local_path(str(cand))
+        if p is None:
+            return None
+        if reject_input_untrusted and (_is_ephemeral_shim(p) or _is_project_bin(p.parent)):
+            return None
+        if not _check_reparse_targets_safe(p)[0]:
+            return None
+        try:
+            real = resolve_clean(p, strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return None
+    if expand_short:
+        real = _expand_short_path_safe(real)
+    if not _is_local_drive_path(real) or '..' in real.parts:
+        return None
+    if allow_reparse:
+        if expand_short:
+            if not _is_real_regular_file(real):
+                return None
+        elif not real.is_file():
+            return None
+    if _is_ephemeral_shim(real) or _is_project_bin(real.parent):
+        return None
+    if reject_store_stub and _is_store_stub(real):
+        return None
+    return real
+
+
+def _is_trusted_candidate_file(cand: Path) -> bool:
+    return _resolve_trusted_file(cand, reject_input_untrusted=True) is not None
+
+
+def _which_trusted(exe_names: tuple[str, ...], search_path: str) -> Path | None:
     for entry in _host_path_entries(search_path.split(os.pathsep)):
-        if exclude_project_bins and _is_project_bin(entry):
+        if _is_project_bin(entry):
             continue
         for name in exe_names:
             cand = entry / name
-            if name.lower().startswith('python') and _is_store_stub(cand):
-                continue
-            if _is_trusted_candidate_file(cand, exclude_project_bins=exclude_project_bins):
+            if _is_trusted_candidate_file(cand):
                 return cand
     return None
 
@@ -1228,42 +1357,36 @@ def _is_pythonw_pe_311_plus(path: Path) -> bool:
 
 
 def _is_real_regular_file(path: Path) -> bool:
-    if not _is_local_drive_path(path) or '..' in path.parts:
+    raw = str(path)
+    if not raw or '\0' in raw:
         return False
-    for cur in (*reversed(path.parents), path):
+    raw_bs = raw.replace('/', '\\')
+    if raw_bs.startswith('\\??\\') or _is_unsafe_reparse_target(raw_bs):
+        return False
+    norm = Path(_strip_extended_prefix(raw))
+    if not _is_local_nonroot_path(norm) or '..' in norm.parts:
+        return False
+    for cur in (*reversed(norm.parents), norm):
         try:
             st = cur.lstat()
         except OSError:
             return False
         if is_name_surrogate_reparse(st):
             return False
-        if cur == path:
+        if cur == norm:
             return stat.S_ISREG(st.st_mode)
         if not stat.S_ISDIR(st.st_mode):
             return False
     return False
 
 
-def _resolve_trusted_python_exe(cand: Path, *, allow_project_bin: bool = False) -> Path | None:
-    raw = str(cand).strip()
-    if not raw or '\0' in raw or raw.replace('/', '\\').startswith('\\??\\') or _is_unsafe_reparse_target(raw):
+def _resolve_trusted_python_exe(
+    cand: Path, *, allow_reparse: bool = True, exe_re: re.Pattern[str] | None = None,
+) -> Path | None:
+    real = _resolve_trusted_file(cand, allow_reparse=allow_reparse, expand_short=True, reject_store_stub=True)
+    if real is None:
         return None
-    p = Path(_strip_extended_prefix(raw))
-    if not _is_local_drive_path(p):
-        return None
-    safe, _ = _check_reparse_targets_safe(p)
-    if not safe:
-        return None
-    try:
-        real = Path(_strip_extended_prefix(p.resolve(strict=True)))
-    except (OSError, RuntimeError, ValueError):
-        return None
-    real = _expand_short_path_safe(real)
-    if not _is_real_regular_file(real):
-        return None
-    if _is_store_stub(real) or _is_ephemeral_shim(real):
-        return None
-    if not allow_project_bin and _is_project_bin(real.parent):
+    if exe_re is not None and not exe_re.fullmatch(real.name):
         return None
     return real
 
@@ -1402,14 +1525,14 @@ def discover_pythonw() -> Path | None:
 def discover_pwsh(search_path: str | None = None) -> Path | None:
     """Find PowerShell 7 if natively installed, else built-in Windows PowerShell 5.1."""
     path = search_path if search_path is not None else trusted_host_path()
-    found = _which_trusted(('pwsh.exe',), path, exclude_project_bins=True)
+    found = _which_trusted(('pwsh.exe',), path)
     if found:
         return found
     pf_raw = (os.environ.get('ProgramFiles', r'C:\Program Files') or '').strip()
     if pf_raw:
         pf = Path(_strip_extended_prefix(pf_raw))
         for cand in (pf / 'PowerShell' / '7' / 'pwsh.exe', pf / 'PowerShell' / '7-preview' / 'pwsh.exe'):
-            if _is_trusted_candidate_file(cand, exclude_project_bins=True):
+            if _is_trusted_candidate_file(cand):
                 return cand
     return system_powershell_exe()
 
@@ -1417,7 +1540,7 @@ def discover_pwsh(search_path: str | None = None) -> Path | None:
 def discover_node(search_path: str | None = None) -> Path | None:
     """Find native Node.js (PATH, Program Files, Volta, nvm)."""
     path = search_path if search_path is not None else trusted_host_path()
-    found = _which_trusted(('node.exe',), path, exclude_project_bins=True)
+    found = _which_trusted(('node.exe',), path)
     if found:
         return found
     cands: list[Path] = []
@@ -1431,7 +1554,7 @@ def discover_node(search_path: str | None = None) -> Path | None:
     if local_raw:
         cands.append(Path(_strip_extended_prefix(local_raw)) / 'Volta' / 'bin' / 'node.exe')
     for cand in cands:
-        if _is_trusted_candidate_file(cand, exclude_project_bins=True):
+        if _is_trusted_candidate_file(cand):
             return cand
     return None
 
@@ -1534,7 +1657,7 @@ def detect_tools(registry_path: list[str] | None = None) -> dict[str, str]:
         if name in tools:
             continue
         names = npm_names if name == 'npm' else (f'{name}.exe',)
-        found = _which_trusted(names, host_path, exclude_project_bins=True)
+        found = _which_trusted(names, host_path)
         if found:
             tools[name] = str(found)
     return tools
@@ -1612,10 +1735,6 @@ def _lookup_sid_principal(ptr: ctypes.c_void_p, sid: str) -> str:
     ) and name.value:
         return f'{domain.value}\\{name.value}' if domain.value else name.value
     return sid
-
-
-def _normalized_dir(path: Path) -> Path:
-    return Path(os.path.abspath(_strip_extended_prefix(path)))
 
 
 def _is_private_dir_path(target: Path) -> bool:
@@ -1821,15 +1940,13 @@ def _check_owner_sid(target: Path, warnings: list[str], *, check_read: bool) -> 
 
 def check_file_acl_private(path: Path) -> dict:
     """Fail-closed read-only check that a regular file has a trusted owner SID and private DACL."""
-    target = Path(os.path.abspath(_strip_extended_prefix(path)))
+    target = _normalized_dir(path)
     warnings: list[str] = []
-    owner_sid = ''
 
     def report() -> dict:
         return {
             'ok': not warnings,
             'path': str(target),
-            'owner_sid': owner_sid,
             'warnings': warnings,
         }
 
@@ -1859,7 +1976,7 @@ def check_file_acl_private(path: Path) -> dict:
                 warnings.append(f'目标文件在校验期间发生变化或类型不合法: {target}')
                 return report()
 
-            owner_sid = _check_owner_sid(target, warnings, check_read=True)
+            _check_owner_sid(target, warnings, check_read=True)
             dacl_warnings, _ = _inspect_path_dacl(target, check_read=True)
             warnings.extend(dacl_warnings)
 
@@ -1877,7 +1994,7 @@ def check_file_acl_private(path: Path) -> dict:
 
 def purge_helper_cache_files(target_dir: Path) -> int:
     """Remove pre-existing UIA helper cache files inside a real directory."""
-    target = Path(os.path.abspath(_strip_extended_prefix(target_dir)))
+    target = _normalized_dir(target_dir)
     if not os.path.lexists(target):
         return 0
     assert_real_dir_ancestors(target)
@@ -2258,24 +2375,35 @@ def _denied_roots() -> list[Path]:
     return list(dict.fromkeys(out))
 
 
+def iter_safe_allowed_roots(cfg: Mapping[str, object], *, strict: bool = True) -> Iterable[tuple[str, Path]]:
+    """Yield (raw_entry, resolved_root) for each safe local allowed_roots entry."""
+    for item in cfg.get('allowed_roots') or ():
+        root_p, _ = _parse_local_path(item)
+        if root_p is None or not _check_reparse_targets_safe(root_p)[0]:
+            continue
+        with suppress(OSError, RuntimeError, ValueError):
+            root = resolve_clean(root_p, strict=strict)
+            if _is_local_drive_path(root):
+                yield str(item), root
+
+
 def validate_cwd(raw_cwd: str, cfg: dict) -> tuple[Path | None, str]:
     if isinstance(cfg, dict) and cfg.get('_config_error'):
         return None, str(cfg['_config_error'])
-    if not isinstance(raw_cwd, str) or not raw_cwd.strip() or '\0' in raw_cwd:
-        return None, 'cwd 必须为非空本地绝对路径'
-    raw = raw_cwd.strip()
-    if raw.startswith('\\??\\') or _is_unsafe_reparse_target(raw):
-        return None, 'cwd 不允许 UNC 网络共享、设备路径或卷挂载点'
-    p = Path(_strip_extended_prefix(raw))
-    if not _is_local_nonroot_path(p):
+    p, reason = _parse_local_path(raw_cwd, allow_root=False)
+    if p is None:
+        if reason == 'empty':
+            return None, 'cwd 必须为非空本地绝对路径'
+        if reason == 'unsafe':
+            return None, 'cwd 不允许 UNC 网络共享、设备路径或卷挂载点'
         return None, 'cwd 仅接受非盘符根目录的本地绝对路径'
-    safe, reason = _check_reparse_targets_safe(p)
+    safe, reparse_err = _check_reparse_targets_safe(p)
     if not safe:
-        return None, reason
+        return None, reparse_err
     try:
         if not p.exists() or not p.is_dir():
             return None, f'目录不存在: {raw_cwd}'
-        real = Path(_strip_extended_prefix(p.resolve(strict=True)))
+        real = resolve_clean(p, strict=True)
         if not _is_local_nonroot_path(real) or not real.is_dir():
             return None, 'cwd 解析后必须是非盘符根目录的本地目录'
     except (OSError, RuntimeError, ValueError) as exc:
@@ -2283,30 +2411,15 @@ def validate_cwd(raw_cwd: str, cfg: dict) -> tuple[Path | None, str]:
     for denied in _denied_roots():
         if real.is_relative_to(denied):
             return None, f'拒绝在受保护系统或助手内部目录执行: {real}'
-    app_root = Path(_strip_extended_prefix(APP_ROOT.resolve(strict=False)))
+    app_root = resolve_clean(APP_ROOT)
     allowed = cfg.get('allowed_roots') or []
     if allowed:
         matched_root: Path | None = None
-        for item in allowed:
-            if not isinstance(item, str) or not item.strip() or '\0' in item:
-                continue
-            raw_root = item.strip()
-            if raw_root.startswith('\\??\\') or _is_unsafe_reparse_target(raw_root):
-                continue
-            root_p = Path(_strip_extended_prefix(raw_root))
-            if not _is_local_drive_path(root_p):
-                continue
-            safe_root, _ = _check_reparse_targets_safe(root_p)
-            if not safe_root:
-                continue
-            try:
-                root = Path(_strip_extended_prefix(root_p.resolve(strict=True)))
-                if _is_local_drive_path(root) and real.is_relative_to(root):
-                    matched_root = root
-                    if not real.is_relative_to(app_root) or root.is_relative_to(app_root):
-                        break
-            except (OSError, RuntimeError, ValueError):
-                continue
+        for _raw_root, root in iter_safe_allowed_roots(cfg, strict=True):
+            if real.is_relative_to(root):
+                matched_root = root
+                if not real.is_relative_to(app_root) or root.is_relative_to(app_root):
+                    break
         if matched_root is None:
             return None, f'cwd 不在 state/config.json 的 allowed_roots 允许范围内: {real}'
         if real.is_relative_to(app_root) and not matched_root.is_relative_to(app_root):
@@ -2335,21 +2448,6 @@ def workspaces_conflict(key_a: str, key_b: str) -> bool:
     return pa.is_relative_to(pb) or pb.is_relative_to(pa)
 
 
-class _PROCESSENTRY32W(ctypes.Structure):
-    _fields_ = [
-        ('dwSize', wintypes.DWORD),
-        ('cntUsage', wintypes.DWORD),
-        ('th32ProcessID', wintypes.DWORD),
-        ('th32DefaultHeapID', ctypes.c_size_t),
-        ('th32ModuleID', wintypes.DWORD),
-        ('cntThreads', wintypes.DWORD),
-        ('th32ParentProcessID', wintypes.DWORD),
-        ('pcPriClassBase', wintypes.LONG),
-        ('dwFlags', wintypes.DWORD),
-        ('szExeFile', wintypes.WCHAR * 260),
-    ]
-
-
 def _ancestor_process_names_win32(pid: int | None = None) -> list[str]:
     """Walk parent process executable basenames via Toolhelp32 snapshot (excluding self)."""
     if os.name != 'nt':
@@ -2359,12 +2457,6 @@ def _ancestor_process_names_win32(pid: int | None = None) -> list[str]:
         return []
     with suppress(Exception):
         k32 = _win_dll('kernel32')
-        k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
-        k32.Process32FirstW.restype = wintypes.BOOL
-        k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
-        k32.Process32NextW.restype = wintypes.BOOL
         snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
         if not snap or snap == ctypes.c_void_p(-1).value:
             return []
@@ -2457,17 +2549,13 @@ _RECURSIVE_SKILL_MARKERS = (
 )
 
 
-def gemini_desktop_skill_dirs(
-    home_dir: Path | None = None,
-    *,
-    appdata_gemini_dir: Path | None = None,
-    localappdata_gemini_dir: Path | None = None,
-) -> tuple[Path, ...]:
+def gemini_desktop_skill_dirs() -> tuple[Path, ...]:
     """Return local Gemini Desktop/CLI skill roots (excluding Antigravity's ~/.gemini/config/skills)."""
-    home = Path.home() if home_dir is None else Path(home_dir)
-    roaming = default_user_gemini_dir() if appdata_gemini_dir is None else Path(appdata_gemini_dir)
-    local = default_user_local_gemini_dir() if localappdata_gemini_dir is None else Path(localappdata_gemini_dir)
-    return (home / '.gemini' / 'skills', roaming / 'skills', local / 'skills')
+    return (
+        Path.home() / '.gemini' / 'skills',
+        default_user_gemini_dir() / 'skills',
+        default_user_local_gemini_dir() / 'skills',
+    )
 
 
 def _file_has_skill_marker(path: Path, markers: tuple[str, ...]) -> bool:
@@ -2552,20 +2640,10 @@ def _scan_skill_root(
                     matches.add(str(path))
 
 
-def detect_recursive_skill_files(
-    home_dir: Path | None = None,
-    *,
-    appdata_gemini_dir: Path | None = None,
-    localappdata_gemini_dir: Path | None = None,
-) -> list[str]:
+def detect_recursive_skill_files() -> list[str]:
     """Scan local Gemini Desktop skill directories for recursive subagent skill definitions."""
     matches: set[str] = set()
     visited_roots: set[tuple[int, int]] = set()
-    roots = gemini_desktop_skill_dirs(
-        home_dir,
-        appdata_gemini_dir=appdata_gemini_dir,
-        localappdata_gemini_dir=localappdata_gemini_dir,
-    )
-    for root in roots:
+    for root in gemini_desktop_skill_dirs():
         _scan_skill_root(root, _RECURSIVE_SKILL_MARKERS, visited_roots, matches)
     return sorted(matches)

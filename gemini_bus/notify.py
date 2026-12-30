@@ -10,9 +10,15 @@ import threading
 
 from .config import system_powershell_exe
 
-_NOTIFICATION_HEADER = "$ErrorActionPreference='SilentlyContinue'\n$sent=$false\n"
 # Try native WinRT Toast first; silently fall back to WinForms NotifyIcon balloon tip.
-_NOTIFICATION_DISPLAY = r'''try {
+STATIC_NOTIFICATION_SCRIPT = (
+    "$ErrorActionPreference='SilentlyContinue'\n"
+    "$sent=$false\n"
+    '$title = [string]$env:GEMINI_NOTIFY_TITLE\n'
+    '$body = [string]$env:GEMINI_NOTIFY_BODY\n'
+    '$xmlTitle = [System.Security.SecurityElement]::Escape($title)\n'
+    '$xmlBody = [System.Security.SecurityElement]::Escape($body)\n'
+    r'''try {
   [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
   [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
   $xmlText = '<toast><visual><binding template="ToastGeneric"><text>' + $xmlTitle + '</text><text>' + $xmlBody + '</text></binding></visual></toast>'
@@ -40,13 +46,7 @@ if (-not $sent) {
   } catch {}
 }
 '''
-
-STATIC_NOTIFICATION_SCRIPT = _NOTIFICATION_HEADER + (
-    '$title = [string]$env:GEMINI_NOTIFY_TITLE\n'
-    '$body = [string]$env:GEMINI_NOTIFY_BODY\n'
-    '$xmlTitle = [System.Security.SecurityElement]::Escape($title)\n'
-    '$xmlBody = [System.Security.SecurityElement]::Escape($body)\n'
-) + _NOTIFICATION_DISPLAY
+)
 
 
 _NOTIFY_SEMAPHORE = threading.BoundedSemaphore(2)

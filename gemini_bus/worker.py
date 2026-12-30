@@ -18,10 +18,7 @@ import traceback
 from . import __version__
 from . import config as _config_mod
 from .config import (
-    CHANNEL_SUBDIR,
-    _check_reparse_targets_safe,
     _is_real_dir,
-    _strip_extended_prefix,
     all_channels,
     atomic_write_pinned,
     cleanup_pruned_files,
@@ -32,24 +29,28 @@ from .config import (
     is_name_surrogate_reparse,
     is_valid_env_entry,
     is_valid_task_id,
+    iter_safe_allowed_roots,
     load_config,
     load_json,
     loads_unique,
+    norm_path_key,
     pin_dir_handles,
     read_registry_path,
     read_small_file,
+    resolve_clean,
     retry_fs,
     safe_unlink_real_file,
     single_instance_lock,
+    unlink_inbox_entry,
     utc_now,
     validate_cwd,
     workspaces_conflict,
 )
-from .db import TERMINAL_STATUSES, BusDB, format_task_result
+from .db import TERMINAL_STATUSES, BusDB, format_log_hint, format_task_result
 from .executor import ChannelRemovedError, run_task_process, terminate_tree, validate_cmd_line
 from .logs import summarize_log
 from .notify import send_completion_notification
-from .shims import add_git_exclude, sync_channel
+from .shims import add_git_exclude, is_project_channel, sync_channel
 
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_SCRIPT_BYTES = 128 * 1024
@@ -103,8 +104,7 @@ def _config_signature() -> tuple[int, int, int, int] | None:
 class BusWorker:
     """Watches all channels with adaptive 50ms polling, hot config/env reload, and quarantine."""
 
-    def __init__(self, stop_fn=None):
-        self.external_stop = stop_fn or (lambda: False)
+    def __init__(self):
         self._cfg: dict | None = None
         self._stop_event = threading.Event()
         self._lock = threading.RLock()
@@ -116,7 +116,6 @@ class BusWorker:
         self._extra_channels: dict[str, set[Path]] = {}
         self._pending_publish: dict[str, tuple[set[Path], int, float]] = {}
         self._threads: dict[str, threading.Thread] = {}
-        self._main_thread: threading.Thread | None = None
         self._registry_path: list[str] = []
         self._env_refreshed_at = ''
         self._tools: dict = {}
@@ -152,15 +151,8 @@ class BusWorker:
         with self._lock:
             self._cfg = value
 
-    @staticmethod
-    def _norm_path_key(p: Path) -> str:
-        return _strip_extended_prefix(p.resolve(strict=False)).casefold()
-
     def _is_central_channel(self, ch: Path) -> bool:
-        return self._norm_path_key(ch) == self._norm_path_key(_config_mod.CENTRAL_BUS_DIR)
-
-    def _is_project_channel(self, ch: Path) -> bool:
-        return ch.name.casefold() == CHANNEL_SUBDIR.casefold() and not self._is_central_channel(ch)
+        return norm_path_key(ch) == norm_path_key(_config_mod.CENTRAL_BUS_DIR)
 
     def _ensure_private_dirs_acl(self) -> None:
         for directory in (_config_mod.STATE_DIR, _config_mod.CENTRAL_BUS_DIR):
@@ -188,7 +180,7 @@ class BusWorker:
         return not target or target == self._instance_token
 
     def is_stopping(self) -> bool:
-        return self._stop_event.is_set() or bool(self.external_stop()) or self._stop_file_targets_me()
+        return self._stop_event.is_set() or self._stop_file_targets_me()
 
     def refresh_environment(self) -> None:
         """Hot-refresh PATH from Windows Registry and re-probe installed tools."""
@@ -219,11 +211,6 @@ class BusWorker:
             log_worker_error('refresh_env', exc)
             return False
         return True
-
-    @property
-    def _cfg_mtime_ns(self) -> int:
-        """Timestamp of the last successfully loaded configuration."""
-        return self._cfg_signature[0] if self._cfg_signature else 0
 
     def _reload_channels(self, force: bool = False) -> bool:
         signature = _config_signature()
@@ -277,7 +264,7 @@ class BusWorker:
                 except (ValueError, OSError):
                     self._synced_channels.discard(key)
                     continue
-                if self._is_project_channel(ch):
+                if is_project_channel(ch):
                     with suppress(OSError, ValueError):
                         add_git_exclude(ch.parent)
                 self._synced_channels.add(key)
@@ -304,7 +291,7 @@ class BusWorker:
                 self._write_pid_file()
 
     def _write_channel_out(self, dest: Path, filename: str, payload: dict) -> bool:
-        project = self._is_project_channel(dest)
+        project = is_project_channel(dest)
         try:
             if project and not _is_real_dir(dest):
                 return True
@@ -340,7 +327,7 @@ class BusWorker:
             extras = set(self._extra_channels.get(task_id, ()))
         payload = format_task_result(row)
         owner = Path(row['channel_dir'])
-        owner_key = self._norm_path_key(owner)
+        owner_key = norm_path_key(owner)
         real_log_path = row.get('log_path') or ''
         if _retry_channels is not None:
             channels = list(_retry_channels)
@@ -352,7 +339,7 @@ class BusWorker:
         succeeded_keys: set[str] = set()
         failed_dests: list[Path] = []
         for dest in channels:
-            key = self._norm_path_key(dest)
+            key = norm_path_key(dest)
             if key in seen:
                 continue
             seen.add(key)
@@ -366,9 +353,8 @@ class BusWorker:
                     nr_copy['file'] = real_log_path
                     out_payload['next_read'] = nr_copy
                     if 'hint' in out_payload and 'start_line' in nr_copy and 'end_line' in nr_copy:
-                        out_payload['hint'] = (
-                            f"可查看 {real_log_path} 第 {nr_copy['start_line']} 至 {nr_copy['end_line']} 行，"
-                            f"或运行 gemini-bus.cmd logs {task_id} --start {nr_copy['start_line']} --end {nr_copy['end_line']}。"
+                        out_payload['hint'] = format_log_hint(
+                            real_log_path, task_id, nr_copy['start_line'], nr_copy['end_line'],
                         )
             if self._write_channel_out(dest, f'{task_id}.json', out_payload):
                 succeeded_keys.add(key)
@@ -378,7 +364,7 @@ class BusWorker:
             if is_terminal and task_id in self._extra_channels:
                 remaining_extras = {
                     p for p in self._extra_channels[task_id]
-                    if self._norm_path_key(p) not in succeeded_keys
+                    if norm_path_key(p) not in succeeded_keys
                 }
                 if remaining_extras:
                     self._extra_channels[task_id] = remaining_extras
@@ -387,11 +373,11 @@ class BusWorker:
             if is_terminal:
                 prev = self._pending_publish.get(task_id)
                 untouched_prev = (
-                    {p for p in prev[0] if self._norm_path_key(p) not in succeeded_keys}
+                    {p for p in prev[0] if norm_path_key(p) not in succeeded_keys}
                     if prev is not None else set()
                 )
                 if failed_dests:
-                    failed_keys = {self._norm_path_key(p) for p in failed_dests}
+                    failed_keys = {norm_path_key(p) for p in failed_dests}
                     attempts = (prev[1] + 1) if prev is not None and _retry_channels is not None else 1
                     if attempts <= 5:
                         merged = set(failed_dests) | untouched_prev
@@ -404,7 +390,7 @@ class BusWorker:
                     else:
                         remaining_other = {
                             p for p in untouched_prev
-                            if self._norm_path_key(p) not in failed_keys
+                            if norm_path_key(p) not in failed_keys
                         }
                         if remaining_other and prev is not None:
                             self._pending_publish[task_id] = (remaining_other, 1, prev[2])
@@ -413,7 +399,7 @@ class BusWorker:
                         if task_id in self._extra_channels:
                             kept = {
                                 p for p in self._extra_channels[task_id]
-                                if self._norm_path_key(p) not in failed_keys
+                                if norm_path_key(p) not in failed_keys
                             }
                             if kept:
                                 self._extra_channels[task_id] = kept
@@ -448,11 +434,11 @@ class BusWorker:
     def _merge_quarantines(self, quarantined: list[dict], mem_q: list[dict]) -> None:
         if mem_q:
             known_q = {
-                self._norm_path_key(Path(_strip_extended_prefix(q['workspace_key'])))
+                norm_path_key(q['workspace_key'])
                 for q in quarantined if q.get('workspace_key')
             }
             for q in mem_q:
-                qk = self._norm_path_key(Path(_strip_extended_prefix(q['workspace_key'])))
+                qk = norm_path_key(q['workspace_key'])
                 if qk not in known_q:
                     quarantined.append(dict(q))
                     known_q.add(qk)
@@ -462,20 +448,12 @@ class BusWorker:
             with suppress(OSError):
                 fresh_cfg = load_config(read_only=True)
                 if not fresh_cfg.get('_config_error'):
-                    return {self._norm_path_key(c) for c in all_channels(fresh_cfg)}
+                    return {norm_path_key(c) for c in all_channels(fresh_cfg)}
         return None
 
     @staticmethod
     def _project_allowed_roots(cfg: dict, proj_root: Path) -> list[str]:
-        allowed_for_proj: list[str] = []
-        for root in cfg['allowed_roots']:
-            with suppress(OSError, RuntimeError, ValueError):
-                root_path = Path(_strip_extended_prefix(root))
-                if _check_reparse_targets_safe(root_path)[0] and proj_root.is_relative_to(
-                    Path(_strip_extended_prefix(root_path.resolve(strict=False)))
-                ):
-                    allowed_for_proj.append(root)
-        return allowed_for_proj
+        return [raw for raw, root in iter_safe_allowed_roots(cfg, strict=False) if proj_root.is_relative_to(root)]
 
     @staticmethod
     def _project_quarantines(proj_root: Path, quarantined: list[dict]) -> list[dict]:
@@ -483,7 +461,7 @@ class BusWorker:
         return [
             q for q in quarantined
             if workspaces_conflict(proj_ws_key, q['workspace_key'])
-            or Path(_strip_extended_prefix(Path(q['cwd']).resolve(strict=False))).is_relative_to(proj_root)
+            or resolve_clean(q['cwd']).is_relative_to(proj_root)
         ]
 
     @staticmethod
@@ -517,7 +495,7 @@ class BusWorker:
 
     def _state_owner_keys(self, all_recent_rows: list[dict], active: dict) -> dict[str, str]:
         owners = {r['channel_dir'] for r in all_recent_rows} | set(active.values())
-        return {owner: self._norm_path_key(Path(owner)) for owner in owners if owner}
+        return {owner: norm_path_key(owner) for owner in owners if owner}
 
     def _publish_state(self, alive: bool = True) -> None:
         if alive:
@@ -559,9 +537,9 @@ class BusWorker:
                 metadata['config_error'] = str(cfg['_config_error'])
             for ch in channels:
                 with suppress(OSError, ValueError):
-                    project = self._is_project_channel(ch)
+                    project = is_project_channel(ch)
                     if project:
-                        if attached_channel_keys is not None and self._norm_path_key(ch) not in attached_channel_keys:
+                        if attached_channel_keys is not None and norm_path_key(ch) not in attached_channel_keys:
                             continue
                         if not _is_real_dir(ch):
                             continue
@@ -569,7 +547,7 @@ class BusWorker:
                     else:
                         real_ch = ensure_real_dir(ch)
                     state = metadata.copy()
-                    ch_key = self._norm_path_key(ch)
+                    ch_key = norm_path_key(ch)
                     if self._is_central_channel(ch):
                         rows = all_recent_rows
                         active_ids = sorted(active)
@@ -578,7 +556,7 @@ class BusWorker:
                         state['allowed_roots'] = cfg['allowed_roots']
                         state['attached_projects'] = cfg['attached_projects']
                     else:
-                        proj_root = Path(_strip_extended_prefix(ch.parent.resolve(strict=True)))
+                        proj_root = resolve_clean(ch.parent, strict=True)
                         rows = [r for r in all_recent_rows if owner_keys.get(r['channel_dir']) == ch_key]
                         active_ids = sorted(tid for tid, owner in active.items() if owner_keys.get(owner) == ch_key)
                         visible_errors = [e for e in errors if e.get('channel_key') == ch_key]
@@ -621,43 +599,11 @@ class BusWorker:
                 for path in tmp_dir.glob('gemini-bus-*'):
                     if path.suffix.casefold() in ('.py', '.cjs', '.ps1'):
                         safe_unlink_real_file(path, expected_dir=tmp_dir)
+        msg = '命令执行期间后台已退出或重启。请检查执行结果，再决定是否重新提交。'
         for row in self.db.by_status('running'):
-            tid = row['id']
-            actual_log_bytes, summary, next_read, truncated, readable = self._summarize_existing_log(
-                row, -15, 'interrupted'
-            )
-            msg = '命令执行期间后台已退出或重启。请检查执行结果，再决定是否重新提交。'
-            full_summary = f'{msg}\n{summary}'.strip() if summary else msg
-            self.db.update(
-                tid,
-                status='interrupted',
-                finished_at=utc_now(),
-                exit_code=-15,
-                log_bytes=actual_log_bytes,
-                output_lines=max(int(row['output_lines'] or 0), int(readable or 0)),
-                readable_lines=readable,
-                truncated=int(truncated),
-                summary=full_summary,
-                next_read_json=json.dumps(next_read, ensure_ascii=False) if next_read else '',
-                error_code='interrupted',
-                error_message=msg,
-            )
-            self._publish_task(tid)
-            recovered += 1
+            if self._finish_orphan_running(row, 'interrupted', msg):
+                recovered += 1
         return recovered
-
-    def start_background(self) -> None:
-        try:
-            self._ensure_private_dirs_acl()
-            self._reload_channels(force=True)
-            self.recover_on_start()
-            self._publish_state(alive=True)
-            self._main_thread = threading.Thread(target=self._loop, name='gemini-bus-worker', daemon=True)
-            self._main_thread.start()
-        except BaseException:
-            if not self._has_live_threads():
-                self.db.close()
-            raise
 
     def _discard_stale_stop(self, start_wall_ns: int) -> None:
         with suppress(OSError):
@@ -714,9 +660,7 @@ class BusWorker:
 
     def _has_live_threads(self) -> bool:
         with self._lock:
-            return any(t.is_alive() for t in self._threads.values()) or (
-                self._main_thread is not None and self._main_thread.is_alive()
-            )
+            return any(t.is_alive() for t in self._threads.values())
 
     def stop(self, timeout: float = 15.0) -> None:
         try:
@@ -728,8 +672,6 @@ class BusWorker:
                 threads = list(self._threads.values())
             for t in threads:
                 t.join(timeout=max(0.0, deadline - time.monotonic()))
-            if self._main_thread is not None and self._main_thread.is_alive():
-                self._main_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             with self._lock:
                 remaining = [
                     (tid, info['workspace_key'], info['cwd']) for tid, info in self._active.items()
@@ -744,7 +686,7 @@ class BusWorker:
                 self.db.close()
 
     def _record_error(self, file_name: str, code: str, message: str, *, channel: Path | None = None) -> None:
-        channel_key = self._norm_path_key(channel) if channel is not None else ''
+        channel_key = norm_path_key(channel) if channel is not None else ''
         with self._lock:
             self._recent_errors.append({
                 'at': utc_now(), 'file': file_name, 'error': code, 'message': message, 'channel_key': channel_key,
@@ -787,20 +729,7 @@ class BusWorker:
             with ExitStack() as handles:
                 if not pin_dir_handles((path.parent.parent, path.parent), handles):
                     return False
-                try:
-                    st = path.lstat()
-                except FileNotFoundError:
-                    return True
-                if is_name_surrogate_reparse(st) and stat.S_ISDIR(st.st_mode):
-                    retry_fs(path.rmdir)
-                    return True
-                if (
-                    not is_name_surrogate_reparse(st)
-                    and stat.S_ISREG(st.st_mode) and st.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
-                ):
-                    with suppress(OSError):
-                        os.chmod(path, stat.S_IWRITE)
-                retry_fs(path.unlink, missing_ok=True)
+                unlink_inbox_entry(path)
                 return True
         except OSError:
             return False
@@ -821,7 +750,7 @@ class BusWorker:
 
     def _handle_cancel(self, channel: Path, req: dict, req_file: Path) -> bool:
         """Handle cancellation and report whether a rejection receipt was written."""
-        target_id = req.get('target_id') or req.get('id')
+        target_id = req.get('id')
         reply_id = req_file.stem
         if not is_valid_task_id(target_id):
             return self._write_rejection(channel, reply_id, 'invalid_parameters', 'cancel 缺少合法的任务 id')
@@ -829,7 +758,7 @@ class BusWorker:
         if row is None:
             return self._write_rejection(channel, reply_id, 'task_not_found', f'找不到任务 {target_id}', {'target_id': target_id})
         target_id = row['id']
-        if self._is_project_channel(channel) and self._norm_path_key(Path(row['channel_dir'])) != self._norm_path_key(channel):
+        if is_project_channel(channel) and norm_path_key(row['channel_dir']) != norm_path_key(channel):
             if reply_id.casefold() == target_id.casefold():
                 reply_id = f'cancel-{secrets.token_hex(6)}'
             return self._write_rejection(
@@ -971,20 +900,9 @@ class BusWorker:
         if not cfg['enabled']:
             return False, self._write_rejection(channel, reply_id, 'bus_disabled', 'state/config.json 已禁用命令总线')
 
-        cwd_path, cwd_err = validate_cwd(req.get('cwd', ''), cfg)
+        cwd_path, proj_root, cwd_err = self._validate_channel_cwd(channel, req.get('cwd', ''), cfg)
         if cwd_path is None:
             return False, self._write_rejection(channel, reply_id, 'cwd_not_allowed', cwd_err)
-
-        proj_root = None
-        if self._is_project_channel(channel):
-            try:
-                proj_root = Path(_strip_extended_prefix(channel.parent.resolve(strict=True)))
-            except OSError:
-                return False, self._write_rejection(channel, reply_id, 'cwd_not_allowed', '无法解析项目通道所属目录')
-            if not cwd_path.is_relative_to(proj_root):
-                return False, self._write_rejection(
-                    channel, reply_id, 'cwd_not_allowed', '项目 .gemini-bus 通道仅接受本项目目录及其子目录内的 cwd',
-                )
 
         ws_key = detect_workspace_key(cwd_path)
         quarantined = self._find_quarantine(ws_key)
@@ -1093,12 +1011,12 @@ class BusWorker:
         """Handle a replay and report whether a rejection receipt was written."""
         task_id = existing['id']
         if existing['payload_sha'] == payload_sha:
-            channel_key = self._norm_path_key(channel)
+            channel_key = norm_path_key(channel)
             owner = Path(existing['channel_dir'])
-            same_channel = self._norm_path_key(owner) == channel_key
+            same_channel = norm_path_key(owner) == channel_key
             if proj_root is not None and not same_channel and not (
                 self._is_central_channel(owner)
-                and Path(_strip_extended_prefix(Path(_strip_extended_prefix(existing['cwd'])).resolve(strict=False))).is_relative_to(proj_root)
+                and resolve_clean(existing['cwd']).is_relative_to(proj_root)
             ):
                 return self._write_rejection(channel, reply_id, 'channel_not_allowed', '当前项目通道无权重放其他通道的任务')
             if existing['status'] in TERMINAL_STATUSES:
@@ -1106,7 +1024,7 @@ class BusWorker:
             elif not same_channel:
                 with self._lock:
                     extras = self._extra_channels.setdefault(task_id, set())
-                    if all(self._norm_path_key(p) != channel_key for p in extras):
+                    if all(norm_path_key(p) != channel_key for p in extras):
                         extras.add(channel)
                 # Completion may have published before this channel was registered.
                 latest = self.db.get(task_id)
@@ -1141,7 +1059,7 @@ class BusWorker:
                 break
         if last_exc is not None:
             log_worker_error(f'quarantine:{task_id}', last_exc)
-        norm = self._norm_path_key(Path(_strip_extended_prefix(workspace_key))) if workspace_key.strip() else ''
+        norm = norm_path_key(workspace_key)
         if norm:
             with self._lock:
                 self._mem_quarantined[norm] = {
@@ -1153,7 +1071,7 @@ class BusWorker:
                 }
 
     def _find_quarantine(self, workspace_key: str) -> dict | None:
-        norm = self._norm_path_key(Path(_strip_extended_prefix(workspace_key))) if workspace_key.strip() else ''
+        norm = norm_path_key(workspace_key)
         if norm:
             with self._lock:
                 for qkey, info in self._mem_quarantined.items():
@@ -1233,25 +1151,33 @@ class BusWorker:
                 recovered += 1
         return recovered
 
+    @staticmethod
+    def _validate_channel_cwd(channel: Path, raw_cwd: object, cfg: dict) -> tuple[Path | None, Path | None, str]:
+        cwd_path, cwd_err = validate_cwd(raw_cwd, cfg)
+        if cwd_path is None:
+            return None, None, cwd_err
+        if not is_project_channel(channel):
+            return cwd_path, None, ''
+        try:
+            proj_root = resolve_clean(channel.parent, strict=True)
+        except OSError:
+            return None, None, '无法解析项目通道所属目录'
+        if not cwd_path.is_relative_to(proj_root):
+            return None, None, '项目 .gemini-bus 通道仅接受本项目目录及其子目录内的 cwd'
+        return cwd_path, proj_root, ''
+
     def _validate_task_launch(self, row: dict, cfg: dict) -> tuple[str, str] | None:
         ch = Path(row['channel_dir'])
-        project = self._is_project_channel(ch)
+        project = is_project_channel(ch)
         if project and not _is_real_dir(ch):
             return 'channel_removed', '项目通道目录已移除，已取消排队任务。'
         if project:
-            attached_keys = {self._norm_path_key(c) for c in all_channels(cfg)}
-            if self._norm_path_key(ch) not in attached_keys:
+            attached_keys = {norm_path_key(c) for c in all_channels(cfg)}
+            if norm_path_key(ch) not in attached_keys:
                 return 'channel_detached', '项目通道已解除挂载，已取消排队任务。'
-        cwd_path, cwd_err = validate_cwd(row.get('cwd', ''), cfg)
+        cwd_path, _proj_root, cwd_err = self._validate_channel_cwd(ch, row.get('cwd', ''), cfg)
         if cwd_path is None:
             return 'cwd_not_allowed', cwd_err
-        if project:
-            try:
-                proj_root = Path(_strip_extended_prefix(ch.parent.resolve(strict=True)))
-            except OSError:
-                return 'cwd_not_allowed', '无法解析项目通道所属目录'
-            if not cwd_path.is_relative_to(proj_root):
-                return 'cwd_not_allowed', '项目 .gemini-bus 通道仅接受本项目目录及其子目录内的 cwd'
         return None
 
     def _execute_task(self, row: dict) -> None:
@@ -1300,7 +1226,7 @@ class BusWorker:
                     error_message=msg,
                 )
             else:
-                is_project = self._is_project_channel(Path(row['channel_dir']))
+                is_project = is_project_channel(Path(row['channel_dir']))
                 try:
                     try:
                         res = run_task_process(

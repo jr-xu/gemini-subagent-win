@@ -16,19 +16,16 @@ from .config import (
     _PYTHONW_EXE_RE,
     _check_ancestor_dirs_write_acl,
     _check_file_write_acl,
-    _expand_short_path_safe,
-    _is_ephemeral_shim,
-    _is_local_drive_path,
-    _is_project_bin,
     _is_python_311_plus,
     _is_pythonw_pe_311_plus,
-    _is_store_stub,
+    _is_real_regular_file,
     _normalized_dir,
-    _strip_extended_prefix,
+    _resolve_trusted_python_exe,
     check_app_root_acl,
     check_dir_acl,
     discover_pythonw,
     is_name_surrogate_reparse,
+    resolve_clean,
 )
 
 STARTUP_REG_PATH = r'Software\Microsoft\Windows\CurrentVersion\Run'
@@ -79,10 +76,6 @@ def is_installed() -> bool:
         return False
 
 
-def check_startup_app_root_acl(app_root: Path | None = None) -> dict:
-    return check_app_root_acl(APP_ROOT if app_root is None else app_root)
-
-
 def check_startup_pythonw_acl(pyw_path: Path) -> dict:
     """Check the interpreter, its runtime files and the directory chain before startup."""
     pyw = _normalized_dir(pyw_path)
@@ -112,52 +105,11 @@ def check_startup_pythonw_acl(pyw_path: Path) -> dict:
     }
 
 
-def _resolve_norm(path: Path | str) -> Path:
-    return Path(_strip_extended_prefix(Path(_strip_extended_prefix(path)).resolve(strict=False)))
-
-
-def _is_valid_regular_file(path: Path) -> bool:
-    raw = str(path)
-    raw_bs = raw.replace('/', '\\')
-    if raw_bs.casefold().startswith(('\\??\\', '\\\\?\\unc\\', '\\\\.\\')):
-        return False
-    norm = Path(_strip_extended_prefix(raw))
-    if not _is_local_drive_path(norm) or ':' in str(norm)[2:] or '..' in norm.parts:
-        return False
-    cur = Path(norm.anchor)
-    try:
-        for part in norm.parts[1:-1]:
-            cur = cur / part
-            st = cur.lstat()
-            if is_name_surrogate_reparse(st) or not stat.S_ISDIR(st.st_mode):
-                return False
-        st = norm.lstat()
-        return not is_name_surrogate_reparse(st) and stat.S_ISREG(st.st_mode)
-    except OSError:
-        return False
-
-
-def _validate_pythonw_path(path: Path) -> Path | None:
-    if not _is_valid_regular_file(path):
-        return None
-    norm = Path(_strip_extended_prefix(path))
-    expanded = _expand_short_path_safe(norm)
-    if not _is_local_drive_path(expanded) or ':' in str(expanded)[2:] or '..' in expanded.parts:
-        return None
-    if not _PYTHONW_EXE_RE.fullmatch(expanded.name):
-        return None
-    if _is_store_stub(expanded) or _is_ephemeral_shim(expanded) or _is_project_bin(expanded.parent):
-        return None
-    return expanded
-
-
 def _is_valid_pythonw(path: Path, *, execute_probe: bool = True) -> bool:
-    expanded = _validate_pythonw_path(path)
+    expanded = _resolve_trusted_python_exe(path, allow_reparse=False, exe_re=_PYTHONW_EXE_RE)
     if expanded is None:
         return False
-    if execute_probe:
-        return _is_python_311_plus(expanded)
-    return _is_pythonw_pe_311_plus(expanded)
+    return _is_python_311_plus(expanded) if execute_probe else _is_pythonw_pe_311_plus(expanded)
 
 
 def _split_windows_cmdline(cmdline: str) -> list[str] | None:
@@ -238,13 +190,13 @@ def _split_windows_cmdline(cmdline: str) -> list[str] | None:
 
 def install_startup(force: bool = False) -> str:
     run_py = APP_ROOT / 'gemini_bus' / 'run.py'
-    if not _is_valid_regular_file(run_py):
+    if not _is_real_regular_file(run_py):
         raise RuntimeError(f'未找到启动入口 {run_py}，无法安装开机自启')
     pyw = discover_pythonw()
-    pyw_clean = _validate_pythonw_path(pyw) if pyw is not None else None
+    pyw_clean = _resolve_trusted_python_exe(pyw, allow_reparse=False, exe_re=_PYTHONW_EXE_RE) if pyw is not None else None
     if pyw_clean is None:
         raise RuntimeError('未找到可用的 pythonw.exe（需为 Python 3.11+ 非链接普通文件），无法安装静默开机自启')
-    acl_app = check_startup_app_root_acl(APP_ROOT)
+    acl_app = check_app_root_acl(APP_ROOT)
     acl_pyw = check_startup_pythonw_acl(pyw_clean)
     if not acl_app.get('ok') or not acl_pyw.get('ok'):
         parts: list[str] = []
@@ -273,7 +225,7 @@ def install_startup(force: bool = False) -> str:
 
     if not _is_valid_pythonw(pyw_clean, execute_probe=True):
         raise RuntimeError('自启目标 pythonw.exe 需为可用的 Python 3.11+')
-    run_clean = _resolve_norm(run_py)
+    run_clean = resolve_clean(run_py)
     if '"' in str(pyw_clean) or '"' in str(run_clean):
         raise ValueError('自启路径不能包含双引号')
     command = f'"{pyw_clean}" -I -B -X utf8 "{run_clean}" start'
@@ -296,14 +248,14 @@ def validate_startup_entry(app_root: Path | None = None) -> tuple[bool, str]:
         run_py = Path(argv[5])
         target_root = Path(app_root) if app_root is not None else APP_ROOT
         expected_entry = target_root / 'gemini_bus' / 'run.py'
-        if not _is_valid_regular_file(run_py) or not _is_valid_regular_file(expected_entry):
+        if not _is_real_regular_file(run_py) or not _is_real_regular_file(expected_entry):
             return False, warning
-        if _resolve_norm(run_py) != _resolve_norm(expected_entry):
+        if resolve_clean(run_py) != resolve_clean(expected_entry):
             return False, warning
-        if not check_startup_app_root_acl(target_root).get('ok'):
+        if not check_app_root_acl(target_root).get('ok'):
             return False, f'登录自启入口 {expected_entry} 或其目录写权限过宽或无法验证，{warning}'
         pyw = Path(argv[0])
-        expanded_pyw = _validate_pythonw_path(pyw)
+        expanded_pyw = _resolve_trusted_python_exe(pyw, allow_reparse=False, exe_re=_PYTHONW_EXE_RE)
         if expanded_pyw is None:
             return False, warning
         pyw_acl = check_startup_pythonw_acl(expanded_pyw)

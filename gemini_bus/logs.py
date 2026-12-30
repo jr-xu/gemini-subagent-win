@@ -38,7 +38,7 @@ def parse_cursor(cursor: str) -> tuple[int, int] | None:
         return None
     byte_off = int(m.group(1))
     line_num = int(m.group(2))
-    if byte_off < 0 or line_num < 1:
+    if line_num < 1:
         return None
     return byte_off, line_num
 
@@ -213,6 +213,26 @@ def _joined_suffix(views: list[tuple[str, str, int]], limit: int) -> str:
     return ''.join(out)
 
 
+def _expand_anchor_window(pivot_off: int, window_len: int, remaining: int, cost_fn) -> tuple[int, int]:
+    """Expand [pivot_off, pivot_off + 1) within *remaining* chars, reserving ~1/3 before the anchor."""
+    kept_start = pivot_off
+    kept_end = pivot_off + 1
+    before = remaining // 3
+    while kept_start > 0 or kept_end < window_len:
+        left = cost_fn(kept_start - 1) if kept_start > 0 else remaining + 1
+        right = cost_fn(kept_end) if kept_end < window_len else remaining + 1
+        if left <= remaining and (left <= before or right > remaining):
+            kept_start -= 1
+            remaining -= left
+            before -= left
+        elif right <= remaining:
+            kept_end += 1
+            remaining -= right
+        else:
+            break
+    return kept_start, kept_end
+
+
 def summarize_log(
     log_path: Path,
     exit_code: int | None,
@@ -357,20 +377,10 @@ def summarize_log(
             else:
                 body = pivot_head[:budget] if anchor is not None else pivot_tail[-budget:]
         else:
-            remaining = budget - pivot_len
-            before = remaining // 3
-            while kept_start > start or kept_end < end:
-                left = window[kept_start - 1 - start][2] + 1 if kept_start > start else remaining + 1
-                right = window[kept_end - start][2] + 1 if kept_end < end else remaining + 1
-                if left <= remaining and (left <= before or right > remaining):
-                    kept_start -= 1
-                    remaining -= left
-                    before -= left
-                elif right <= remaining:
-                    kept_end += 1
-                    remaining -= right
-                else:
-                    break
+            rel_start, rel_end = _expand_anchor_window(
+                pivot - start, len(window), budget - pivot_len, lambda off: window[off][2] + 1,
+            )
+            kept_start, kept_end = start + rel_start, start + rel_end
             body = '\n'.join(window[i - start][0] for i in range(kept_start, kept_end))
         prefix = range_header(kept_start + 1, kept_end)
         summary = prefix + body + notice
@@ -523,24 +533,73 @@ def _empty_log_slice() -> dict:
     }
 
 
-def _clamp_log_entry(line_num: int, raw: bytes, max_chars: int, *, strip_eol: bool = True) -> tuple[str, int]:
+def _clamp_log_entry(line_num: int, raw: bytes, max_chars: int) -> tuple[str, int]:
     prefix = f'{line_num}: '
     if max_chars <= len(prefix):
         return prefix[:max_chars], 0
     limit = max_chars - len(prefix)
-    raw_body = raw.removesuffix(b'\n').rstrip(b'\r') if strip_eol else raw
-    if len(raw_body) > limit * 4 + 4:
-        raw_body = _safe_utf8_prefix(raw_body[:limit * 4 + 4])
+    raw_body = _safe_utf8_prefix(raw[:limit * 4 + 4]) if len(raw) > limit * 4 + 4 else raw
     text, consumed = _decode_utf8_slice(raw_body, limit)
     return prefix + text, consumed
+
+
+class _LinePrefixAccumulator:
+    """Bounded raw-byte and decoded-text prefix accumulator for a single streamed log line."""
+
+    __slots__ = ('_max_chars', '_raw_cap', '_text_cap', '_raw_parts', '_raw_kept', '_text_parts', '_text_kept', '_overflow')
+
+    def __init__(self, max_chars: int) -> None:
+        self._max_chars = max_chars
+        self._raw_cap = max_chars * 4 + 8
+        self._text_cap = max_chars + 1
+        self._raw_parts: list[bytes] = []
+        self._raw_kept = 0
+        self._text_parts: list[str] = []
+        self._text_kept = 0
+        self._overflow = False
+
+    def feed(self, raw_seg: bytes) -> str:
+        if self._raw_kept < self._raw_cap:
+            take_b = raw_seg[:self._raw_cap - self._raw_kept]
+            self._raw_parts.append(take_b)
+            self._raw_kept += len(take_b)
+        seg = raw_seg.decode('utf-8', errors='replace')
+        if not seg:
+            return ''
+        if self._text_kept < self._text_cap:
+            take_s = seg[:self._text_cap - self._text_kept]
+            self._text_parts.append(take_s)
+            self._text_kept += len(take_s)
+            if len(seg) > len(take_s) or self._text_kept > self._max_chars:
+                self._overflow = True
+        else:
+            self._overflow = True
+        return seg
+
+    def finish(self, line_start: int, raw_len: int, ended_nl: bool) -> tuple[int, bytes, int, bool, str, bool]:
+        rec = (
+            line_start,
+            b''.join(self._raw_parts),
+            raw_len,
+            ended_nl,
+            ''.join(self._text_parts),
+            self._overflow,
+        )
+        self.reset()
+        return rec
+
+    def reset(self) -> None:
+        self._raw_parts.clear()
+        self._raw_kept = 0
+        self._text_parts.clear()
+        self._text_kept = 0
+        self._overflow = False
 
 
 def _read_log_range(f, start_line: int, end_line: int, max_chars: int) -> dict:
     max_chars = max(1, int(max_chars))
     byte_limit = MAX_SUMMARY_BYTES
     stream_state = {'bytes_read': 0, 'bytes_capped': False, 'has_trailing_nl': False}
-    raw_cap = max_chars * 4 + 8
-    text_cap = max_chars + 1
 
     out_lines: list[str] = []
     total = 0
@@ -551,32 +610,11 @@ def _read_log_range(f, start_line: int, end_line: int, max_chars: int) -> dict:
     single_line_clamped = False
     collecting_done = False
     last_line_rec: tuple[int, bytes, int, bool, str, bool] | None = None
-
-    raw_parts: list[bytes] = []
-    raw_kept = 0
-    text_parts: list[str] = []
-    text_kept = 0
-    text_overflow = False
+    acc = _LinePrefixAccumulator(max_chars)
 
     def on_piece(raw_seg: bytes) -> None:
-        nonlocal raw_kept, text_kept, text_overflow
-        if collecting_done:
-            return
-        if raw_kept < raw_cap:
-            take_b = raw_seg[:raw_cap - raw_kept]
-            raw_parts.append(take_b)
-            raw_kept += len(take_b)
-        seg = raw_seg.decode('utf-8', errors='replace')
-        if not seg:
-            return
-        if text_kept < text_cap:
-            take_s = seg[:text_cap - text_kept]
-            text_parts.append(take_s)
-            text_kept += len(take_s)
-            if len(seg) > len(take_s) or text_kept > max_chars:
-                text_overflow = True
-        else:
-            text_overflow = True
+        if not collecting_done:
+            acc.feed(raw_seg)
 
     def emit_record(line_num: int, rec: tuple[int, bytes, int, bool, str, bool]) -> None:
         nonlocal chars, actual_end, byte_pos, last_emitted_nl, single_line_clamped, collecting_done
@@ -584,7 +622,7 @@ def _read_log_range(f, start_line: int, end_line: int, max_chars: int) -> dict:
         entry = f'{line_num}: {text_prefix}'
         if not out_lines:
             if line_overflow or len(entry) > max_chars:
-                clamped, consumed = _clamp_log_entry(line_num, raw_prefix, max_chars, strip_eol=False)
+                clamped, consumed = _clamp_log_entry(line_num, raw_prefix, max_chars)
                 out_lines.append(clamped)
                 actual_end = line_num
                 byte_pos = line_start + consumed
@@ -604,27 +642,17 @@ def _read_log_range(f, start_line: int, end_line: int, max_chars: int) -> dict:
             collecting_done = True
 
     def on_end(line_start: int, raw_len: int, ended_nl: bool) -> None:
-        nonlocal total, last_line_rec, raw_kept, text_kept, text_overflow
+        nonlocal total, last_line_rec
         total += 1
         if not collecting_done:
-            rec = (
-                line_start,
-                b''.join(raw_parts),
-                raw_len,
-                ended_nl,
-                ''.join(text_parts),
-                text_overflow,
-            )
+            rec = acc.finish(line_start, raw_len, ended_nl)
             if total < start_line:
                 last_line_rec = rec
             else:
                 last_line_rec = None
                 emit_record(total, rec)
-        raw_parts.clear()
-        raw_kept = 0
-        text_parts.clear()
-        text_kept = 0
-        text_overflow = False
+        else:
+            acc.reset()
 
     _stream_capped_lines(f, byte_limit, stream_state, on_piece, on_end)
     bytes_capped = stream_state['bytes_capped']
@@ -877,8 +905,6 @@ def _search_log_stream(f, search: str, context_lines: int, max_chars: int) -> di
 def _read_log_default_stream(f, max_chars: int) -> dict:
     byte_limit = MAX_SUMMARY_BYTES
     stream_state = {'bytes_read': 0, 'bytes_capped': False, 'has_trailing_nl': False}
-    raw_cap = max_chars * 4 + 8
-    text_cap = max_chars + 1
 
     total = 0
     recent: deque[tuple[int, tuple[int, bytes, int, bool, str, bool]]] = deque(maxlen=60)
@@ -886,48 +912,21 @@ def _read_log_default_stream(f, max_chars: int) -> dict:
     anchor_start = 0
     anchor_end_target = 0
     anchor_window: list[tuple[int, bytes, int, bool, str, bool]] = []
-
-    raw_parts: list[bytes] = []
-    raw_kept = 0
-    text_parts: list[str] = []
-    text_kept = 0
-    text_overflow = False
+    acc = _LinePrefixAccumulator(max_chars)
     err_state = [False, '', False]
 
     def on_piece(raw_seg: bytes) -> None:
-        nonlocal raw_kept, text_kept, text_overflow
-        if raw_kept < raw_cap:
-            take_b = raw_seg[:raw_cap - raw_kept]
-            raw_parts.append(take_b)
-            raw_kept += len(take_b)
-        seg = raw_seg.decode('utf-8', errors='replace')
-        if not seg:
-            return
-        if text_kept < text_cap:
-            take_s = seg[:text_cap - text_kept]
-            text_parts.append(take_s)
-            text_kept += len(take_s)
-            if len(seg) > len(take_s) or text_kept > max_chars:
-                text_overflow = True
-        else:
-            text_overflow = True
-        _error_anchor_feed(err_state, seg, final=False)
+        seg = acc.feed(raw_seg)
+        if seg:
+            _error_anchor_feed(err_state, seg, final=False)
 
     def on_end(line_start: int, raw_len: int, ended_nl: bool) -> None:
         nonlocal total, anchor, anchor_start, anchor_end_target, anchor_window
-        nonlocal raw_kept, text_kept, text_overflow
         idx = total
         total += 1
         if err_state[1]:
             _error_anchor_feed(err_state, '', final=True)
-        entry_rec = (
-            line_start,
-            b''.join(raw_parts),
-            raw_len,
-            ended_nl,
-            ''.join(text_parts),
-            text_overflow,
-        )
+        entry_rec = acc.finish(line_start, raw_len, ended_nl)
         recent.append((idx, entry_rec))
         if err_state[0]:
             anchor = idx
@@ -937,11 +936,6 @@ def _read_log_default_stream(f, max_chars: int) -> dict:
         elif anchor is not None and idx < anchor_end_target:
             anchor_window.append(entry_rec)
 
-        raw_parts.clear()
-        raw_kept = 0
-        text_parts.clear()
-        text_kept = 0
-        text_overflow = False
         err_state[0] = False
         err_state[1] = ''
         err_state[2] = False
@@ -975,35 +969,21 @@ def _read_log_default_stream(f, max_chars: int) -> dict:
         pivot_rec = window[pivot_off]
         pivot_entry = f'{anchor + 1}: {pivot_rec[4]}'
         if pivot_rec[5] or len(pivot_entry) > max_chars:
-            entry, consumed = _clamp_log_entry(anchor + 1, pivot_rec[1], max_chars, strip_eol=False)
+            entry, consumed = _clamp_log_entry(anchor + 1, pivot_rec[1], max_chars)
             out_lines.append(entry)
             actual_start = actual_end = anchor + 1
             byte_pos = pivot_rec[0] + consumed
             single_line_clamped = True
         else:
-            kept_start = pivot_off
-            kept_end = pivot_off + 1
-            remaining = max_chars - len(pivot_entry)
-            before_budget = remaining // 3
-
             def entry_cost(off: int) -> int:
                 rec = window[off]
                 if rec[5]:
                     return max_chars + 1
                 return len(f'{start_idx + off + 1}: {rec[4]}') + 1
 
-            while kept_start > 0 or kept_end < len(window):
-                left = entry_cost(kept_start - 1) if kept_start > 0 else remaining + 1
-                right = entry_cost(kept_end) if kept_end < len(window) else remaining + 1
-                if left <= remaining and (left <= before_budget or right > remaining):
-                    kept_start -= 1
-                    remaining -= left
-                    before_budget -= left
-                elif right <= remaining:
-                    kept_end += 1
-                    remaining -= right
-                else:
-                    break
+            kept_start, kept_end = _expand_anchor_window(
+                pivot_off, len(window), max_chars - len(pivot_entry), entry_cost,
+            )
             out_lines = [f'{start_idx + off + 1}: {window[off][4]}' for off in range(kept_start, kept_end)]
             actual_start = start_idx + kept_start + 1
             actual_end = start_idx + kept_end
@@ -1015,7 +995,7 @@ def _read_log_default_stream(f, max_chars: int) -> dict:
             idx = start_idx + offset
             entry = f'{idx + 1}: {text_prefix}'
             if not out_lines and (line_overflow or len(entry) > max_chars):
-                entry, consumed = _clamp_log_entry(idx + 1, raw_prefix, max_chars, strip_eol=False)
+                entry, consumed = _clamp_log_entry(idx + 1, raw_prefix, max_chars)
                 out_lines.append(entry)
                 actual_end = idx + 1
                 byte_pos = line_start + consumed

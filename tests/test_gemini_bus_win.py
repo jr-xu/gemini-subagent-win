@@ -77,11 +77,10 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         init_git_dir(self.proj_b)
 
         self.bw: worker_mod.BusWorker | None = None
+        self._bw_thread: threading.Thread | None = None
 
     def tearDown(self):
-        if self.bw is not None:
-            self.bw.stop(timeout=5.0)
-            self.bw = None
+        self._stop_worker(timeout=5.0)
         super().tearDown()
 
     def _new_worker(self):
@@ -90,6 +89,31 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         self.addCleanup(worker.db.close)
         return worker
 
+    @staticmethod
+    def _start_worker_background(bw: worker_mod.BusWorker) -> threading.Thread:
+        try:
+            bw._ensure_private_dirs_acl()
+            bw._reload_channels(force=True)
+            bw.recover_on_start()
+            bw._publish_state(alive=True)
+            thread = threading.Thread(target=bw._loop, name='gemini-bus-worker', daemon=True)
+            thread.start()
+            return thread
+        except BaseException:
+            if not bw._has_live_threads():
+                bw.db.close()
+            raise
+
+    def _stop_worker(self, timeout: float = 5.0) -> None:
+        if self.bw is None:
+            return
+        bw, thread = self.bw, self._bw_thread
+        self.bw = self._bw_thread = None
+        bw._stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        bw.stop(timeout=timeout)
+
     def _start_worker(self, overrides: dict | None = None, *, verify_real_acl: bool = False) -> worker_mod.BusWorker:
         if overrides:
             cfg = cfg_mod.normalize_config(overrides)
@@ -97,12 +121,12 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         self.bw = worker_mod.BusWorker()
         self.bw._stop_event = _FastStopEvent()
         if verify_real_acl:
-            self.bw.start_background()
+            self._bw_thread = self._start_worker_background(self.bw)
         else:
             # Real icacls.exe enforcement is verified in test_config_security.py,
             # test_f02_worker_fails_closed_on_unsafe_runtime_dirs, test_crash_recovery, and test_zero_codex.
             with mock.patch.object(self.bw, '_ensure_private_dirs_acl'):
-                self.bw.start_background()
+                self._bw_thread = self._start_worker_background(self.bw)
         return self.bw
 
     def _doctor(self, *args, unsafe_bus=False):
@@ -234,7 +258,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
             ):
                 worker = self._new_worker()
                 with self.assertRaises(PermissionError):
-                    worker.start_background()
+                    worker.run_forever()
                 self.assertIsNone(worker.db._conn)
                 self.assertEqual(cli.cmd_worker(None), 1)
                 self.assertIn(str(denied), err.getvalue())
@@ -339,7 +363,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         ingest(a, 'task-a', cwd=str(self.proj_a), cmd='echo a')
         ingest(b, 'task-b', cwd=str(self.proj_b), cmd='echo b')
         ingest(a, 'escape', cwd=str(self.proj_b), cmd='echo denied')
-        ingest(a, 'cancel-b', action='cancel', target_id='task-b')
+        ingest(a, 'cancel-b', action='cancel', id='task-b')
         for name, error in [('escape', 'cwd_not_allowed'), ('cancel-b', 'channel_not_allowed')]:
             reply = cfg_mod.load_json(a / 'out' / f'{name}.json')
             self.assertEqual(reply['status'], 'rejected')
@@ -358,14 +382,14 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         job = exec_mod.create_kill_job()
         self.assertIsInstance(job, exec_mod._JobHandle)
         self.addCleanup(job.close)
-        self.assertFalse(job.closed)
+        self.assertIsNotNone(job._handle)
         job.close()
         job.close()
-        self.assertTrue(job.closed)
+        self.assertIsNone(job._handle)
         self.assertIs(job.terminate(), False)
         self.assertIsNone(job.active_processes())
         self.assertIsNone(exec_mod.job_active_processes(job))
-        self.assertIsNone(exec_mod.job_active_processes(0))
+        self.assertIsNone(exec_mod.job_active_processes(None))
         self.assertIsNone(exec_mod.terminate_tree(job, None))
 
     def test_f11_f28_worker_releases_handles_redacts_env_and_replays(self):
@@ -384,7 +408,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
             bw._execute_task(row)
         done = bw.db.get(tid)
         self.assertEqual(done['status'], 'completed', done)
-        self.assertTrue(job.closed)
+        self.assertIsNone(job._handle)
         self.assertIsNone(active['job'])
         self.assertIsNone(active['proc'])
         self.assertNotIn(tid, bw._active)
@@ -443,7 +467,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
             self.assertIs(result['termination_verified'], True)
             job = started.call_args.args[1]
             self.assertIsInstance(job, exec_mod._JobHandle)
-            self.assertTrue(job.closed)
+            self.assertIsNone(job._handle)
             self.assertEqual(_winapi.WaitForSingleObject(handle, 1000), _winapi.WAIT_OBJECT_0)
         finally:
             if handle is not None:
@@ -586,7 +610,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
                     self.assertIsNotNone(handle)
                     self.assertEqual(result['status'], expected, result)
                     self.assertIs(result['termination_verified'], True)
-                    self.assertTrue(started.call_args.args[1].closed)
+                    self.assertIsNone(started.call_args.args[1]._handle)
                     self.assertEqual(_winapi.WaitForSingleObject(handle, 1000), _winapi.WAIT_OBJECT_0)
                     self.assertIn('PIPE_OPEN', log.read_text(encoding='utf-8'))
                 finally:
@@ -639,7 +663,8 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         before = original.read_bytes()
         for name, request, suffix, error in (
             (tid, {}, 'error', 'invalid_parameters'),
-            (tid.upper(), {'action': 'cancel', 'target_id': 'bad.'}, 'error', 'invalid_parameters'),
+            (tid.upper(), {'action': 'cancel', 'id': 'bad.'}, 'error', 'invalid_parameters'),
+            (tid.upper(), {'action': 'cancel', 'target_id': tid}, 'error', 'invalid_parameters'),
             (tid.upper(), {'cmd': 'echo changed'}, 'conflict', 'request_id_conflict'),
         ):
             with self.subTest(request=request):
@@ -788,7 +813,7 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
         self.assertFalse(path.exists())
 
         locked = self.bus / 'in/locked.json'
-        cfg_mod.atomic_write(locked, {'action': 'cancel', 'target_id': 'missing'})
+        cfg_mod.atomic_write(locked, {'action': 'cancel', 'id': 'missing'})
         unlink = os.unlink
 
         def deny_locked(p, **kwargs):
@@ -868,7 +893,8 @@ class TestGeminiBusWinEndToEnd(IsolatedBusTestCase):
                 self.assertEqual(meta['pid'], os.getpid())
                 self.assertEqual(meta['token'], worker._instance_token)
                 self.assertEqual(cfg_mod.worker_is_alive(), (True, meta))
-                contender = worker_mod.BusWorker(stop_fn=lambda: True)
+                contender = worker_mod.BusWorker()
+                contender._stop_event.set()
                 self.addCleanup(contender.db.close)
                 with (
                     mock.patch.object(worker_mod, 'single_instance_lock', side_effect=_short_retry_lock),
@@ -1203,7 +1229,7 @@ flag.unlink()
         self.assertTrue(startup_mod.uninstall_startup())
         self.assertFalse(startup_mod.is_installed())
 
-        # start_background omits the foreground daemon's worker.lock.
+        # Background test helper omits the foreground daemon's worker.lock.
         with cfg_mod.single_instance_lock():
             rc, out, err = self._cli('doctor', '--json')
         self.assertEqual(rc, 0, err)
@@ -1339,8 +1365,7 @@ flag.unlink()
 
         # 5. NTFS ACL check + clean --dry-run & --service-logs
         self._assert_state_acl(acl)
-        self.bw.stop(timeout=5.0)
-        self.bw = None
+        self._stop_worker(timeout=5.0)
         wlog = self.state / 'worker.log'
         wlog.write_bytes(b'0123456789abcdefghijklmnopqrstuvwxyz')
         self.assertEqual(self._cli('clean', '--dry-run', '--service-logs', '--service-log-max-bytes', '10')[0], 0)

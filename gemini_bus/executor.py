@@ -19,8 +19,9 @@ from .config import (
     ENV_ALLOW_NESTED,
     ENV_HOST_TASK_ID,
     ENV_IN_HOST_COMMAND,
-    _FILE_ATTRIBUTE_TAG_INFO,
+    _check_handle_not_surrogate_reparse,
     _check_reparse_targets_safe,
+    _clear_readonly_attr,
     _is_local_drive_path,
     _is_project_bin,
     _is_store_stub,
@@ -30,7 +31,6 @@ from .config import (
     discover_python,
     ensure_real_dir,
     is_name_surrogate_reparse,
-    is_name_surrogate_reparse_tag,
     pin_dir_handles,
     read_registry_path,
     retry_fs,
@@ -42,7 +42,7 @@ if os.name == 'nt':
     import msvcrt
 
 _kernel32 = (
-    ctypes.WinDLL('kernel32', use_last_error=True) if os.name == 'nt' and hasattr(ctypes, 'WinDLL') else None
+    _config_mod._win_dll('kernel32') if os.name == 'nt' and hasattr(ctypes, 'WinDLL') else None
 )
 _CREATE_SUSPENDED = 0x00000004
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
@@ -109,39 +109,6 @@ class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
     ]
 
 
-if _kernel32 is not None:
-    _kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
-    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    _kernel32.QueryInformationJobObject.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    _kernel32.QueryInformationJobObject.restype = wintypes.BOOL
-    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    _kernel32.TerminateJobObject.restype = wintypes.BOOL
-    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _kernel32.CloseHandle.restype = wintypes.BOOL
-    _kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
-    _kernel32.ResumeThread.restype = wintypes.DWORD
-    _kernel32.GetCurrentThreadId.argtypes = []
-    _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-    _kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    _kernel32.OpenThread.restype = wintypes.HANDLE
-    _kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
-    _kernel32.CancelSynchronousIo.restype = wintypes.BOOL
-    _kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
-    _kernel32.CancelIoEx.restype = wintypes.BOOL
-    _kernel32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
-    _kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
-
-
 def _query_job_active_processes(handle: int | None) -> int | None:
     if not handle or _kernel32 is None:
         return None
@@ -157,11 +124,6 @@ class _JobHandle:
     def __init__(self, handle: int):
         self._lock = threading.Lock()
         self._handle: int | None = handle
-
-    @property
-    def closed(self) -> bool:
-        with self._lock:
-            return self._handle is None
 
     def assign(self, proc_handle: int) -> bool:
         with self._lock:
@@ -186,10 +148,8 @@ class _JobHandle:
                 _kernel32.CloseHandle(handle)
 
 
-def job_active_processes(job) -> int | None:
-    if hasattr(job, 'active_processes'):
-        return job.active_processes()
-    return _query_job_active_processes(job)
+def job_active_processes(job: _JobHandle | None) -> int | None:
+    return job.active_processes() if job is not None else None
 
 
 def _split_incomplete_ansi(text: str) -> tuple[str, str]:
@@ -205,13 +165,9 @@ def _split_incomplete_ansi(text: str) -> tuple[str, str]:
     tail = text[idx:]
     if len(tail) > 64:
         return text, ''
-    # Complete CSI / OSC / 2-byte ESC?
+    # Complete CSI / 2-byte ESC?
     if len(tail) >= 2 and tail[1] == '[':
         if any('@' <= ch <= '~' for ch in tail[2:]):
-            return text, ''
-        return text[:idx], tail
-    if len(tail) >= 2 and tail[1] == ']':
-        if '\x07' in tail[2:] or '\x1b\\' in tail[2:]:
             return text, ''
         return text[:idx], tail
     if len(tail) == 1:
@@ -234,12 +190,10 @@ def create_kill_job() -> _JobHandle | None:
     return _JobHandle(job)
 
 
-def terminate_tree(job, proc) -> None:
-    with suppress(Exception):
-        if hasattr(job, 'terminate'):
+def terminate_tree(job: _JobHandle | None, proc) -> None:
+    if job is not None:
+        with suppress(Exception):
             job.terminate()
-        elif job and _kernel32 is not None:
-            _kernel32.TerminateJobObject(job, 1)
     if proc is not None:
         with suppress(Exception):
             proc.kill()
@@ -371,13 +325,21 @@ def _spawn_task_process(
             _winapi.CloseHandle(c2pread)
 
 
-_PS_SCRIPT_WRAPPER = (
+_PS_UTF8_PRELUDE = (
     '[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false);'
     '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);'
     '$OutputEncoding=[Console]::OutputEncoding;'
+)
+_PS_EXIT_EPILOGUE = (
+    '$_ok=$?;'
+    'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE };'
+    'if (-not $_ok) { exit 1 }'
+)
+_PS_SCRIPT_WRAPPER = (
+    _PS_UTF8_PRELUDE
     # PowerShell 5.1 can reset $? when a .ps1 returns. Only ordinary scripts
     # without parse errors or trailing backtick continuation allow a trailing guard.
-    '$_file=$env:GEMINI_BUS_SCRIPT_FILE;'
+    + '$_file=$env:GEMINI_BUS_SCRIPT_FILE;'
     '$_parseErrors=$null;'
     '$_ast=[System.Management.Automation.Language.Parser]::ParseFile($_file,[ref]$null,[ref]$_parseErrors);'
     'if ($_parseErrors.Count -eq 0 -and $null -ne $_ast.EndBlock -and $_ast.EndBlock.Unnamed '
@@ -386,9 +348,7 @@ _PS_SCRIPT_WRAPPER = (
     '};'
     '$global:LASTEXITCODE=$null;'
     '& $_file;'
-    '$_ok=$?;'
-    'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE };'
-    'if (-not $_ok) { exit 1 }'
+    + _PS_EXIT_EPILOGUE
 )
 
 
@@ -571,23 +531,14 @@ def build_argv(
     if row.get('id'):
         env[ENV_HOST_TASK_ID] = str(row['id'])
     if row['kind'] == 'cmd' and row.get('shell') == 'cmd':
-        validate_cmd_line(row['cmd'])
         comspec = str(_config_mod._windows_dir() / 'System32' / 'cmd.exe')
-        return [comspec, '/d', '/c', row['cmd']], env
+        executable, cmdline, env = _build_cmd_cmdline(comspec, row['cmd'], env)
+        return [executable, cmdline], env
 
     trusted_dirs = _trusted_search_dirs(cwd_real, registry_path)
     if row['kind'] == 'cmd':
         exe = _resolve_trusted_pwsh(trusted_dirs, cwd_real)
-        wrapped = (
-            '[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false);'
-            '[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);'
-            '$OutputEncoding=[Console]::OutputEncoding;'
-            '$global:LASTEXITCODE=$null;\n'
-            f"{row['cmd']}\n\n"
-            '$_ok=$?;\n'
-            'if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE };\n'
-            'if (-not $_ok) { exit 1 }'
-        )
+        wrapped = f"{_PS_UTF8_PRELUDE}$global:LASTEXITCODE=$null;\n{row['cmd']}\n\n{_PS_EXIT_EPILOGUE}"
         return [exe, '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', wrapped], env
 
     assert temp_script is not None
@@ -664,17 +615,7 @@ def _open_safe_log_file(log_path: Path, *, require_existing_channel: bool = Fals
                 str(log_path), _winapi.GENERIC_WRITE, 3, 0, 4, 0x80 | _FILE_FLAG_OPEN_REPARSE_POINT, 0,
             )
             try:
-                tag_info = _FILE_ATTRIBUTE_TAG_INFO()
-                if not _kernel32.GetFileInformationByHandleEx(
-                    handle, 9, ctypes.byref(tag_info), ctypes.sizeof(tag_info),  # FileAttributeTagInfo
-                ):
-                    err = ctypes.get_last_error()
-                    if err not in (1, 50):  # FileAttributeTagInfo unsupported on some filesystems.
-                        raise ctypes.WinError(err)
-                elif tag_info.FileAttributes & stat.FILE_ATTRIBUTE_DIRECTORY or (
-                    tag_info.FileAttributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                    and is_name_surrogate_reparse_tag(tag_info.ReparseTag)
-                ):
+                if not _check_handle_not_surrogate_reparse(handle, strict=False):
                     raise ValueError(f'拒绝写入符号链接或非普通日志文件: {log_path}')
                 fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
             except BaseException:
@@ -762,7 +703,7 @@ def run_task_process(
 
         argv, env = build_argv(row, temp_script, registry_path=registry_path)
         if row['kind'] == 'cmd' and row.get('shell') == 'cmd':
-            executable, cmdline, env = _build_cmd_cmdline(argv[0], row['cmd'], env)
+            executable, cmdline = argv[0], argv[1]
         else:
             executable, cmdline = argv[0], subprocess.list2cmdline(argv)
             if row['kind'] == 'cmd' and len(cmdline) > _MAX_PWSH_CMDLINE_CHARS:
@@ -1013,9 +954,6 @@ def run_task_process(
                 proc.stdout.close()
         if temp_script is not None:
             with suppress(OSError):
-                st = temp_script.lstat()
-                readonly = getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_READONLY
-                if readonly and not is_name_surrogate_reparse(st):
-                    os.chmod(temp_script, stat.S_IWRITE)
+                _clear_readonly_attr(temp_script, temp_script.lstat())
             with suppress(OSError):
                 retry_fs(temp_script.unlink, missing_ok=True)

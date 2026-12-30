@@ -12,19 +12,23 @@ from . import config as _config_mod
 from .config import (
     CHANNEL_SUBDIR,
     _check_reparse_targets_safe,
+    _clear_readonly_attr,
     _denied_roots,
     _is_local_nonroot_path,
     _is_real_dir,
-    _strip_extended_prefix,
     atomic_write_pinned,
     ensure_real_dir,
     is_inbound_request_filename,
     is_name_surrogate_reparse,
     is_valid_task_id,
+    iter_safe_allowed_roots,
     load_config,
+    norm_path_key,
     pin_dir_handles,
     read_small_file,
+    resolve_clean,
     retry_fs,
+    unlink_inbox_entry,
     utc_now,
 )
 
@@ -68,16 +72,16 @@ def render_instructions(is_project_channel: bool = False) -> str:
 """
 
 
-def _is_project_channel(channel_dir: Path) -> bool:
-    if channel_dir.name.casefold() != CHANNEL_SUBDIR.casefold():
-        return False
-    central = _strip_extended_prefix(_config_mod.CENTRAL_BUS_DIR.resolve(strict=False))
-    return _strip_extended_prefix(channel_dir.resolve(strict=False)).casefold() != central.casefold()
+def is_project_channel(channel_dir: Path) -> bool:
+    return (
+        channel_dir.name.casefold() == CHANNEL_SUBDIR.casefold()
+        and norm_path_key(channel_dir) != norm_path_key(_config_mod.CENTRAL_BUS_DIR)
+    )
 
 
 def quarantine_preexisting_requests(channel_dir: Path, *, write_receipts: bool = True) -> int:
     """Remove requests present before a project channel was attached, without executing them."""
-    if not _is_project_channel(channel_dir):
+    if not is_project_channel(channel_dir):
         return 0
     in_dir = channel_dir / 'in'
     for directory in (channel_dir, in_dir):
@@ -100,13 +104,8 @@ def quarantine_preexisting_requests(channel_dir: Path, *, write_receipts: bool =
             except FileNotFoundError:
                 continue
             if is_name_surrogate_reparse(st):
-                if stat.S_ISDIR(st.st_mode):
-                    try:
-                        retry_fs(p.rmdir)  # Remove a junction itself, never its contents.
-                    except FileNotFoundError:
-                        continue
-                else:
-                    retry_fs(p.unlink, missing_ok=True)
+                if not unlink_inbox_entry(p, st):
+                    continue
             elif stat.S_ISDIR(st.st_mode):
                 continue
             else:
@@ -114,15 +113,13 @@ def quarantine_preexisting_requests(channel_dir: Path, *, write_receipts: bool =
                     quarantine_dir = ensure_real_dir(channel_dir / 'quarantined-in')
                     if not pin_dir_handles((quarantine_dir,), pins):
                         raise ValueError(f'隔离目录不安全: {quarantine_dir}')
-                if getattr(st, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_READONLY:
-                    with suppress(OSError):
-                        os.chmod(p, stat.S_IWRITE)
+                _clear_readonly_attr(p, st)
                 try:
                     retry_fs(os.replace, p, quarantine_dir / f'{p.stem}-{secrets.token_hex(4)}.json')
                 except FileNotFoundError:
                     continue
                 except OSError:
-                    retry_fs(p.unlink, missing_ok=True)
+                    unlink_inbox_entry(p, st)
             if write_receipts:
                 with suppress(OSError, ValueError):
                     out_dir = ensure_real_dir(channel_dir / 'out')
@@ -175,7 +172,7 @@ def sync_channel(channel_dir: Path, *, quarantine_preexisting: bool | None = Non
     for sub in ('in', 'out', 'logs'):
         ensure_real_dir(channel_dir / sub)
     was_uninitialized = not all(_is_channel_file(channel_dir / name) for name in ('INSTRUCTIONS.md', 'state.json'))
-    is_local = _is_project_channel(channel_dir)
+    is_local = is_project_channel(channel_dir)
     if is_local and (quarantine_preexisting is True or (quarantine_preexisting is None and was_uninitialized)):
         quarantine_preexisting_requests(channel_dir)
     atomic_write_pinned(channel_dir / 'INSTRUCTIONS.md', render_instructions(is_local), pin_dirs=(channel_dir,))
@@ -200,7 +197,7 @@ def _resolve_safe_git_dir(base_dir: Path, raw_pointer: str) -> Path | None:
         cand = _git_pointer_path(base_dir, raw_pointer)
         if cand is None or not _is_real_dir(cand):
             return None
-        real = Path(_strip_extended_prefix(cand.resolve(strict=True)))
+        real = resolve_clean(cand, strict=True)
         if not _is_local_nonroot_path(real) or any(real.is_relative_to(p) for p in _denied_roots()):
             return None
         return real
@@ -214,7 +211,7 @@ def _owns_linked_git_dir(real_project: Path, linked_git_dir: Path) -> bool:
 
     def points_to(value: str, expected: Path) -> bool:
         path = _git_pointer_path(linked_git_dir, value)
-        return path is not None and Path(_strip_extended_prefix(path.resolve(strict=True))) == expected
+        return path is not None and resolve_clean(path, strict=True) == expected
 
     with suppress(OSError, RuntimeError, ValueError):
         pointer = read_small_file(linked_git_dir / 'gitdir', 16384).decode('utf-8-sig')
@@ -244,7 +241,7 @@ def add_git_exclude(project_dir: Path) -> bool:
         st = git_entry.lstat()
         if is_name_surrogate_reparse(st):
             return False
-        real_project = Path(_strip_extended_prefix(project_dir.resolve(strict=True)))
+        real_project = resolve_clean(project_dir, strict=True)
         if stat.S_ISDIR(st.st_mode):
             git_dir = _resolve_safe_git_dir(project_dir, '.git')
         elif stat.S_ISREG(st.st_mode):
@@ -276,14 +273,7 @@ def add_git_exclude(project_dir: Path) -> bool:
         if cfg.get('_config_error'):
             return False
         if cfg.get('allowed_roots'):
-            for root in cfg['allowed_roots']:
-                with suppress(OSError, RuntimeError, ValueError):
-                    root_path = Path(_strip_extended_prefix(root))
-                    if not _check_reparse_targets_safe(root_path)[0]:
-                        continue
-                    if git_dir.is_relative_to(Path(_strip_extended_prefix(root_path.resolve(strict=True)))):
-                        break
-            else:
+            if not any(git_dir.is_relative_to(root) for _, root in iter_safe_allowed_roots(cfg, strict=True)):
                 return False
 
         head = (git_dir / 'HEAD').lstat()
