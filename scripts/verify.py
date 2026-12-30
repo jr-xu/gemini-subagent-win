@@ -25,11 +25,6 @@ import time
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LF_SUFFIXES = frozenset({'.py', '.cs', '.ps1', '.json', '.md', '.yml', '.yaml', '.txt', '.toml'})
 LF_NAMES = frozenset({'.gitattributes', '.gitignore'})
-CS_FILES = (
-    REPO_ROOT / 'gemini_bus' / 'dock_uia_helper.cs',
-    REPO_ROOT / 'gemini_bus' / 'dock_uia_selectors.cs',
-    REPO_ROOT / 'gemini_bus' / 'dock_uia_win32.cs',
-)
 _WINDLL_RE = re.compile(r'\bctypes\.windll\b')
 _LOCAL_USER_PATH_RE = re.compile(
     r'(?i)(?:[A-Z]:[/\\]+Users[/\\]+|(?<![A-Za-z0-9_])/(?:Users|home)/)'
@@ -206,51 +201,29 @@ def _find_csc_64() -> tuple[Path, Path]:
 
 
 def step_csc_compile() -> list[str]:
-    missing_src = [str(p.relative_to(REPO_ROOT).as_posix()) for p in CS_FILES if not p.is_file()]
-    if missing_src:
-        return [f'Missing C# helper source file(s): {", ".join(missing_src)}']
     try:
         csc, wpf = _find_csc_64()
     except FileNotFoundError as exc:
         return [str(exc)]
 
+    from gemini_bus.dock_uia import HELPER_CS_FILES
+    from gemini_bus.dock_uia_win32 import _compile_helper
+
+    missing_src = [str(p.relative_to(REPO_ROOT).as_posix()) for p in HELPER_CS_FILES if not p.is_file()]
+    if missing_src:
+        return [f'Missing C# helper source file(s): {", ".join(missing_src)}']
+
     with tempfile.TemporaryDirectory(prefix='gemini_verify_csc_') as tmp_dir:
         exe_out = Path(tmp_dir) / 'dock_uia_helper_verify.exe'
-        cmd = [
-            str(csc),
-            '/noconfig',
-            '/nologo',
-            '/utf8output',
-            '/codepage:65001',
-            '/optimize+',
-            '/platform:x64',
-            '/warnaserror+',
-            f'/out:{exe_out}',
-            f'/r:{wpf / "UIAutomationClient.dll"}',
-            f'/r:{wpf / "UIAutomationTypes.dll"}',
-            f'/r:{wpf / "WindowsBase.dll"}',
-            '/r:System.dll',
-            '/r:System.Core.dll',
-            '/r:System.Management.dll',
-            '/r:System.Web.Extensions.dll',
-            *(str(p) for p in CS_FILES),
-        ]
-        res = subprocess.run(
-            cmd,
-            cwd=REPO_ROOT,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=60,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-        )
-        if res.returncode != 0 or not exe_out.is_file() or exe_out.stat().st_size == 0:
-            detail = ((res.stdout or '') + '\n' + (res.stderr or '')).strip()
-            return [f'csc.exe /warnaserror+ failed (rc={res.returncode}): {detail}']
+        try:
+            _compile_helper(csc, wpf, exe_out, list(HELPER_CS_FILES), timeout=60.0)
+        except (RuntimeError, OSError) as exc:
+            return [str(exc)]
         size = exe_out.stat().st_size
-    print(f'[3/4] csc.exe (64-bit /warnaserror+) OK ({len(CS_FILES)} files -> {size} bytes, temp exe cleaned)')
+    print(
+        f'[3/4] csc.exe (64-bit /nostdlib+ /warnaserror+) OK '
+        f'({len(HELPER_CS_FILES)} files -> {size} bytes, temp exe cleaned)'
+    )
     return []
 
 

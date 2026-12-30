@@ -57,9 +57,7 @@ skip_dirs = [
     "state",
     "bus",
     "doc",
-    "docs",
     ".gemini-bus",
-    "_archive_v4",
 ]
 
 [code.dag]
