@@ -32,6 +32,7 @@ skip_dirs = [
 "AGENTS.md" = 55
 "README.md" = 160
 "doc/ARCHITECTURE.md" = 60
+"skills/gemini-subagent/SKILL.md" = 90
 
 [code]
 mode = "strict"

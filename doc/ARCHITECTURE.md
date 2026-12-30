@@ -12,6 +12,6 @@
 
 ## 主链路与数据流
 
-1. **Task Mode 子代理链路**：`cli` 或 `mcp_server` 调用 `dock`，确保命令总线存活并同步项目 `.gemini-bus/` 通道，写入 `dock/<task_id>/prompt.md` 后经 `dock_uia` 短暂借用主实例提交并恢复原界面，再并发轮询 `result.md`（必要时经 UIA 兜底提取回复）。
+1. **Task Mode 子代理链路**：`cli` 或 `mcp_server` 调用 `dock`，确保命令总线存活并同步项目 `.gemini-bus/` 通道，写入 `dock/<task_id>/prompt.md` 后经 `dock_uia` 短暂借用主实例提交并恢复原界面，再并发轮询 `result.md` 直到稳定且以独立 `DONE` 结尾（空闲缺失时自动续推）。
 2. **纯文件命令总线链路**：`worker` 轮询中央 `bus/in/` 与各已接入项目 `.gemini-bus/in/`，经 `db` 按工作区串行排队持久化，交由 `executor` 在 Job Object 中执行并流式写日志，最后原子发布 `out/<id>.json` 与 `state.json`。
 3. **验证与防熵增闸门**：`scripts/verify.py` 负责编码规范、`py_compile`、`csc.exe /warnaserror+` 与全量 `unittest`；`maxwell` 通过 `maxwell.toml`、`.maxwell_baseline.json` 与 `reference-transaction` 钩子守护文档、磁盘、AST/DAG 与主分支变更。
